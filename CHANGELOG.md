@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- **Conntrack timeout objects.** `ObjectConfig::CtTimeout(CtTimeoutObject)`
+  (`Object::ct_timeout`) declares `ct timeout <name> { protocol tcp;
+  [l3proto ip;] policy = { established: 3600, … }; }`, `TcpTimeout` and
+  `UdpTimeout` naming the states, and `Rule::set_ct_timeout(name)` assigns it
+  to a connection: per-connection timeouts with `CAP_NET_ADMIN` alone, where
+  the `nf_conntrack_*` sysctls need a writable `/proc/sys`. Both are written
+  as nft writes them and decode typed (`ObjectState::CtTimeout`). The kernel
+  reads back every state of the protocol, filling the undeclared ones from
+  the namespace, so the diff compares the declared ones
+  (`CtTimeoutObject::is_met_by`): a declared policy converges, and a changed
+  one is recreated with the rules that use it. `ObjectConfig::is_met_by`
+  checks any change's target against the kernel the same way. A state the
+  protocol does not have is refused for TCP and UDP: the kernel ignores the
+  attribute, and the object it creates never matches the declaration.
+- **An `l3proto` that names the table's own family converges.** `l3proto ip`
+  in an `ip` table, as nft(8)'s own `ct timeout` example writes it, reads
+  back as the table's family, which nlink reports as none. The diff compared
+  that with the declared `Some(2)`, so a conntrack helper declared that way
+  was deleted and created again by every apply. The declaration is compared
+  as the kernel keeps it now, for helpers and timeouts.
+- **A byte limit object's burst is compared as declared.** The diff read a
+  declared burst of 0 as 5 for every limit object; the kernel only does so
+  for a packet limit, so a byte limit declared with a burst of 5 over a
+  kernel one of 0 was left alone.
+
 ## [0.33.0] - 2026-10-23
 
 > **The stream-marker release: a conntrack delete that flushed the table,

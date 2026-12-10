@@ -53,7 +53,10 @@ pub use events::{GenInfo, NftablesEvent, NftablesGroup, SetElementsEvent, NFNLGR
 pub use resync::{nftables_snapshot, BorrowedResyncStream, OwnedResyncStream};
 pub use expr::*;
 pub use spec::*;
-pub use object::{CtHelperObject, Object, ObjectConfig, ObjectInfo, ObjectState, ObjectType};
+pub use object::{
+    CtHelperObject, CtTimeoutObject, Object, ObjectConfig, ObjectInfo, ObjectState, ObjectType,
+    TcpTimeout, UdpTimeout,
+};
 pub use types::*;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -503,6 +506,15 @@ pub const NFTA_CT_HELPER_NAME: u16 = 1;
 pub const NFTA_CT_HELPER_L3PROTO: u16 = 2;
 /// `NFTA_CT_HELPER_L4PROTO` — `IPPROTO_*` (u8).
 pub const NFTA_CT_HELPER_L4PROTO: u16 = 3;
+
+// Ct timeout object — `enum nft_ct_timeout_timeout_attributes`.
+/// `NFTA_CT_TIMEOUT_L3PROTO` — `NFPROTO_*` (be16).
+pub const NFTA_CT_TIMEOUT_L3PROTO: u16 = 1;
+/// `NFTA_CT_TIMEOUT_L4PROTO` — `IPPROTO_*` (u8).
+pub const NFTA_CT_TIMEOUT_L4PROTO: u16 = 2;
+/// `NFTA_CT_TIMEOUT_DATA` — the protocol's `CTA_TIMEOUT_*` attributes, in
+/// seconds (be32), nested.
+pub const NFTA_CT_TIMEOUT_DATA: u16 = 3;
 
 // Tproxy — `enum nft_tproxy_attributes`.
 /// `NFTA_TPROXY_FAMILY` — `NFPROTO_IPV4`, `NFPROTO_IPV6`, or 0 in an inet

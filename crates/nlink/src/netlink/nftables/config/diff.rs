@@ -1269,19 +1269,16 @@ enum ObjectChange {
     Recreate,
 }
 
-/// Compare a declared object's configuration with the kernel's — never its
-/// live state. A limit's burst of 0 is the kernel's 5, as the writer sends
-/// it.
-fn object_change(declared: &ObjectConfig, current: Option<ObjectConfig>) -> ObjectChange {
-    let normalize = |config: ObjectConfig| match config {
-        ObjectConfig::Limit(mut limit) if limit.burst == 0 => {
-            limit.burst = 5;
-            ObjectConfig::Limit(limit)
-        }
-        other => other,
-    };
-    match current.map(normalize) {
-        Some(current) if current == normalize(declared.clone()) => ObjectChange::Nothing,
+/// Compare a declared object's configuration, as the kernel keeps it in a
+/// `family` table ([`ObjectConfig::echoed`]), with the kernel's — never its
+/// live state.
+fn object_change(
+    declared: &ObjectConfig,
+    current: Option<ObjectConfig>,
+    family: Family,
+) -> ObjectChange {
+    match current {
+        Some(current) if declared.echoed(family).is_met_by(&current) => ObjectChange::Nothing,
         Some(ObjectConfig::Quota(_)) => ObjectChange::Update,
         _ => ObjectChange::Recreate,
     }
@@ -1975,7 +1972,8 @@ impl NftablesConfig {
                 let push = |list: &mut Vec<(String, Family, DeclaredObject)>| {
                     list.push((declared.name().to_string(), declared.family(), o.clone()));
                 };
-                match current.map(|c| object_change(o.config(), c.state.config())) {
+                let family = declared.family();
+                match current.map(|c| object_change(o.config(), c.state.config(), family)) {
                     None => push(&mut diff.objects_to_add),
                     Some(ObjectChange::Nothing) => {}
                     Some(ObjectChange::Update) => push(&mut diff.objects_to_update),
@@ -3090,17 +3088,47 @@ mod tests {
     #[test]
     fn objects_compare_configuration_only_and_only_a_quota_updates_in_place() {
         use super::super::super::expr::{LimitExpr, QuotaExpr};
+        use super::super::super::object::{CtHelperObject, CtTimeoutObject, UdpTimeout};
         use super::super::super::types::LimitUnit;
+        use ObjectChange::{Nothing, Recreate, Update};
+        let change = |declared: &ObjectConfig, current| object_change(declared, current, Family::Ip);
         let quota = |b| ObjectConfig::Quota(QuotaExpr::new(b));
-        assert_eq!(object_change(&quota(10), Some(quota(10))), ObjectChange::Nothing);
-        assert_eq!(object_change(&quota(10), Some(quota(20))), ObjectChange::Update);
+        assert_eq!(change(&quota(10), Some(quota(10))), Nothing);
+        assert_eq!(change(&quota(10), Some(quota(20))), Update);
         let limit = |r, burst| ObjectConfig::Limit(LimitExpr::packets(r, LimitUnit::Second).burst(burst));
         // Burst 0 is sent, stored and dumped as the kernel's 5.
-        assert_eq!(object_change(&limit(10, 0), Some(limit(10, 5))), ObjectChange::Nothing);
-        assert_eq!(object_change(&limit(10, 5), Some(limit(20, 5))), ObjectChange::Recreate);
+        assert_eq!(change(&limit(10, 0), Some(limit(10, 5))), Nothing);
+        assert_eq!(change(&limit(10, 5), Some(limit(20, 5))), Recreate);
         // A state nlink cannot read is recreated rather than trusted.
-        assert_eq!(object_change(&limit(10, 5), None), ObjectChange::Recreate);
-        assert_eq!(object_change(&ObjectConfig::Counter, Some(ObjectConfig::Counter)), ObjectChange::Nothing);
+        assert_eq!(change(&limit(10, 5), None), Recreate);
+        assert_eq!(change(&ObjectConfig::Counter, Some(ObjectConfig::Counter)), Nothing);
+        // A byte limit keeps its burst of 0: 0 and 5 are two limits.
+        let bytes = |burst| {
+            ObjectConfig::Limit(LimitExpr::bytes(crate::Bytes::new(1000), LimitUnit::Second).burst(burst))
+        };
+        assert_eq!(change(&bytes(0), Some(bytes(0))), Nothing);
+        assert_eq!(change(&bytes(5), Some(bytes(0))), Recreate);
+
+        // A timeout policy reads back with every state, and an `l3proto`
+        // that is the table's own with none: neither is a change.
+        let udp = |states: &[(UdpTimeout, u32)]| CtTimeoutObject::udp(states.iter().copied());
+        let declared = udp(&[(UdpTimeout::Unreplied, 60)]);
+        let kernel = |unreplied| {
+            ObjectConfig::CtTimeout(udp(&[(UdpTimeout::Unreplied, unreplied), (UdpTimeout::Replied, 120)]))
+        };
+        for declared in [declared.clone(), declared.clone().family(2)] {
+            let declared = ObjectConfig::CtTimeout(declared);
+            assert_eq!(change(&declared, Some(kernel(60))), Nothing, "{declared:?}");
+            assert_eq!(change(&declared, Some(kernel(30))), Recreate, "{declared:?}");
+        }
+        let ip6_only = ObjectConfig::CtTimeout(declared.family(10));
+        assert_eq!(change(&ip6_only, Some(kernel(60))), Recreate);
+        let helper = |l3: Option<u8>| {
+            let helper = CtHelperObject::new("ftp", 6);
+            ObjectConfig::CtHelper(l3.map_or(helper.clone(), |l3| helper.family(l3)))
+        };
+        assert_eq!(change(&helper(Some(2)), Some(helper(None))), Nothing);
+        assert_eq!(change(&helper(Some(10)), Some(helper(None))), Recreate);
     }
 
     #[test]

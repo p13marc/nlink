@@ -153,7 +153,7 @@ impl RulesetSnapshot {
                     family,
                     handle: next(),
                     use_count: 0,
-                    state: match object.config() {
+                    state: match object.config().echoed(family) {
                         ObjectConfig::Counter => ObjectState::Counter { packets: 0, bytes: 0 },
                         ObjectConfig::Quota(q) => ObjectState::Quota {
                             bytes: q.bytes,
@@ -161,16 +161,10 @@ impl RulesetSnapshot {
                             over: q.over,
                             depleted: false,
                         },
-                        // The kernel stores a packet limit's burst 0 as 5.
-                        ObjectConfig::Limit(l) => {
-                            let mut l = l.clone();
-                            if l.burst == 0 && l.kind == super::super::types::LimitKind::Packets {
-                                l.burst = 5;
-                            }
-                            ObjectState::Limit(l)
-                        }
-                        ObjectConfig::CtHelper(h) => ObjectState::CtHelper(h.clone()),
-                        ObjectConfig::Secmark(c) => ObjectState::Secmark(c.clone()),
+                        ObjectConfig::Limit(l) => ObjectState::Limit(l),
+                        ObjectConfig::CtHelper(h) => ObjectState::CtHelper(h),
+                        ObjectConfig::CtTimeout(t) => ObjectState::CtTimeout(t),
+                        ObjectConfig::Secmark(c) => ObjectState::Secmark(c),
                     },
                     comment: None,
                     managed: true,

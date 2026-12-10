@@ -166,14 +166,16 @@ impl DeclaredTable {
     }
 }
 
-/// A declared named stateful object — a counter, quota or limit.
+/// A declared named stateful object — a counter, quota, limit, conntrack
+/// helper, conntrack timeout or secmark.
 ///
 /// Reconciled by name and type. Only the configuration is compared, never
 /// the live state, so a counter keeps counting and a quota keeps what it has
 /// used across applies. A changed quota is updated in place and keeps its
 /// consumption. A limit cannot be updated (the kernel accepts the message
 /// and changes nothing), so a changed limit is deleted and recreated, and
-/// the rules using it move out of the way and back to their places.
+/// the rules using it move out of the way and back to their places; so is
+/// any other changed object.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]

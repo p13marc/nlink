@@ -3361,6 +3361,15 @@ impl Rule {
         self.objref(super::object::ObjectType::CtHelper, name)
     }
 
+    /// `ct timeout set "<name>"`: assign the named conntrack timeout object
+    /// ([`CtTimeoutObject`](super::CtTimeoutObject)) to the packet's
+    /// connection. Like a helper, the kernel attaches it only while the
+    /// connection is unconfirmed, so the rule goes in a prerouting or output
+    /// chain, after conntrack (priority above -200).
+    pub fn set_ct_timeout(self, name: &str) -> Self {
+        self.objref(super::object::ObjectType::CtTimeout, name)
+    }
+
     /// `counter name <field> map @<map>` (and the same for quotas and
     /// limits): use the object the object map holds for `field` — one
     /// counter per address, ipset's per-element `counters`. A packet whose
