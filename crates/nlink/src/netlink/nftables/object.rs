@@ -10,6 +10,7 @@ use super::types::Family;
 use super::*;
 use crate::netlink::attr::{AttrIter, get};
 use crate::netlink::builder::MessageBuilder;
+use crate::netlink::error::{Error, Result};
 
 /// The kind of a stateful object: `NFT_OBJECT_*`. Only the kinds nlink can
 /// build are named; [`ObjectState::Other`] carries the rest as read back.
@@ -83,6 +84,45 @@ impl ObjectConfig {
             Self::Secmark(_) => ObjectType::Secmark,
         }
     }
+
+    /// The configuration as the kernel keeps it in a `family` table and
+    /// reads it back: a packet limit's burst of 0 is 5, and a helper's or
+    /// timeout's `l3proto` that names the table's own family is none.
+    pub(crate) fn echoed(&self, family: Family) -> Self {
+        let unless_the_tables = |l3: Option<u8>| l3.filter(|l3| *l3 != table_nfproto(family));
+        match self.clone() {
+            Self::Limit(mut limit) => {
+                if limit.kind == LimitKind::Packets && limit.burst == 0 {
+                    limit.burst = 5;
+                }
+                Self::Limit(limit)
+            }
+            Self::CtHelper(mut helper) => {
+                helper.family = unless_the_tables(helper.family);
+                Self::CtHelper(helper)
+            }
+            Self::CtTimeout(mut timeout) => {
+                timeout.family = unless_the_tables(timeout.family);
+                Self::CtTimeout(timeout)
+            }
+            other => other,
+        }
+    }
+
+    /// Is `current`, as the kernel reads it back, this configuration? Equal,
+    /// but for conntrack timeouts, which [read back with every
+    /// state](CtTimeoutObject::is_met_by). This is how the declarative diff
+    /// compares objects, and how to check a change's target against the
+    /// kernel. `self` is in the kernel's terms, as a change's target is: a
+    /// declaration that names its table's own family as `l3proto`, or leaves
+    /// a packet limit's burst at 0, reads back without the one and with a
+    /// burst of 5.
+    pub fn is_met_by(&self, current: &Self) -> bool {
+        match (self, current) {
+            (Self::CtTimeout(declared), Self::CtTimeout(current)) => declared.is_met_by(current),
+            _ => self == current,
+        }
+    }
 }
 
 /// A conntrack helper object (#703): `ct helper <name> { type "<helper>"
@@ -130,6 +170,11 @@ impl CtHelperObject {
 /// declared ones. The kernel cannot change the object in place, so a changed
 /// policy recreates it, and deleting it puts the connections holding it back
 /// on the namespace's timeouts.
+///
+/// The kernel keeps a timeout in jiffies, in 32 bits, and does not check the
+/// multiplication: above `u32::MAX / HZ` seconds (49 days at `HZ=1000`) it
+/// wraps. The object then reads back with another value than the declared
+/// one, and every apply recreates it.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,7 +212,10 @@ impl CtTimeoutObject {
     }
 
     /// Timeouts of another `protocol`, in seconds by its `CTA_TIMEOUT_*`
-    /// attribute.
+    /// attribute. The kernel ignores an attribute the protocol does not
+    /// have: nlink refuses one for TCP and UDP, whose states it knows, and
+    /// for the others the object reads back without it, so every apply
+    /// recreates it.
     pub fn new(protocol: u8, timeouts: impl IntoIterator<Item = (u16, u32)>) -> Self {
         Self {
             protocol,
@@ -194,12 +242,27 @@ impl CtTimeoutObject {
                 .iter()
                 .all(|(state, secs)| current.timeouts.get(state) == Some(secs))
     }
+
+    /// Refuse a state the protocol does not have. The kernel would ignore
+    /// the attribute and create the object without it.
+    pub(crate) fn check(&self) -> Result<()> {
+        let last = match self.protocol {
+            6 => TcpTimeout::Unack as u16,
+            17 => UdpTimeout::Replied as u16,
+            _ => u16::MAX,
+        };
+        match self.timeouts.keys().find(|s| !(1..=last).contains(*s)) {
+            Some(state) => Err(Error::invalid_message(format!(
+                "ct timeout: protocol {} has no state {state}",
+                self.protocol
+            ))),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A TCP conntrack state of a [`CtTimeoutObject`]: `enum ctattr_timeout_tcp`.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 #[non_exhaustive]
 pub enum TcpTimeout {
@@ -228,9 +291,7 @@ pub enum TcpTimeout {
 }
 
 /// A UDP conntrack state of a [`CtTimeoutObject`]: `enum ctattr_timeout_udp`.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 #[non_exhaustive]
 pub enum UdpTimeout {
@@ -240,9 +301,9 @@ pub enum UdpTimeout {
     Replied = 2,
 }
 
-/// The `NFPROTO_*` a helper object in a `family` table defaults to, and
-/// echoes: the table's own, `NFPROTO_INET` in an inet table, where it serves
-/// both.
+/// The `NFPROTO_*` a helper or timeout object in a `family` table defaults
+/// to, and echoes: the table's own, `NFPROTO_INET` in an inet table, where it
+/// serves both.
 fn table_nfproto(family: Family) -> u8 {
     family as u8
 }
@@ -506,17 +567,13 @@ pub(crate) fn parse_object(data: &[u8], family: Family) -> Option<ObjectInfo> {
 
 fn parse_state(object_type: u32, data: &[u8], family: Family) -> Option<ObjectState> {
     let attrs: Vec<(u16, &[u8])> = AttrIter::new(data).map(|(a, v)| (a & 0x7FFF, v)).collect();
-    let u64_of = |id| {
-        attrs
-            .iter()
-            .find(|(a, _)| *a == id)
-            .and_then(|(_, v)| get::u64_be(v).ok())
-    };
-    let u32_of = |id| {
-        attrs
-            .iter()
-            .find(|(a, _)| *a == id)
-            .and_then(|(_, v)| get::u32_be(v).ok())
+    let attr = |id| attrs.iter().find(|(a, _)| *a == id).map(|(_, v)| *v);
+    let u64_of = |id| attr(id).and_then(|v| get::u64_be(v).ok());
+    let u32_of = |id| attr(id).and_then(|v| get::u32_be(v).ok());
+    // An `l3proto`: the table's own reads as none, as it is declared.
+    let l3proto = |id| {
+        let l3 = u8::try_from(get::u16_be(attr(id)?).ok()?).ok()?;
+        Some((l3 != table_nfproto(family)).then_some(l3))
     };
     match ObjectType::from_u32(object_type)? {
         ObjectType::Counter => Some(ObjectState::Counter {
@@ -533,33 +590,20 @@ fn parse_state(object_type: u32, data: &[u8], family: Family) -> Option<ObjectSt
             })
         }
         ObjectType::Limit => super::expr::parse_limit_attrs(data).map(ObjectState::Limit),
-        ObjectType::CtHelper => {
-            let attr = |id| attrs.iter().find(|(a, _)| *a == id).map(|(_, v)| *v);
-            let l3 = attr(NFTA_CT_HELPER_L3PROTO).and_then(|v| get::u16_be(v).ok())?;
-            let l3 = u8::try_from(l3).ok()?;
-            Some(ObjectState::CtHelper(CtHelperObject {
-                helper: get::string(attr(NFTA_CT_HELPER_NAME)?).ok()?.to_string(),
-                protocol: *attr(NFTA_CT_HELPER_L4PROTO)?.first()?,
-                // The table's own reads as none, as it is declared.
-                family: (l3 != table_nfproto(family)).then_some(l3),
-            }))
-        }
-        ObjectType::CtTimeout => {
-            let attr = |id| attrs.iter().find(|(a, _)| *a == id).map(|(_, v)| *v);
-            let l3 = attr(NFTA_CT_TIMEOUT_L3PROTO).and_then(|v| get::u16_be(v).ok())?;
-            let l3 = u8::try_from(l3).ok()?;
-            let timeouts = AttrIter::new(attr(NFTA_CT_TIMEOUT_DATA)?)
+        ObjectType::CtHelper => Some(ObjectState::CtHelper(CtHelperObject {
+            helper: get::string(attr(NFTA_CT_HELPER_NAME)?).ok()?.to_string(),
+            protocol: *attr(NFTA_CT_HELPER_L4PROTO)?.first()?,
+            family: l3proto(NFTA_CT_HELPER_L3PROTO)?,
+        })),
+        ObjectType::CtTimeout => Some(ObjectState::CtTimeout(CtTimeoutObject {
+            protocol: *attr(NFTA_CT_TIMEOUT_L4PROTO)?.first()?,
+            family: l3proto(NFTA_CT_TIMEOUT_L3PROTO)?,
+            timeouts: AttrIter::new(attr(NFTA_CT_TIMEOUT_DATA)?)
                 .map(|(state, secs)| Some((state & 0x7FFF, get::u32_be(secs).ok()?)))
-                .collect::<Option<_>>()?;
-            Some(ObjectState::CtTimeout(CtTimeoutObject {
-                protocol: *attr(NFTA_CT_TIMEOUT_L4PROTO)?.first()?,
-                // The table's own reads as none, as it is declared.
-                family: (l3 != table_nfproto(family)).then_some(l3),
-                timeouts,
-            }))
-        }
+                .collect::<Option<_>>()?,
+        })),
         ObjectType::Secmark => {
-            let context = attrs.iter().find(|(a, _)| *a == NFTA_SECMARK_CTX)?.1;
+            let context = attr(NFTA_SECMARK_CTX)?;
             Some(ObjectState::Secmark(get::string(context).ok()?.to_string()))
         }
     }
@@ -679,6 +723,57 @@ mod tests {
             );
             let state = parse_state(ObjectType::CtTimeout as u32, &data, family).unwrap();
             assert_eq!(state.config(), Some(config));
+        }
+    }
+
+    /// An `l3proto` that names the table's own family is kept, and read
+    /// back, as none: that is the echo. Another family stays.
+    #[test]
+    fn an_l3proto_that_is_the_tables_own_family_is_echoed_as_none() {
+        let l3proto = |config: &ObjectConfig| match config {
+            ObjectConfig::CtHelper(h) => h.family,
+            ObjectConfig::CtTimeout(t) => t.family,
+            other => panic!("{other:?}"),
+        };
+        for config in [
+            ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6).family(2)),
+            ObjectConfig::CtTimeout(CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(2)),
+        ] {
+            for (family, echoed) in [(Family::Ip, None), (Family::Inet, Some(2))] {
+                let echo = config.echoed(family);
+                assert_eq!(l3proto(&echo), echoed, "{config:?} in {family}");
+                let state = parse_state(config.object_type() as u32, &data_in(&config, family), family);
+                assert_eq!(state.and_then(|s| s.config()), Some(echo));
+            }
+        }
+        // A byte limit keeps its burst of 0, a packet limit's is 5.
+        let packets = LimitExpr::packets(10, LimitUnit::Second);
+        let bytes = LimitExpr::bytes(crate::Bytes::new(1000), LimitUnit::Second);
+        assert_eq!(
+            ObjectConfig::Limit(packets.clone()).echoed(Family::Inet),
+            ObjectConfig::Limit(packets.burst(5))
+        );
+        assert_eq!(
+            ObjectConfig::Limit(bytes.clone()).echoed(Family::Inet),
+            ObjectConfig::Limit(bytes)
+        );
+    }
+
+    /// The kernel ignores a state the protocol does not have: TCP's and
+    /// UDP's are known, and anything else is refused.
+    #[test]
+    fn a_ct_timeout_state_its_protocol_does_not_have_is_refused() {
+        assert!(CtTimeoutObject::tcp([(TcpTimeout::Unack, 300)]).check().is_ok());
+        assert!(CtTimeoutObject::udp([(UdpTimeout::Replied, 120)]).check().is_ok());
+        assert!(CtTimeoutObject::udp([]).check().is_ok());
+        // Another protocol's states are its own to know (ICMP has one).
+        assert!(CtTimeoutObject::new(1, [(1, 30)]).check().is_ok());
+        for (protocol, state) in [(6, 12), (17, 3), (17, 0), (1, 0)] {
+            let refused = CtTimeoutObject::new(protocol, [(state, 5)]).check().unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!("invalid message: ct timeout: protocol {protocol} has no state {state}")
+            );
         }
     }
 

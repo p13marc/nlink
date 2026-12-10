@@ -691,9 +691,9 @@ async fn ct_timeouts_read_and_write_as_nft_does() -> nlink::Result<()> {
     let tcp = CtTimeoutObject::tcp([(TcpTimeout::Established, 3600), (TcpTimeout::TimeWait, 60)]);
     let udp4 = CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(2);
     conn.add_table("b", Family::Inet).await?;
-    conn.add_object(&Object::ct_timeout("b", "tcp-short", tcp).family(Family::Inet))
+    conn.add_object(&Object::ct_timeout("b", "tcp-short", tcp.clone()).family(Family::Inet))
         .await?;
-    conn.add_object(&Object::ct_timeout("b", "udp4", udp4).family(Family::Inet))
+    conn.add_object(&Object::ct_timeout("b", "udp4", udp4.clone()).family(Family::Inet))
         .await?;
     conn.add_chain(
         Chain::new("b", "pre")?
@@ -713,43 +713,16 @@ async fn ct_timeouts_read_and_write_as_nft_does() -> nlink::Result<()> {
     };
     assert_eq!(listed("b")?, listed("a")?, "nlink's table b, nft's table a");
 
-    for object in conn.list_objects_in("a", Family::Inet).await? {
-        let ObjectState::CtTimeout(timeout) = &object.state else {
-            panic!("{}: {:?}", object.name, object.state);
+    // nft's objects read back typed: what was declared, in every state of
+    // the protocol.
+    let read = conn.list_objects_in("a", Family::Inet).await?;
+    for (name, declared, states) in [("tcp-short", &tcp, 11), ("udp4", &udp4, 2)] {
+        let state = read.iter().find(|o| o.name == name).map(|o| &o.state);
+        let Some(ObjectState::CtTimeout(timeout)) = state else {
+            panic!("{name}: {state:?}");
         };
-        let (protocol, family, states, declared) = match object.name.as_str() {
-            "tcp-short" => (
-                6,
-                None,
-                11,
-                vec![
-                    (TcpTimeout::Established as u16, 3600),
-                    (TcpTimeout::TimeWait as u16, 60),
-                ],
-            ),
-            "udp4" => (17, Some(2), 2, vec![(UdpTimeout::Unreplied as u16, 60)]),
-            other => panic!("object {other}"),
-        };
-        assert_eq!(
-            (timeout.protocol, timeout.family),
-            (protocol, family),
-            "{}",
-            object.name
-        );
-        assert_eq!(
-            timeout.timeouts.len(),
-            states,
-            "every state of {}",
-            object.name
-        );
-        for (state, secs) in declared {
-            assert_eq!(
-                timeout.timeouts.get(&state),
-                Some(&secs),
-                "{} state {state}",
-                object.name
-            );
-        }
+        assert!(declared.is_met_by(timeout), "{name}: {timeout:?}");
+        assert_eq!(timeout.timeouts.len(), states, "every state of {name}");
     }
     let unknown = conn
         .list_rules("a", Family::Inet)
@@ -815,4 +788,56 @@ async fn a_declared_ct_timeout_sets_the_timeout_of_new_flows() -> nlink::Result<
         }
     })
     .await
+}
+
+/// An `l3proto` that names the table's own family, as nft(8)'s own example
+/// writes it (`table ip filter { ct timeout … { l3proto ip; … } }`), reads
+/// back as the table's: the declaration converges instead of being recreated
+/// by every apply, a timeout and a helper alike.
+#[tokio::test]
+async fn an_l3proto_that_is_the_tables_own_family_converges() -> nlink::Result<()> {
+    use crate::common::converge::{assert_converges, case};
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack", "nf_conntrack_ftp");
+
+    let table = |family, object: ObjectConfig| {
+        NftablesConfig::new().table("t", family, move |t| t.object("o", object))
+    };
+    let timeout = |l3| {
+        ObjectConfig::CtTimeout(CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(l3))
+    };
+    let helper = |l3| ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6).family(l3));
+    let cases = vec![
+        case("timeout, l3proto ip in ip", vec![table(Family::Ip, timeout(2))]),
+        case("timeout, l3proto ip6 in ip6", vec![table(Family::Ip6, timeout(10))]),
+        case("helper, l3proto ip in ip", vec![table(Family::Ip, helper(2))]),
+        case("helper, l3proto ip6 in ip6", vec![table(Family::Ip6, helper(10))]),
+    ];
+    assert_converges("nft-l3proto", cases).await
+}
+
+/// The kernel ignores a state the protocol does not have and creates the
+/// object without it, so the declaration would be recreated by every apply:
+/// nlink refuses it before it is sent.
+#[tokio::test]
+async fn a_ct_timeout_state_its_protocol_does_not_have_is_refused() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack");
+
+    let ns = TestNamespace::new("nft-cttimeout-state")?;
+    let conn = ns.connection_for::<Nftables>()?;
+    conn.add_table("t", Family::Ip).await?;
+    for (protocol, state) in [(17, 3), (6, 12), (17, 0)] {
+        let policy = CtTimeoutObject::new(protocol, [(1, 60), (state, 5)]);
+        let refused = conn
+            .add_object(&Object::ct_timeout("t", "o", policy).family(Family::Ip))
+            .await
+            .expect_err("a state the protocol does not have");
+        assert!(
+            refused.to_string().contains(&format!("no state {state}")),
+            "protocol {protocol}: {refused}"
+        );
+    }
+    assert!(conn.list_objects_in("t", Family::Ip).await?.is_empty());
+    Ok(())
 }

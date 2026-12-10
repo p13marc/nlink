@@ -207,7 +207,8 @@ fn changes_hold(
                         .and_then(NftObject::from_kernel)
                 };
                 (
-                    c.to().map(|t| read(t).is_some_and(|k| object_held(t, &k))),
+                    // A ct timeout reads back with the states it did not declare.
+                    c.to().map(|t| read(t).is_some_and(|k| t.config.is_met_by(&k.config))),
                     matches!(c, Change::Remove(t) if read(t).is_some()),
                 )
             }
@@ -349,23 +350,6 @@ async fn run_case<D: Declarative>(ns: &TestNamespace, case: &Case<D>) -> Result<
         check(ns).map_err(|why| format!("check after the last step: {why}"))?;
     }
     Ok(())
-}
-
-/// Does the kernel's object hold the declared one? A ct timeout reads back
-/// every state of its protocol, the undeclared ones from the namespace.
-fn object_held(
-    declared: &nlink::netlink::nftables::config::NftObject,
-    kernel: &nlink::netlink::nftables::config::NftObject,
-) -> bool {
-    use nlink::netlink::nftables::ObjectConfig;
-    match (&declared.config, &kernel.config) {
-        (ObjectConfig::CtTimeout(d), ObjectConfig::CtTimeout(k)) => {
-            let mut declared = declared.clone();
-            declared.config = kernel.config.clone();
-            d.is_met_by(k) && declared == *kernel
-        }
-        _ => declared == kernel,
-    }
 }
 
 /// Run every case in its own namespace, then fail once, listing every

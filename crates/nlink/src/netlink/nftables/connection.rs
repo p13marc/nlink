@@ -2904,6 +2904,9 @@ impl RawMessage {
 
 /// Append an object's table, name, type and data: a NEWOBJ's attributes.
 fn append_object(builder: &mut MessageBuilder, object: &Object) -> Result<()> {
+    if let super::object::ObjectConfig::CtTimeout(timeout) = &object.config {
+        timeout.check()?;
+    }
     append_object_key(
         builder,
         &object.table,
