@@ -1,20 +1,22 @@
-//! Named stateful objects — counters, quotas, limits, conntrack helpers —
+//! Named stateful objects — counters, quotas, limits, conntrack helpers and
+//! timeouts —
 //! and object maps, checked on traffic; declared objects keep their live
 //! state across applies, a quota is updated in place and a changed limit is
 //! recreated without moving the rules that use it.
 
 use std::net::Ipv4Addr;
 
+use nlink::netlink::netfilter::IpProtocol;
 use nlink::netlink::nftables::config::{Change, NftablesConfig};
 use nlink::netlink::nftables::types::{
     BaseChain, Chain, CtState, Family, FilterHook, LimitUnit, PacketField, Priority, Rule, Set,
     SetDataType, SetElement,
 };
 use nlink::netlink::nftables::{
-    CtHelperObject, LimitExpr, NftablesEvent, Object, ObjectConfig, ObjectState, ObjectType,
-    QuotaExpr, RuleExpr,
+    CtHelperObject, CtTimeoutObject, LimitExpr, NftablesEvent, Object, ObjectConfig, ObjectState,
+    ObjectType, QuotaExpr, RuleExpr, TcpTimeout, UdpTimeout,
 };
-use nlink::netlink::{Connection, Nftables};
+use nlink::netlink::{Connection, Netfilter, Nftables};
 use tokio_stream::StreamExt;
 
 use crate::common::converge::assert_transition;
@@ -654,4 +656,163 @@ async fn a_declared_secmark_marks_packets() -> nlink::Result<()> {
     assert_eq!(rule_packets(&conn, "t", Family::Inet, "out", 0).await?, 0);
     assert_eq!(rule_packets(&conn, "t", Family::Inet, "out", 2).await?, 3);
     Ok(())
+}
+
+// ============================================================================
+// Conntrack timeout objects
+// ============================================================================
+
+/// ct timeout objects as nft writes them decode typed, with every state of
+/// their protocol, and nlink installs the same objects and rules: `nft`
+/// lists the two tables alike.
+#[tokio::test]
+async fn ct_timeouts_read_and_write_as_nft_does() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack");
+
+    let ns = TestNamespace::new("nft-cttimeout")?;
+    let script = "table inet a {
+ ct timeout tcp-short { protocol tcp; policy = { established: 3600, time_wait: 60 }; }
+ ct timeout udp4 { protocol udp; l3proto ip; policy = { unreplied: 60 }; }
+ chain pre {
+  type filter hook prerouting priority 0;
+  meta l4proto tcp ct timeout set \"tcp-short\"
+  meta l4proto udp ct timeout set \"udp4\"
+ }
+}
+";
+    let file = std::env::temp_dir().join(format!("nlink-cttimeout-{}.nft", std::process::id()));
+    std::fs::write(&file, script).map_err(nlink::Error::from)?;
+    let installed = ns.exec("nft", &["-f", file.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&file);
+    installed?;
+
+    let conn = ns.connection_for::<Nftables>()?;
+    let tcp = CtTimeoutObject::tcp([(TcpTimeout::Established, 3600), (TcpTimeout::TimeWait, 60)]);
+    let udp4 = CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(2);
+    conn.add_table("b", Family::Inet).await?;
+    conn.add_object(&Object::ct_timeout("b", "tcp-short", tcp).family(Family::Inet))
+        .await?;
+    conn.add_object(&Object::ct_timeout("b", "udp4", udp4).family(Family::Inet))
+        .await?;
+    conn.add_chain(
+        Chain::new("b", "pre")?
+            .family(Family::Inet)
+            .base(BaseChain::filter(FilterHook::Prerouting, Priority::Filter)),
+    )
+    .await?;
+    let rule = || Rule::new("b", "pre").family(Family::Inet);
+    conn.add_rule(rule().match_l4proto(6).set_ct_timeout("tcp-short"))
+        .await?;
+    conn.add_rule(rule().match_l4proto(17).set_ct_timeout("udp4"))
+        .await?;
+
+    let listed = |table: &str| -> nlink::Result<String> {
+        let out = ns.exec("nft", &["list", "table", "inet", table])?;
+        Ok(out.replacen(&format!("table inet {table}"), "table inet T", 1))
+    };
+    assert_eq!(listed("b")?, listed("a")?, "nlink's table b, nft's table a");
+
+    for object in conn.list_objects_in("a", Family::Inet).await? {
+        let ObjectState::CtTimeout(timeout) = &object.state else {
+            panic!("{}: {:?}", object.name, object.state);
+        };
+        let (protocol, family, states, declared) = match object.name.as_str() {
+            "tcp-short" => (
+                6,
+                None,
+                11,
+                vec![
+                    (TcpTimeout::Established as u16, 3600),
+                    (TcpTimeout::TimeWait as u16, 60),
+                ],
+            ),
+            "udp4" => (17, Some(2), 2, vec![(UdpTimeout::Unreplied as u16, 60)]),
+            other => panic!("object {other}"),
+        };
+        assert_eq!(
+            (timeout.protocol, timeout.family),
+            (protocol, family),
+            "{}",
+            object.name
+        );
+        assert_eq!(
+            timeout.timeouts.len(),
+            states,
+            "every state of {}",
+            object.name
+        );
+        for (state, secs) in declared {
+            assert_eq!(
+                timeout.timeouts.get(&state),
+                Some(&secs),
+                "{} state {state}",
+                object.name
+            );
+        }
+    }
+    let unknown = conn
+        .list_rules("a", Family::Inet)
+        .await?
+        .iter()
+        .flat_map(|r| r.expressions())
+        .filter(|e| matches!(e, RuleExpr::Unknown { .. }))
+        .count();
+    assert_eq!(unknown, 0, "`ct timeout set` decodes typed");
+    Ok(())
+}
+
+/// An ip table whose output chain sets the UDP timeout policy `udp`, with
+/// `unreplied` seconds, on every new UDP flow.
+fn udp_timeout(unreplied: u32) -> NftablesConfig {
+    NftablesConfig::new().table("t", Family::Ip, move |t| {
+        t.chain("out", |c| {
+            c.base(BaseChain::filter(FilterHook::Output, Priority::Filter))
+        })
+        .object(
+            "udp",
+            ObjectConfig::CtTimeout(CtTimeoutObject::udp([(UdpTimeout::Unreplied, unreplied)])),
+        )
+        .rule_keyed("out", "udp", |r| r.match_l4proto(17).set_ct_timeout("udp"))
+    })
+}
+
+/// A declared ct timeout converges although the kernel reads back the
+/// states it did not declare, a new UDP flow gets its timeout instead of the
+/// namespace's 30 s, and a policy changed in place is recreated with its
+/// rule and applies to the next flow.
+#[tokio::test]
+async fn a_declared_ct_timeout_sets_the_timeout_of_new_flows() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!(
+        "nf_tables",
+        "nft_ct",
+        "nf_conntrack",
+        "nf_conntrack_netlink"
+    );
+
+    let ns = TestNamespace::new("nft-cttimeout-udp")?;
+    lo_up(&ns).await?;
+    let unreplied = [120, 600];
+    let steps = unreplied.map(udp_timeout);
+    assert_transition(&ns, &steps, false, async |i, _conn| {
+        let port = 40000 + u16::try_from(i).expect("few steps");
+        send_udp(&ns, &[(Ipv4Addr::LOCALHOST, port)], 1);
+        let nf: Connection<Netfilter> =
+            nlink::Connection::new_in(ns.name()).map_err(|e| e.to_string())?;
+        let entries = nf.get_conntrack().await.map_err(|e| e.to_string())?;
+        let timeout = entries
+            .iter()
+            .find(|e| e.proto == IpProtocol::Udp && e.orig.dst_port == Some(port))
+            .and_then(|e| e.timeout);
+        let expected = unreplied[i];
+        match timeout {
+            Some(t) if t + 5 >= expected && t <= expected => Ok(()),
+            other => Err(format!(
+                "step {}: timeout {other:?}, expected {expected} s",
+                i + 1
+            )),
+        }
+    })
+    .await
 }

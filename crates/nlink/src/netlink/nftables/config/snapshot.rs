@@ -170,6 +170,7 @@ impl RulesetSnapshot {
                             ObjectState::Limit(l)
                         }
                         ObjectConfig::CtHelper(h) => ObjectState::CtHelper(h.clone()),
+                        ObjectConfig::CtTimeout(t) => ObjectState::CtTimeout(t.clone()),
                         ObjectConfig::Secmark(c) => ObjectState::Secmark(c.clone()),
                     },
                     comment: None,

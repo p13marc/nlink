@@ -1,7 +1,9 @@
-//! Named stateful objects — counters, quotas, limits and conntrack helpers a
-//! table holds by name and rules share (`counter name "web"`, `quota name
-//! "q"`, `ct helper set "ftp-std"`), and that object maps pick per packet.
-//! ipset's per-element `counters` become a map of counter objects.
+//! Named stateful objects — counters, quotas, limits, conntrack helpers and
+//! timeouts a table holds by name and rules share (`counter name "web"`,
+//! `quota name "q"`, `ct helper set "ftp-std"`), and that object maps pick
+//! per packet. ipset's per-element `counters` become a map of counter objects.
+
+use std::collections::BTreeMap;
 
 use super::expr::{LimitExpr, QuotaExpr};
 use super::types::Family;
@@ -25,6 +27,8 @@ pub enum ObjectType {
     CtHelper = 3,
     /// `NFT_OBJECT_LIMIT`.
     Limit = 4,
+    /// `NFT_OBJECT_CT_TIMEOUT`.
+    CtTimeout = 7,
     /// `NFT_OBJECT_SECMARK`.
     Secmark = 8,
 }
@@ -36,6 +40,7 @@ impl ObjectType {
             2 => Some(Self::Quota),
             3 => Some(Self::CtHelper),
             4 => Some(Self::Limit),
+            7 => Some(Self::CtTimeout),
             8 => Some(Self::Secmark),
             _ => None,
         }
@@ -56,6 +61,8 @@ pub enum ObjectConfig {
     Limit(LimitExpr),
     /// A conntrack helper — see [`CtHelperObject`] (#703).
     CtHelper(CtHelperObject),
+    /// Conntrack timeouts — see [`CtTimeoutObject`].
+    CtTimeout(CtTimeoutObject),
     /// A security mark, by its LSM security context (#703): `secmark
     /// <name> { "system_u:object_r:ssh_server_packet_t:s0" }` under
     /// SELinux, a label such as `"unconfined"` under AppArmor. Given with
@@ -72,6 +79,7 @@ impl ObjectConfig {
             Self::Quota(_) => ObjectType::Quota,
             Self::Limit(_) => ObjectType::Limit,
             Self::CtHelper(_) => ObjectType::CtHelper,
+            Self::CtTimeout(_) => ObjectType::CtTimeout,
             Self::Secmark(_) => ObjectType::Secmark,
         }
     }
@@ -110,6 +118,126 @@ impl CtHelperObject {
         self.family = Some(nfproto);
         self
     }
+}
+
+/// A conntrack timeout object: `ct timeout <name> { protocol <proto>;
+/// [l3proto ip|ip6;] policy = { <state>: <seconds>, … }; }`, which a rule
+/// assigns with [`Rule::set_ct_timeout`](super::Rule::set_ct_timeout).
+///
+/// The states left out take the namespace's timeouts
+/// (`net.netfilter.nf_conntrack_*_timeout*`) when the object is created, and
+/// the kernel reads back every state: the declarative diff only compares the
+/// declared ones. The kernel cannot change the object in place, so a changed
+/// policy recreates it, and deleting it puts the connections holding it back
+/// on the namespace's timeouts.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CtTimeoutObject {
+    /// Its layer-4 protocol: 6 (TCP), 17 (UDP), ….
+    pub protocol: u8,
+    /// Its layer-3 family, `NFPROTO_IPV4` or `NFPROTO_IPV6`; `None`, the
+    /// table's (both, in an inet table).
+    pub family: Option<u8>,
+    /// Seconds per state, by the protocol's `CTA_TIMEOUT_*` attribute
+    /// ([`TcpTimeout`], [`UdpTimeout`]).
+    pub timeouts: BTreeMap<u16, u32>,
+}
+
+impl CtTimeoutObject {
+    /// Timeouts of TCP connections, in seconds per state.
+    pub fn tcp(timeouts: impl IntoIterator<Item = (TcpTimeout, u32)>) -> Self {
+        Self::new(
+            6,
+            timeouts
+                .into_iter()
+                .map(|(state, secs)| (state as u16, secs)),
+        )
+    }
+
+    /// Timeouts of UDP flows, in seconds per state.
+    pub fn udp(timeouts: impl IntoIterator<Item = (UdpTimeout, u32)>) -> Self {
+        Self::new(
+            17,
+            timeouts
+                .into_iter()
+                .map(|(state, secs)| (state as u16, secs)),
+        )
+    }
+
+    /// Timeouts of another `protocol`, in seconds by its `CTA_TIMEOUT_*`
+    /// attribute.
+    pub fn new(protocol: u8, timeouts: impl IntoIterator<Item = (u16, u32)>) -> Self {
+        Self {
+            protocol,
+            family: None,
+            timeouts: timeouts.into_iter().collect(),
+        }
+    }
+
+    /// For one layer-3 family only (`l3proto ip`).
+    pub fn family(mut self, nfproto: u8) -> Self {
+        self.family = Some(nfproto);
+        self
+    }
+
+    /// Is `current`, as the kernel reads it back with every state, this
+    /// object: same protocol and family, and every declared timeout? This is
+    /// how the declarative diff compares them, and how to check a change's
+    /// target, which carries the declared states only, against the kernel.
+    pub fn is_met_by(&self, current: &Self) -> bool {
+        self.protocol == current.protocol
+            && self.family == current.family
+            && self
+                .timeouts
+                .iter()
+                .all(|(state, secs)| current.timeouts.get(state) == Some(secs))
+    }
+}
+
+/// A TCP conntrack state of a [`CtTimeoutObject`]: `enum ctattr_timeout_tcp`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u16)]
+#[non_exhaustive]
+pub enum TcpTimeout {
+    /// `CTA_TIMEOUT_TCP_SYN_SENT`.
+    SynSent = 1,
+    /// `CTA_TIMEOUT_TCP_SYN_RECV`.
+    SynRecv = 2,
+    /// `CTA_TIMEOUT_TCP_ESTABLISHED`.
+    Established = 3,
+    /// `CTA_TIMEOUT_TCP_FIN_WAIT`.
+    FinWait = 4,
+    /// `CTA_TIMEOUT_TCP_CLOSE_WAIT`.
+    CloseWait = 5,
+    /// `CTA_TIMEOUT_TCP_LAST_ACK`.
+    LastAck = 6,
+    /// `CTA_TIMEOUT_TCP_TIME_WAIT`.
+    TimeWait = 7,
+    /// `CTA_TIMEOUT_TCP_CLOSE`.
+    Close = 8,
+    /// `CTA_TIMEOUT_TCP_SYN_SENT2`.
+    SynSent2 = 9,
+    /// `CTA_TIMEOUT_TCP_RETRANS`.
+    Retrans = 10,
+    /// `CTA_TIMEOUT_TCP_UNACK`.
+    Unack = 11,
+}
+
+/// A UDP conntrack state of a [`CtTimeoutObject`]: `enum ctattr_timeout_udp`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u16)]
+#[non_exhaustive]
+pub enum UdpTimeout {
+    /// `CTA_TIMEOUT_UDP_UNREPLIED`: a flow seen in one direction only.
+    Unreplied = 1,
+    /// `CTA_TIMEOUT_UDP_REPLIED`: a flow with replies.
+    Replied = 2,
 }
 
 /// The `NFPROTO_*` a helper object in a `family` table defaults to, and
@@ -175,6 +303,11 @@ impl Object {
         Self::new(table, name, ObjectConfig::CtHelper(helper))
     }
 
+    /// A named conntrack timeout policy (`ct timeout`).
+    pub fn ct_timeout(table: &str, name: &str, timeout: CtTimeoutObject) -> Self {
+        Self::new(table, name, ObjectConfig::CtTimeout(timeout))
+    }
+
     /// Set the address family (default `inet`).
     pub fn family(mut self, family: Family) -> Self {
         self.family = family;
@@ -228,6 +361,7 @@ impl ObjectInfo {
             ObjectState::Quota { .. } => Some(ObjectType::Quota),
             ObjectState::Limit(_) => Some(ObjectType::Limit),
             ObjectState::CtHelper(_) => Some(ObjectType::CtHelper),
+            ObjectState::CtTimeout(_) => Some(ObjectType::CtTimeout),
             ObjectState::Secmark(_) => Some(ObjectType::Secmark),
             ObjectState::Other { .. } => None,
         }
@@ -262,6 +396,8 @@ pub enum ObjectState {
     Limit(LimitExpr),
     /// A conntrack helper.
     CtHelper(CtHelperObject),
+    /// Conntrack timeouts, every state of the protocol.
+    CtTimeout(CtTimeoutObject),
     /// A security mark's context.
     Secmark(String),
     /// A kind nlink does not model (or a byte-rate limit): its
@@ -288,6 +424,7 @@ impl ObjectState {
             }
             Self::Limit(limit) => Some(ObjectConfig::Limit(limit.clone())),
             Self::CtHelper(h) => Some(ObjectConfig::CtHelper(h.clone())),
+            Self::CtTimeout(t) => Some(ObjectConfig::CtTimeout(t.clone())),
             Self::Secmark(context) => Some(ObjectConfig::Secmark(context.clone())),
             Self::Other { .. } => None,
         }
@@ -296,8 +433,8 @@ impl ObjectState {
 
 /// Append `NFTA_OBJ_DATA` for `config` in a `family` table: what
 /// `nft_obj_init` reads, in the shape the matching expression has. A
-/// helper's family goes as the kernel echoes it, the table's when none is
-/// declared.
+/// helper's or timeout's family goes as the kernel echoes it, the table's when
+/// none is declared.
 pub(crate) fn append_object_data(builder: &mut MessageBuilder, config: &ObjectConfig, family: Family) {
     let data = builder.nest_start(NFTA_OBJ_DATA | 0x8000);
     match config {
@@ -309,6 +446,16 @@ pub(crate) fn append_object_data(builder: &mut MessageBuilder, config: &ObjectCo
             let nfproto = h.family.unwrap_or_else(|| table_nfproto(family));
             builder.append_attr_u16_be(NFTA_CT_HELPER_L3PROTO, u16::from(nfproto));
             builder.append_attr(NFTA_CT_HELPER_L4PROTO, &[h.protocol]);
+        }
+        ObjectConfig::CtTimeout(t) => {
+            let nfproto = t.family.unwrap_or_else(|| table_nfproto(family));
+            builder.append_attr_u16_be(NFTA_CT_TIMEOUT_L3PROTO, u16::from(nfproto));
+            builder.append_attr(NFTA_CT_TIMEOUT_L4PROTO, &[t.protocol]);
+            let timeouts = builder.nest_start(NFTA_CT_TIMEOUT_DATA | 0x8000);
+            for (&state, &secs) in &t.timeouts {
+                builder.append_attr_u32_be(state, secs);
+            }
+            builder.nest_end(timeouts);
         }
         ObjectConfig::Secmark(context) => builder.append_attr_str(NFTA_SECMARK_CTX, context),
     }
@@ -397,6 +544,20 @@ fn parse_state(object_type: u32, data: &[u8], family: Family) -> Option<ObjectSt
                 family: (l3 != table_nfproto(family)).then_some(l3),
             }))
         }
+        ObjectType::CtTimeout => {
+            let attr = |id| attrs.iter().find(|(a, _)| *a == id).map(|(_, v)| *v);
+            let l3 = attr(NFTA_CT_TIMEOUT_L3PROTO).and_then(|v| get::u16_be(v).ok())?;
+            let l3 = u8::try_from(l3).ok()?;
+            let timeouts = AttrIter::new(attr(NFTA_CT_TIMEOUT_DATA)?)
+                .map(|(state, secs)| Some((state & 0x7FFF, get::u32_be(secs).ok()?)))
+                .collect::<Option<_>>()?;
+            Some(ObjectState::CtTimeout(CtTimeoutObject {
+                protocol: *attr(NFTA_CT_TIMEOUT_L4PROTO)?.first()?,
+                // The table's own reads as none, as it is declared.
+                family: (l3 != table_nfproto(family)).then_some(l3),
+                timeouts,
+            }))
+        }
         ObjectType::Secmark => {
             let context = attrs.iter().find(|(a, _)| *a == NFTA_SECMARK_CTX)?.1;
             Some(ObjectState::Secmark(get::string(context).ok()?.to_string()))
@@ -462,7 +623,7 @@ mod tests {
             ))
         );
         assert_eq!(limit(7), None);
-        assert_eq!(parse_state(7, &[], Family::Inet), None); // ct timeout
+        assert_eq!(parse_state(9, &[], Family::Inet), None); // synproxy
     }
 
     /// A secmark's context reads back as written (#703).
@@ -489,5 +650,68 @@ mod tests {
             let state = parse_state(ObjectType::CtHelper as u32, &data, family).unwrap();
             assert_eq!(state.config(), Some(config));
         }
+    }
+
+    /// A timeout policy sends its family as the kernel echoes it and reads
+    /// back as declared.
+    #[test]
+    fn a_ct_timeout_reads_back_as_declared() {
+        for (family, timeout, l3) in [
+            (
+                Family::Ip,
+                CtTimeoutObject::tcp([(TcpTimeout::Established, 3600), (TcpTimeout::TimeWait, 60)]),
+                2,
+            ),
+            (
+                Family::Inet,
+                CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]),
+                1,
+            ),
+            (Family::Inet, CtTimeoutObject::udp([]).family(10), 10),
+        ] {
+            let config = ObjectConfig::CtTimeout(timeout);
+            let data = data_in(&config, family);
+            let attrs: Vec<(u16, &[u8])> = AttrIter::new(&data).collect();
+            assert_eq!(
+                attrs[0],
+                (NFTA_CT_TIMEOUT_L3PROTO, &[0, l3][..]),
+                "{config:?}"
+            );
+            let state = parse_state(ObjectType::CtTimeout as u32, &data, family).unwrap();
+            assert_eq!(state.config(), Some(config));
+        }
+    }
+
+    /// The bytes `nft --debug=mnl` sends for `ct timeout ip t x { protocol
+    /// udp; l3proto ip; policy = { unreplied: 60 }; }`, its own `replied`
+    /// default left out.
+    #[test]
+    fn a_ct_timeout_is_encoded_as_nft_does() {
+        let config = ObjectConfig::CtTimeout(CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]));
+        #[rustfmt::skip]
+        let expected: &[u8] = &[
+            0x06, 0x00, 0x01, 0x00, 0, 2, 0, 0,  // l3proto ip
+            0x05, 0x00, 0x02, 0x00, 17, 0, 0, 0, // l4proto udp
+            0x0c, 0x00, 0x03, 0x80,              // policy, nested
+            0x08, 0x00, 0x01, 0x00, 0, 0, 0, 60, //   unreplied 60 s
+        ];
+        assert_eq!(data_in(&config, Family::Ip), expected);
+    }
+
+    /// The kernel reads back every state of the protocol: one it filled in
+    /// from the namespace does not make a declared policy differ, a declared
+    /// one changed does.
+    #[test]
+    fn a_ct_timeout_is_met_by_its_read_back_with_every_state() {
+        let declared = CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]);
+        let read_back =
+            CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60), (UdpTimeout::Replied, 120)]);
+        assert!(declared.is_met_by(&read_back));
+        let changed =
+            CtTimeoutObject::udp([(UdpTimeout::Unreplied, 30), (UdpTimeout::Replied, 120)]);
+        assert!(!declared.is_met_by(&changed));
+        assert!(!declared.clone().family(2).is_met_by(&read_back));
+        let tcp = CtTimeoutObject::new(6, [(1, 60), (2, 120)]);
+        assert!(!declared.is_met_by(&tcp));
     }
 }

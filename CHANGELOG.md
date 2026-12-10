@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- **Conntrack timeout objects.** `ObjectConfig::CtTimeout(CtTimeoutObject)`
+  (`Object::ct_timeout`) declares `ct timeout <name> { protocol tcp;
+  [l3proto ip;] policy = { established: 3600, … }; }`, `TcpTimeout` and
+  `UdpTimeout` naming the states, and `Rule::set_ct_timeout(name)` assigns it
+  to a connection: per-connection timeouts with `CAP_NET_ADMIN` alone, where
+  the `nf_conntrack_*` sysctls need a writable `/proc/sys`. Both are written
+  as nft writes them and decode typed (`ObjectState::CtTimeout`). The kernel
+  reads back every state of the protocol, filling the undeclared ones from
+  the namespace, so the diff compares the declared ones
+  (`CtTimeoutObject::is_met_by`): a declared policy converges, and a changed
+  one is recreated with the rules that use it.
+
 ## [0.33.0] - 2026-10-23
 
 > **The stream-marker release: a conntrack delete that flushed the table,

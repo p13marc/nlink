@@ -1273,6 +1273,17 @@ enum ObjectChange {
 /// live state. A limit's burst of 0 is the kernel's 5, as the writer sends
 /// it.
 fn object_change(declared: &ObjectConfig, current: Option<ObjectConfig>) -> ObjectChange {
+    // The kernel reads back every state of a timeout policy, the declared
+    // ones and the namespace's it filled in.
+    if let (ObjectConfig::CtTimeout(declared), Some(ObjectConfig::CtTimeout(current))) =
+        (declared, &current)
+    {
+        return if declared.is_met_by(current) {
+            ObjectChange::Nothing
+        } else {
+            ObjectChange::Recreate
+        };
+    }
     let normalize = |config: ObjectConfig| match config {
         ObjectConfig::Limit(mut limit) if limit.burst == 0 => {
             limit.burst = 5;
