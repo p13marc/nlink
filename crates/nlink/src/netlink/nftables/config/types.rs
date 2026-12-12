@@ -797,18 +797,24 @@ impl DeclaredSet {
     /// overlapping ranges is an error from the kernel).
     pub(crate) fn wire_elements(&self) -> Vec<SetElement> {
         use crate::netlink::nftables::interval;
-        if self.merges_ranges() && self.key_type.is_host_order() {
+        if !self.merges_ranges() {
+            return self.elements.clone();
+        }
+        // The catch-all element is no range, and is written as it is (#981).
+        let (star, ranges): (Vec<SetElement>, Vec<SetElement>) =
+            self.elements.iter().cloned().partition(SetElement::is_catchall);
+        let mut merged = if self.key_type.is_host_order() {
             // Merged as the numbers they are, in network order (#703).
-            let wire: Vec<SetElement> = self.elements.iter().map(SetElement::host_to_wire).collect();
+            let wire: Vec<SetElement> = ranges.iter().map(SetElement::host_to_wire).collect();
             interval::canonicalize_elements(&wire)
                 .iter()
                 .map(SetElement::wire_to_host)
                 .collect()
-        } else if self.merges_ranges() {
-            interval::canonicalize_elements(&self.elements)
         } else {
-            self.elements.clone()
-        }
+            interval::canonicalize_elements(&ranges)
+        };
+        merged.extend(star);
+        merged
     }
 
     /// Whether this is an interval set whose ranges merge where they touch

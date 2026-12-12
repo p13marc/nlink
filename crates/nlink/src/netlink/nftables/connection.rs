@@ -2099,8 +2099,9 @@ pub(crate) fn parse_set_elements(data: &[u8], out: &mut Vec<SetElement>) {
 }
 
 /// Decode one element nest: the `NFTA_SET_ELEM_KEY` → `NFTA_DATA_VALUE`
-/// key bytes and `NFTA_SET_ELEM_FLAGS`. An element without a key is kept
-/// only when it is the catch-all element.
+/// key bytes, `NFTA_SET_ELEM_FLAGS` and what the element carries. An
+/// element without a key is kept only when it is the catch-all element,
+/// which carries data, a timeout and a comment like any other (#981).
 fn parse_set_elem(elem: &[u8]) -> Option<SetElement> {
     let mut key = None;
     let mut key_end = None;
@@ -2151,21 +2152,20 @@ fn parse_set_elem(elem: &[u8]) -> Option<SetElement> {
             _ => {}
         }
     }
-    match key {
-        Some(key) => {
-            let element = SetElement::from_wire(key, flags)
-                .with_key_end(key_end)
-                .with_timers(timeout, expiration)
-                .with_statements(&statements)
-                .with_data(data);
-            Some(match comment {
-                Some(comment) => element.with_comment(comment),
-                None => element,
-            })
-        }
-        None if flags & NFT_SET_ELEM_CATCHALL != 0 => Some(SetElement::from_wire(Vec::new(), flags)),
-        None => None,
-    }
+    let key = match key {
+        Some(key) => key,
+        None if flags & NFT_SET_ELEM_CATCHALL != 0 => Vec::new(),
+        None => return None,
+    };
+    let element = SetElement::from_wire(key, flags)
+        .with_key_end(key_end)
+        .with_timers(timeout, expiration)
+        .with_statements(&statements)
+        .with_data(data);
+    Some(match comment {
+        Some(comment) => element.with_comment(comment),
+        None => element,
+    })
 }
 
 /// Extract a null-terminated string from attribute payload.
@@ -3084,6 +3084,12 @@ pub(crate) fn check_elements(set: &Set, elements: &[SetElement], write: ElementW
     for elem in elements {
         elem.check_for(set, write == ElementWrite::Delete)?;
     }
+    if elements.iter().filter(|e| e.is_catchall()).count() > 1 {
+        return Err(Error::invalid_message(format!(
+            "set {}: a set holds one catch-all element, and this list has more",
+            set.name
+        )));
+    }
     Ok(())
 }
 
@@ -3173,60 +3179,54 @@ fn wire_elements(
         ElementWrite::Delete => None,
     };
 
+    // One element with `key_end` as its inclusive end, or none. The
+    // catch-all element is one in every kind of set: no key, and its flag
+    // (#981).
+    let single = |e: &SetElement, key_end: Option<Vec<u8>>| {
+        vec![super::interval::WireElement {
+            key: e.key().to_vec(),
+            key_end,
+            flags: if e.is_catchall() { NFT_SET_ELEM_CATCHALL } else { 0 },
+            timeout: carry(e).0,
+            data: carry(e).1,
+            comment: comment(e),
+        }]
+    };
     // An interval set stores a range as a start and an end-plus-one
     // flagged INTERVAL_END (see `interval`) — except one of concatenated
     // keys, which stores it in one element with its inclusive end
     // (KEY_END); other sets one element each.
     // An element's timeout and map data go on its start: the kernel refuses
     // either on an interval end (EINVAL).
-    let wire = if set.ranges_per_field() {
-        elements
-            .iter()
-            .map(|e| {
-                vec![super::interval::WireElement {
-                    key: e.key().to_vec(),
-                    key_end: e.key_end().filter(|end| *end != e.key()).map(<[u8]>::to_vec),
-                    flags: 0,
-                    timeout: carry(e).0,
-                    data: carry(e).1,
-                    comment: comment(e),
-                }]
-            })
-            .collect()
-    } else if set.flags.contains(SetFlags::INTERVAL) {
-        elements
-            .iter()
-            .map(|e| {
+    let wire = elements
+        .iter()
+        .map(|e| {
+            if e.is_catchall() {
+                single(e, None)
+            } else if set.ranges_per_field() {
+                single(e, e.key_end().filter(|end| *end != e.key()).map(<[u8]>::to_vec))
+            } else if set.flags.contains(SetFlags::INTERVAL) {
                 let mut wire = super::interval::lower(&super::interval::range_of(e));
                 (wire[0].timeout, wire[0].data) = carry(e);
                 wire[0].comment = comment(e);
                 wire
-            })
-            .collect()
-    } else {
-        elements
-            .iter()
-            .map(|e| {
-                vec![super::interval::WireElement {
-                    key: e.key().to_vec(),
-                    key_end: None,
-                    flags: 0,
-                    timeout: carry(e).0,
-                    data: carry(e).1,
-                    comment: comment(e),
-                }]
-            })
-            .collect()
-    };
+            } else {
+                single(e, None)
+            }
+        })
+        .collect();
     Ok(wire)
 }
 
 /// One element of an `NFTA_SET_ELEM_LIST_ELEMENTS` nest.
 fn write_wire_element(builder: &mut MessageBuilder, elem: &super::interval::WireElement) -> Result<()> {
     let elem_nest = builder.nest_start(NFTA_LIST_ELEM | 0x8000);
-    let key_nest = builder.nest_start(NFTA_SET_ELEM_KEY | 0x8000);
-    builder.append_attr(NFTA_DATA_VALUE, &elem.key);
-    builder.nest_end(key_nest);
+    // The catch-all element is its flag: the kernel refuses a key with it.
+    if elem.flags & NFT_SET_ELEM_CATCHALL == 0 {
+        let key_nest = builder.nest_start(NFTA_SET_ELEM_KEY | 0x8000);
+        builder.append_attr(NFTA_DATA_VALUE, &elem.key);
+        builder.nest_end(key_nest);
+    }
     if let Some(end) = &elem.key_end {
         let end_nest = builder.nest_start(NFTA_SET_ELEM_KEY_END | 0x8000);
         builder.append_attr(NFTA_DATA_VALUE, end);

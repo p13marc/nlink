@@ -4843,6 +4843,23 @@ impl SetElement {
         Self::new(addr.to_vec())
     }
 
+    /// The catch-all element, `*`: what a lookup finds when no other
+    /// element matches (kernel 5.13+). In a map it carries data like any
+    /// other element, `* : drop`:
+    ///
+    /// ```
+    /// use nlink::netlink::nftables::{SetElement, Verdict};
+    ///
+    /// let fallback = SetElement::catchall().verdict(Verdict::Drop);
+    /// assert!(fallback.is_catchall() && fallback.key().is_empty());
+    /// ```
+    ///
+    /// It has no key, and a set holds at most one. Until 0.34 it was read
+    /// back without its data and could not be written (#981).
+    pub fn catchall() -> Self {
+        Self::from_wire(Vec::new(), super::NFT_SET_ELEM_CATCHALL)
+    }
+
     /// A range `[start, end]`, both inclusive, as raw keys in the set's key
     /// layout. Only an interval set ([`Set::interval`]) takes ranges.
     pub fn range(start: Vec<u8>, end_inclusive: Vec<u8>) -> Self {
@@ -5028,7 +5045,15 @@ impl SetElement {
     /// its timeout are not checked, and not sent.
     pub(crate) fn check_for(&self, set: &Set, deleting: bool) -> Result<()> {
         let want = set.key_type.len() as usize;
-        if self.key.len() != want {
+        // The catch-all element has no key, whatever the set's.
+        if self.is_catchall() {
+            if !self.key.is_empty() || self.key_end.is_some() {
+                return Err(Error::invalid_message(format!(
+                    "set {}: the catch-all element has no key",
+                    set.name
+                )));
+            }
+        } else if self.key.len() != want {
             return Err(Error::invalid_message(format!(
                 "set {}: element key is {} bytes, but key type {:?} is {want}",
                 set.name,

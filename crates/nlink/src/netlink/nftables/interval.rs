@@ -110,7 +110,9 @@ pub(crate) fn pair(elements: &[SetElement]) -> Vec<Range> {
 /// [`pair`], keeping what each range's start element carries — map data,
 /// a timeout, the time left — on the range element.
 pub(crate) fn pair_elements(elements: &[SetElement]) -> Vec<SetElement> {
-    let mut sorted: Vec<&SetElement> = elements.iter().collect();
+    // The catch-all element is no range: it has no key, so it sorted first
+    // and read as a range from nothing (#981). It comes last, as it was.
+    let mut sorted: Vec<&SetElement> = elements.iter().filter(|e| !e.is_catchall()).collect();
     sorted.sort_by(|a, b| {
         a.key()
             .cmp(b.key())
@@ -137,6 +139,7 @@ pub(crate) fn pair_elements(elements: &[SetElement]) -> Vec<SetElement> {
     if let Some(start) = open {
         ranges.push(to_top(start));
     }
+    ranges.extend(elements.iter().filter(|e| e.is_catchall()).cloned());
     ranges
 }
 

@@ -9,7 +9,7 @@ use std::net::Ipv4Addr;
 
 use nlink::netlink::nftables::{
     BaseChain, Chain, Family, LogExpr, LogLevel, NatHook, Priority, RedirExpr, Rule, Set,
-    SetElement, SetKeyType,
+    SetElement, SetElementData, SetKeyType, Verdict,
 };
 use nlink::netlink::{Connection, Nftables};
 
@@ -153,7 +153,8 @@ async fn a_catch_all_map_element_reads_back_with_its_verdict() -> nlink::Result<
     nlink::require_modules!("nf_tables");
     let (_ns, nft) = ruleset(
         "rg-nftcatchall",
-        "table ip t {\n map m { type ipv4_addr : verdict; elements = { 1.1.1.1 : accept, * : drop } }\n}\n",
+        "table ip t {\n map m { type ipv4_addr : verdict; elements = { 1.1.1.1 : accept, * : drop } }\n \
+         map im { type ipv4_addr : verdict; flags interval; elements = { 10.0.0.0/24 : accept, * : drop } }\n}\n",
     )?;
 
     let elements = nft.list_set_elements("t", "m", Family::Ip).await?;
@@ -163,11 +164,135 @@ async fn a_catch_all_map_element_reads_back_with_its_verdict() -> nlink::Result<
         .iter()
         .find(|e| e.is_catchall())
         .expect("the catch-all element is listed as one");
-    known_bug!(
-        981,
-        catch_all.data().is_some(),
+    assert_eq!(
+        catch_all.data(),
+        Some(&SetElementData::Verdict(Verdict::Drop)),
         "the catch-all element of `* : drop` has its verdict (it reads {catch_all:?})"
     );
+    assert_eq!(*catch_all, SetElement::catchall().verdict(Verdict::Drop));
+
+    // In an interval map it is still no range: it sorted first, with its
+    // empty key, and came back as a range from nothing.
+    let elements = nft.list_set_elements("t", "im", Family::Ip).await?;
+    assert_eq!(
+        elements,
+        [
+            SetElement::ipv4_range(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255))
+                .verdict(Verdict::Accept),
+            SetElement::catchall().verdict(Verdict::Drop),
+        ]
+    );
+    Ok(())
+}
+
+/// The lines of `nft list map ip t <map>` that hold its elements, as one
+/// string without spaces to compare across nft versions.
+fn listed_elements(ns: &TestNamespace, map: &str) -> nlink::Result<String> {
+    let listed = ns.exec("nft", &["list", "map", "ip", "t", map])?;
+    let at = listed.find("elements = {").map_or(listed.len(), |at| at + "elements = {".len());
+    let end = listed[at..].find('}').map_or(listed.len(), |end| at + end);
+    Ok(listed[at..end].split_whitespace().collect())
+}
+
+/// #981: a catch-all element can be written, and deleted. There was no
+/// constructor, and the writer never sent the flag.
+#[tokio::test]
+async fn a_catch_all_element_is_added_and_deleted() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let (ns, nft) = ruleset(
+        "rg-nftcatchallw",
+        "table ip t {\n map m { type ipv4_addr : verdict; }\n \
+         map im { type ipv4_addr : verdict; flags interval; }\n}\n",
+    )?;
+    let m = Set::new("t", "m").family(Family::Ip).vmap();
+    let im = Set::new("t", "im").family(Family::Ip).vmap().interval();
+    let star = SetElement::catchall().verdict(Verdict::Drop);
+
+    nft.add_set_elements(&m, &[SetElement::ipv4(Ipv4Addr::new(1, 1, 1, 1)).verdict(Verdict::Accept), star.clone()])
+        .await?;
+    assert_eq!(listed_elements(&ns, "m")?, "1.1.1.1:accept,*:drop");
+    let range = SetElement::ipv4_range(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255));
+    nft.add_set_elements(&im, &[range.verdict(Verdict::Accept), star.clone()])
+        .await?;
+    assert_eq!(listed_elements(&ns, "im")?, "10.0.0.0/24:accept,*:drop");
+
+    // A set holds one; a list with two is refused before it is sent.
+    let twice = nft.add_set_elements(&m, &[star.clone(), star.clone()]).await;
+    assert!(twice.is_err_and(|e| e.to_string().contains("one catch-all element")));
+
+    for (set, name, left) in [(&m, "m", "1.1.1.1:accept"), (&im, "im", "10.0.0.0/24:accept")] {
+        nft.del_set_elements(set, std::slice::from_ref(&star)).await?;
+        assert_eq!(listed_elements(&ns, name)?, left, "only the catch-all element is deleted");
+    }
+    Ok(())
+}
+
+/// #981: a declared map with a catch-all element converges, one whose
+/// verdict changes is replaced, and one nobody declared is removed by an
+/// exact apply. The diff put the kernel's in its removals, and the writer
+/// then refused it for its 0-byte key, on every apply.
+#[tokio::test]
+async fn a_declared_catch_all_element_converges_and_an_undeclared_one_goes() -> nlink::Result<()> {
+    use nlink::netlink::nftables::config::NftablesConfig;
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let ns = TestNamespace::new("rg-nftcatchalld")?;
+    let declared = |star: Option<Verdict>| {
+        NftablesConfig::new().table("t", Family::Ip, move |t| {
+            t.set("m", |s| {
+                let s = s.vmap().element(SetElement::ipv4(Ipv4Addr::new(1, 1, 1, 1)).verdict(Verdict::Accept));
+                match &star {
+                    Some(verdict) => s.element(SetElement::catchall().verdict(verdict.clone())),
+                    None => s,
+                }
+            })
+            .set("im", |s| {
+                let range = SetElement::ipv4_range(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255));
+                let s = s.vmap().interval().element(range.verdict(Verdict::Accept));
+                match &star {
+                    Some(verdict) => s.element(SetElement::catchall().verdict(verdict.clone())),
+                    None => s,
+                }
+            })
+        })
+    };
+    let steps = [
+        declared(Some(Verdict::Drop)),
+        declared(Some(Verdict::Accept)),
+        declared(None),
+    ];
+    let wanted = ["*:drop", "*:accept", ""];
+    crate::common::converge::assert_transition(&ns, &steps, false, async |i, _| {
+        for (map, first) in [("m", "1.1.1.1:accept"), ("im", "10.0.0.0/24:accept")] {
+            let want = [first, wanted[i]].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(",");
+            let have = listed_elements(&ns, map).map_err(|e| e.to_string())?;
+            if have != want {
+                return Err(format!("map {map} holds `{have}`, not `{want}`"));
+            }
+        }
+        Ok(())
+    })
+    .await?;
+
+    // Someone adds one by hand to each map: an exact apply removes it.
+    // (nft 1.0.6, CI's, cannot add one to an interval map; nlink does.)
+    let nft: Connection<Nftables> = Connection::new_in(ns.name())?;
+    ns.exec("nft", &["add", "element", "ip", "t", "m", "{ * : drop }"])?;
+    let im = Set::new("t", "im").family(Family::Ip).vmap().interval();
+    nft.add_set_elements(&im, &[SetElement::catchall().verdict(Verdict::Drop)])
+        .await?;
+    for map in ["m", "im"] {
+        assert!(listed_elements(&ns, map)?.ends_with("*:drop"), "{map} has its catch-all");
+    }
+    let config = declared(None);
+    let diff = config.diff(&nft).await?;
+    assert!(!diff.is_empty(), "the undeclared catch-all elements are a difference");
+    diff.apply(&nft).await?;
+    assert!(config.diff(&nft).await?.is_empty(), "and one apply removes them");
+    for (map, left) in [("m", "1.1.1.1:accept"), ("im", "10.0.0.0/24:accept")] {
+        assert_eq!(listed_elements(&ns, map)?, left);
+    }
     Ok(())
 }
 

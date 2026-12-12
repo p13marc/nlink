@@ -1313,18 +1313,30 @@ fn element_changes(
     use super::super::interval;
     let ensure = declared.element_mode() == SetElementMode::Ensure;
     if declared.merges_ranges() {
+        // The catch-all element is no range: it is compared as in any
+        // other set, by what it is and what it maps to (#981). Before,
+        // one the kernel held read as a range from an empty key, and an
+        // exact apply failed on the delete it could not write.
+        let star = |elements: &[SetElement]| elements.iter().find(|e| e.is_catchall()).cloned();
+        let (wanted_star, held_star) = (star(declared.elements()), star(current));
+        let same_star = wanted_star.as_ref().map(SetElement::data) == held_star.as_ref().map(SetElement::data);
+        let add_star = wanted_star.filter(|_| !same_star);
+        let remove_star = held_star.filter(|_| !same_star && (!ensure || add_star.is_some()));
         // Ranges compare as numbers: a host-order key in network order, and
         // back for the writer (#703).
         let swap = declared.key_type().is_host_order();
         let to_wire = |e: &SetElement| if swap { e.host_to_wire() } else { e.clone() };
         let to_host = |e: SetElement| if swap { e.wire_to_host() } else { e };
-        let current: Vec<SetElement> = current.iter().map(to_wire).collect();
+        let ranges = |elements: &[SetElement]| -> Vec<SetElement> {
+            elements.iter().filter(|e| !e.is_catchall()).map(to_wire).collect()
+        };
+        let current = ranges(current);
         // The declared elements, merged, with their timeouts (#483).
-        let wanted_elements: Vec<SetElement> = declared.wire_elements().iter().map(to_wire).collect();
+        let wanted_elements = ranges(&declared.wire_elements());
         let wanted: Vec<interval::Range> = wanted_elements.iter().map(interval::range_of).collect();
         let held: Vec<interval::Range> = current.iter().map(interval::range_of).collect();
         if interval::canonicalize(held.clone()) == interval::canonicalize(wanted.clone()) {
-            return (Vec::new(), Vec::new());
+            return (add_star.into_iter().collect(), remove_star.into_iter().collect());
         }
         let to_add: Vec<SetElement> = if ensure {
             // Ensure keeps what the kernel holds, so a declared range that
@@ -1362,8 +1374,8 @@ fn element_changes(
                 .collect()
         };
         return (
-            to_add.into_iter().map(to_host).collect(),
-            to_remove.into_iter().map(to_host).collect(),
+            to_add.into_iter().map(to_host).chain(add_star).collect(),
+            to_remove.into_iter().map(to_host).chain(remove_star).collect(),
         );
     }
     // A map element whose data changed is removed and added again; the
