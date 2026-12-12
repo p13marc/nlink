@@ -1782,7 +1782,7 @@ pub(crate) fn diff_snapshot(
     for a in &diff.addresses_to_add {
         if let Some((ifindex, why)) = cause_of(&a.dev)
             && current_addresses.iter().any(|c| {
-                c.ifindex() == ifindex && c.address() == Some(&a.address) && c.prefix_len() == a.prefix_len
+                c.ifindex() == ifindex && c.primary_address() == Some(&a.address) && c.prefix_len() == a.prefix_len
             })
         {
             diff.addresses_readded.push((a.clone(), format!("re-add: {why}")));

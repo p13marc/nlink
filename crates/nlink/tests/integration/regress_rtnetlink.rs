@@ -665,10 +665,14 @@ async fn a_point_to_point_address_is_found_and_deleted_by_its_local_address() ->
     let local: IpAddr = "10.0.0.1".parse().expect("an address");
 
     let found = conn.get_address_by_ip(local).await?;
-    known_bug!(
-        932,
+    assert!(
         found.is_some(),
         "get_address_by_ip finds a point-to-point address by its local address"
+    );
+    let peer: IpAddr = "10.0.0.2".parse().expect("an address");
+    assert!(
+        conn.get_address_by_ip(peer).await?.is_none(),
+        "and not by its peer, which is another host's address"
     );
 
     let deleted = conn.del_address("d0", local, 32).await;
@@ -677,12 +681,95 @@ async fn a_point_to_point_address_is_found_and_deleted_by_its_local_address() ->
         left.iter().any(|(local, _)| local == "192.0.2.1"),
         "the other address on d0 is not what the delete named: {left:?}"
     );
-    known_bug!(
-        932,
+    assert!(
         deleted.is_ok() && !left.iter().any(|(local, _)| local == "10.0.0.1"),
         "del_address removes a point-to-point address named by its local address (got {}, left {left:?})",
         said(&deleted)
     );
+    Ok(())
+}
+
+/// #932, in each family and through every delete: an address added with a
+/// peer is found by its local address, deleted by it, and flushed; two that
+/// share a local address are told apart by the peer, not guessed at.
+#[tokio::test]
+async fn point_to_point_addresses_are_known_by_their_local_address() -> nlink::Result<()> {
+    use nlink::netlink::addr::{Ipv4Address, Ipv6Address};
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-ptp2")?;
+    let conn = ns.connection()?;
+    ip_all(
+        &ns,
+        &[&["link", "add", "d0", "type", "dummy"], &["link", "set", "d0", "up"]],
+    )?;
+    let v4 = |last: u8| Ipv4Addr::new(10, 0, 0, last);
+    let v6 = |last: u16| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last);
+    let seed = async || -> nlink::Result<()> {
+        conn.add_address(Ipv4Address::new("d0", v4(1), 32).peer(v4(2))).await?;
+        conn.add_address(Ipv6Address::new("d0", v6(1), 128).peer(v6(2)).nodad()).await?;
+        // What must survive a delete of the others.
+        conn.add_address(Ipv4Address::new("d0", Ipv4Addr::new(192, 0, 2, 1), 24)).await?;
+        conn.add_address(Ipv6Address::new("d0", v6(0x99), 64).nodad()).await
+    };
+    let locals = |family: &str| -> Vec<String> {
+        let links = items(&ip_json(&ns, &[family, "addr", "show", "dev", "d0", "scope", "global"]).expect("ip addr"));
+        // `ip` prints `{}` for an address the scope filter leaves out.
+        let mut all: Vec<String> = links
+            .iter()
+            .flat_map(|l| items(&l["addr_info"]))
+            .filter_map(|a| a.get("local").map(text))
+            .collect();
+        all.sort();
+        all
+    };
+
+    seed().await?;
+    assert_eq!(locals("-4"), ["10.0.0.1", "192.0.2.1"], "seeded");
+    assert_eq!(locals("-6"), ["2001:db8::1", "2001:db8::99"], "seeded");
+    for (local, peer) in [(IpAddr::V4(v4(1)), IpAddr::V4(v4(2))), (IpAddr::V6(v6(1)), IpAddr::V6(v6(2)))] {
+        let found = conn.get_address_by_ip(local).await?;
+        assert!(
+            found.as_ref().is_some_and(|a| a.peer() == Some(&peer)),
+            "{local} is found, with its peer {peer}: {found:?}"
+        );
+        assert!(conn.get_address_by_ip(peer).await?.is_none(), "{peer} is not d0's address");
+    }
+
+    // By the local address, through the bare delete and the `if_exists` one.
+    conn.del_address("d0", IpAddr::V6(v6(1)), 128).await?;
+    assert!(
+        conn.del_address_if_exists("d0", IpAddr::V4(v4(1)), 32).await?,
+        "a point-to-point address that is there is deleted, not reported absent"
+    );
+    assert_eq!(locals("-4"), ["192.0.2.1"]);
+    assert_eq!(locals("-6"), ["2001:db8::99"]);
+    assert!(
+        !conn.del_address_if_exists("d0", IpAddr::V4(v4(1)), 32).await?,
+        "and one that is gone still reads as absent"
+    );
+
+    // Two with one local address: the delete does not pick one.
+    conn.add_address(Ipv4Address::new("d0", v4(1), 32).peer(v4(2))).await?;
+    conn.add_address(Ipv4Address::new("d0", v4(1), 32).peer(v4(3))).await?;
+    let ambiguous = conn.del_address("d0", IpAddr::V4(v4(1)), 32).await;
+    assert!(
+        ambiguous.as_ref().is_err_and(|e| e.to_string().contains("10.0.0.2, 10.0.0.3")),
+        "a local address two point-to-point addresses share: {}",
+        said(&ambiguous)
+    );
+    assert_eq!(locals("-4"), ["10.0.0.1", "10.0.0.1", "192.0.2.1"], "nothing was deleted");
+    conn.del_address_config(Ipv4Address::new("d0", v4(1), 32).peer(v4(3))).await?;
+    let left = v4_addresses(&ns, "d0");
+    assert!(
+        left.contains(&("10.0.0.1".to_string(), "10.0.0.2".to_string())) && left.len() == 2,
+        "the one named by its peer went: {left:?}"
+    );
+
+    // A flush takes them all.
+    conn.add_address(Ipv6Address::new("d0", v6(1), 128).peer(v6(2)).nodad()).await?;
+    conn.flush_addresses("d0").await?;
+    assert_eq!((locals("-4"), locals("-6")), (vec![], vec![]), "flushed");
     Ok(())
 }
 

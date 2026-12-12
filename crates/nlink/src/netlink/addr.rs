@@ -61,7 +61,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use super::{
     builder::MessageBuilder,
     connection::Connection,
-    error::Result,
+    error::{Error, Result},
     interface_ref::InterfaceRef,
     message::{NLM_F_ACK, NLM_F_REQUEST, NlMsgType},
     protocol::Route,
@@ -108,6 +108,17 @@ pub trait AddressConfig: Send + Sync {
     ///
     /// The `ifindex` parameter is the resolved interface index.
     fn write_delete(&self, builder: &mut MessageBuilder, ifindex: u32) -> Result<()>;
+
+    /// The IPv4 address a delete of this names by its local address and
+    /// prefix alone, with no peer. `None` for anything else.
+    ///
+    /// The kernel finds an IPv4 address by `IFA_LOCAL` and by
+    /// `IFA_ADDRESS`, which on a point-to-point address is the peer. A
+    /// delete that names no peer therefore misses such an address, and
+    /// [`Connection::del_address_config`] looks the peer up for it (#932).
+    fn local_only_v4(&self) -> Option<(Ipv4Addr, u8)> {
+        None
+    }
 }
 
 /// Cache info structure for address lifetimes.
@@ -435,6 +446,10 @@ impl AddressConfig for Ipv4Address {
         );
 
         Ok(())
+    }
+
+    fn local_only_v4(&self) -> Option<(Ipv4Addr, u8)> {
+        self.peer.is_none().then_some((self.address, self.prefix_len))
     }
 }
 
@@ -934,15 +949,63 @@ impl Connection<Route> {
     }
 
     /// Delete an IP address using a typed config.
+    ///
+    /// An IPv4 point-to-point address is two addresses to the kernel, the
+    /// local one and the peer, and a delete has to name both. A config
+    /// with no [`peer`](Ipv4Address::peer), which is what
+    /// [`del_address`](Self::del_address) and its siblings send, finds the
+    /// peer by itself: when the kernel knows no such address, the device's
+    /// addresses are read, and the one with this local address and prefix
+    /// is deleted with its peer. Until 0.34 that delete failed with
+    /// `EADDRNOTAVAIL`, which `del_address_if_exists` reads as "not
+    /// there" (#932).
+    ///
+    /// # Errors
+    ///
+    /// Two point-to-point addresses on the device share the local address
+    /// and prefix: name the one to delete with its peer.
     pub async fn del_address_config<A: AddressConfig>(&self, config: A) -> Result<()> {
         let ifindex = self.resolve_interface(config.interface_ref()).await?;
 
         let mut builder = MessageBuilder::new(NlMsgType::RTM_DELADDR, NLM_F_REQUEST | NLM_F_ACK);
 
         config.write_delete(&mut builder, ifindex)?;
-        self.send_ack(builder)
-            .await
-            .map_err(|e| e.with_context("del_address"))
+        let not_there = match self.send_ack(builder).await {
+            Err(e) if e.errno() == Some(libc::EADDRNOTAVAIL) => e,
+            sent => return sent.map_err(|e| e.with_context("del_address")),
+        };
+        let Some((local, prefix_len)) = config.local_only_v4() else {
+            return Err(not_there.with_context("del_address"));
+        };
+        let peers: Vec<Ipv4Addr> = self
+            .get_addresses_by_index(ifindex)
+            .await?
+            .iter()
+            .filter(|a| a.local() == Some(&IpAddr::V4(local)) && a.prefix_len() == prefix_len)
+            .filter_map(|a| match a.peer() {
+                Some(IpAddr::V4(peer)) => Some(*peer),
+                _ => None,
+            })
+            .collect();
+        match peers[..] {
+            [] => Err(not_there.with_context("del_address")),
+            [peer] => {
+                let mut builder =
+                    MessageBuilder::new(NlMsgType::RTM_DELADDR, NLM_F_REQUEST | NLM_F_ACK);
+                Ipv4Address::with_index(ifindex, local, prefix_len)
+                    .peer(peer)
+                    .write_delete(&mut builder, ifindex)?;
+                self.send_ack(builder)
+                    .await
+                    .map_err(|e| e.with_context("del_address"))
+            }
+            _ => Err(Error::invalid_message(format!(
+                "del_address: {local}/{prefix_len} is the local address of {} point-to-point \
+                 addresses on the device (peers {}): name one with `Ipv4Address::peer`",
+                peers.len(),
+                peers.iter().map(Ipv4Addr::to_string).collect::<Vec<_>>().join(", ")
+            ))),
+        }
     }
 
     /// Replace an IP address (add or update).
@@ -1004,24 +1067,31 @@ impl Connection<Route> {
         let addresses = self.get_addresses_by_index(ifindex).await?;
 
         for addr in addresses {
-            if let (Some(address), Some(prefix_len)) = (addr.address, Some(addr.prefix_len())) {
-                // Skip loopback addresses on loopback interface (index 1 is typically lo)
-                if ifindex == 1
-                    && (address == IpAddr::V4(Ipv4Addr::LOCALHOST)
-                        || address == IpAddr::V6(Ipv6Addr::LOCALHOST))
-                {
-                    continue;
-                }
+            // The local address: `IFA_ADDRESS` is the peer on a
+            // point-to-point address (#932).
+            let Some(address) = addr.primary_address().copied() else {
+                continue;
+            };
+            // Skip loopback addresses on loopback interface (index 1 is typically lo)
+            if ifindex == 1
+                && (address == IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    || address == IpAddr::V6(Ipv6Addr::LOCALHOST))
+            {
+                continue;
+            }
 
-                if let Err(e) = self
-                    .del_address_by_index(ifindex, address, prefix_len)
-                    .await
-                {
-                    // Ignore "not found" errors (race condition)
-                    if !e.is_not_found() {
-                        return Err(e);
-                    }
+            let deleted = match (address, addr.peer()) {
+                (IpAddr::V4(local), Some(IpAddr::V4(peer))) => {
+                    let config = Ipv4Address::with_index(ifindex, local, addr.prefix_len());
+                    self.del_address_config(config.peer(*peer)).await
                 }
+                _ => self.del_address_by_index(ifindex, address, addr.prefix_len()).await,
+            };
+            // Ignore "not found" errors (race condition)
+            if let Err(e) = deleted
+                && !e.is_not_found()
+            {
+                return Err(e);
             }
         }
 

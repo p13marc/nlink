@@ -2572,7 +2572,7 @@ async fn address_present(conn: &Connection<Route>, addr: &DeclaredAddress) -> Re
         .get_addresses_by_index(link.ifindex())
         .await?
         .iter()
-        .any(|a| a.address == Some(addr.address) && a.prefix_len() == addr.prefix_len))
+        .any(|a| a.primary_address() == Some(&addr.address) && a.prefix_len() == addr.prefix_len))
 }
 
 async fn del_route(conn: &Connection<Route>, route: &DeclaredRoute) -> Result<bool> {
