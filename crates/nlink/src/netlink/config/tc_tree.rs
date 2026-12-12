@@ -1063,12 +1063,44 @@ fn value_keys(kind: &str) -> Vec<u16> {
     }
 }
 
+/// Reduce a filter's attributes, as sent or as dumped, to what a
+/// declaration says, and return its `skip_hw` / `skip_sw` flags (#965).
+///
+/// Two attributes are not echoed as they were sent:
+///
+/// - the flags (`TCA_FLOWER_FLAGS`, `TCA_MATCHALL_FLAGS`, `TCA_U32_FLAGS`)
+///   come back with a status bit, `not_in_hw` or `in_hw`, and come back
+///   from a filter that sent none. They are taken out of the attributes
+///   and compared as the two bits a request can set;
+/// - `TCA_U32_MARK` is `struct tc_u32_mark { val, mask, success }`, and
+///   the kernel dumps `success` as the filter's hit counter. Only the
+///   value and the mask are kept.
+///
+/// Compared byte for byte, a filter with `skip_hw` was deleted and added
+/// on every apply, and a u32 `match_mark` once marked traffic had met it.
+fn as_declared(kind: &str, attrs: &mut BTreeMap<u16, Vec<u8>>) -> u32 {
+    use crate::netlink::types::tc::filter::{
+        flower::{TCA_CLS_FLAGS_SKIP_HW, TCA_CLS_FLAGS_SKIP_SW},
+        u32::TCA_U32_MARK,
+    };
+    if kind == "u32"
+        && let Some(mark) = attrs.get_mut(&TCA_U32_MARK)
+    {
+        mark.truncate(8);
+    }
+    let (flags_attr, _) = super::preserve::filter_dump_fixups(kind);
+    flags_attr
+        .and_then(|id| attrs.remove(&id))
+        .and_then(|v| Some(u32::from_ne_bytes(v.get(..4)?.try_into().ok()?)))
+        .map_or(0, |flags| flags & (TCA_CLS_FLAGS_SKIP_HW | TCA_CLS_FLAGS_SKIP_SW))
+}
+
 impl DeclaredFilter {
     /// Whether `live` is this filter: the same kind and protocol, every
     /// attribute the spec writes there byte for byte (a flower's keys, a
-    /// classid), no value attribute it does not write, and the same actions
-    /// as far as [`ActionSummary`] reads them. A redirect whose target does
-    /// not exist matches nothing.
+    /// classid), no value attribute it does not write, the same `skip_hw`
+    /// and `skip_sw`, and the same actions as far as [`ActionSummary`]
+    /// reads them. A redirect whose target does not exist matches nothing.
     pub(crate) fn matches(&self, live: &TcMessage, ifindexes: &HashMap<String, u32>) -> bool {
         let kind = self.spec.kind();
         if live.kind() != Some(kind)
@@ -1087,7 +1119,11 @@ impl DeclaredFilter {
             return false;
         }
         let (mut want_attrs, want_actions) = split_filter(kind, &b.as_bytes()[start..]);
-        let (have_attrs, have_actions) = split_filter(kind, live.raw_options().unwrap_or(&[]));
+        let (mut have_attrs, have_actions) = split_filter(kind, live.raw_options().unwrap_or(&[]));
+        let flags = (as_declared(kind, &mut want_attrs), as_declared(kind, &mut have_attrs));
+        if flags.0 != flags.1 {
+            return false;
+        }
         if kind == "flower" {
             use crate::netlink::{filter::flower_dumped_eth_type, types::tc::filter::flower::TCA_FLOWER_KEY_ETH_TYPE};
             let echo = flower_dumped_eth_type(|id| want_attrs.get(&id).and_then(|v| v.get(..2)?.try_into().ok()));
@@ -1804,6 +1840,47 @@ impl TcBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #965: the flags a dump reports carry a status bit a request never
+    /// sends, and a u32 mark's third word is a counter.
+    #[test]
+    fn a_dump_compares_as_the_request_it_answers() {
+        use crate::netlink::types::tc::filter::{flower, matchall, u32};
+        let word = |v: u32| v.to_ne_bytes().to_vec();
+        for (kind, flags_attr) in [
+            ("flower", flower::TCA_FLOWER_FLAGS),
+            ("matchall", matchall::TCA_MATCHALL_FLAGS),
+            ("u32", u32::TCA_U32_FLAGS),
+        ] {
+            // (sent, dumped): skip_hw comes back with not_in_hw; nothing
+            // comes back as not_in_hw alone.
+            for (sent, dumped) in [(Some(1u32), 9u32), (None, 8), (Some(2), 2 | 4)] {
+                let mut want: BTreeMap<u16, Vec<u8>> = sent.map(|f| (flags_attr, word(f))).into_iter().collect();
+                let mut have = BTreeMap::from([(flags_attr, word(dumped))]);
+                assert_eq!(
+                    as_declared(kind, &mut want),
+                    as_declared(kind, &mut have),
+                    "{kind}: sent {sent:?}, dumped {dumped:#x}"
+                );
+                assert!(want.is_empty() && have.is_empty(), "{kind}: the flags are out of the attributes");
+            }
+            // skip_hw and skip_sw are still told apart, and from neither.
+            let flags = |f: u32| as_declared(kind, &mut BTreeMap::from([(flags_attr, word(f))]));
+            assert_ne!(flags(1 | 8), flags(2 | 4));
+            assert_ne!(flags(1 | 8), flags(8));
+        }
+        let mark = |success: u32| {
+            let mut attrs = BTreeMap::from([(u32::TCA_U32_MARK, [word(0x10), word(0xff), word(success)].concat())]);
+            as_declared("u32", &mut attrs);
+            attrs
+        };
+        assert_eq!(mark(0), mark(5), "a mark's hit counter is not compared");
+        assert_eq!(mark(0)[&u32::TCA_U32_MARK].len(), 8);
+        // Another kind's attribute 10 is left whole.
+        let mut flower_attrs = BTreeMap::from([(u32::TCA_U32_MARK, vec![0u8; 12])]);
+        as_declared("flower", &mut flower_attrs);
+        assert_eq!(flower_attrs[&u32::TCA_U32_MARK].len(), 12);
+    }
     use crate::netlink::config::NetworkConfig;
     use crate::util::Rate;
 

@@ -615,3 +615,136 @@ async fn a_filter_on_an_ingress_qdisc_is_listed_once() -> nlink::Result<()> {
     );
     Ok(())
 }
+
+/// #965: a declared filter with `skip_hw` converges. The comparison was
+/// byte for byte over the flags attribute, and a dump adds a status bit
+/// to it (`not_in_hw`): the filter was deleted and added on every apply.
+#[tokio::test]
+async fn a_declared_filter_with_skip_hw_converges() -> nlink::Result<()> {
+    use nlink::netlink::config::NetworkConfig;
+    use nlink::netlink::filter::U32Filter;
+    use nlink::netlink::tc::HtbClassConfig;
+    use nlink::Rate;
+
+    use crate::common::converge::{assert_converges, case};
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "cls_flower", "cls_matchall", "cls_u32");
+
+    fn tree(filter: impl Into<nlink::netlink::config::FilterSpec> + Clone + Send + Sync + 'static) -> NetworkConfig {
+        NetworkConfig::new()
+            .link("d0", |l| l.dummy().up())
+            .qdisc("d0", |q| q.htb().default_class(0x10))
+            .tc("d0", move |t| {
+                t.class(h(1, 0), h(1, 0x10), HtbClassConfig::new(Rate::mbit(10))).filter(
+                    h(1, 0),
+                    FilterPriority::new(1),
+                    EthProto::IP,
+                    filter.clone(),
+                )
+            })
+    }
+    // `tc` shows the flag, so the filter that converged is the one declared.
+    let shows_skip_hw = |ns: &TestNamespace| -> Result<(), String> {
+        let out = ns
+            .exec("tc", &["filter", "show", "dev", "d0", "parent", "1:"])
+            .map_err(|e| e.to_string())?;
+        if out.contains("skip_hw") { Ok(()) } else { Err(format!("tc shows no skip_hw:\n{out}")) }
+    };
+    let flower = || FlowerFilter::new().ip_proto_udp().dst_port(53).classid(h(1, 0x10));
+    let matchall = || MatchallFilter::new().classid(h(1, 0x10));
+    let u32 = || U32Filter::new().match_dst_port(80).classid(h(1, 0x10));
+    assert_converges(
+        "rg-skiphw",
+        vec![
+            case("flower skip_hw", vec![tree(flower().skip_hw())]).check(shows_skip_hw),
+            case("matchall skip_hw", vec![tree(matchall().skip_hw())]).check(shows_skip_hw),
+            case("u32 skip_hw", vec![tree(u32().skip_hw())]).check(shows_skip_hw),
+            // The flag is still compared: with it, without it, with it.
+            case(
+                "flower gains and loses skip_hw",
+                vec![tree(flower()), tree(flower().skip_hw()), tree(flower())],
+            )
+            .check(move |ns| match shows_skip_hw(ns) {
+                Ok(()) => Err("skip_hw is still set after the declaration dropped it".to_string()),
+                Err(_) => Ok(()),
+            }),
+        ],
+    )
+    .await
+}
+
+/// #965: a declared u32 `match_mark` still converges once marked traffic
+/// has gone through it. `TCA_U32_MARK` is `{ val, mask, success }`, and the
+/// kernel dumps `success` as the filter's hit counter.
+#[tokio::test]
+async fn a_declared_u32_mark_match_converges_after_traffic() -> nlink::Result<()> {
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::os::fd::AsRawFd;
+
+    use nlink::netlink::config::NetworkConfig;
+    use nlink::netlink::filter::U32Filter;
+    use nlink::netlink::tc::HtbClassConfig;
+    use nlink::Rate;
+
+    use crate::common::traffic::in_ns;
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "cls_u32");
+    let ns = TestNamespace::new("rg-u32mark")?;
+    let conn = ns.connection()?;
+    let cfg = NetworkConfig::new()
+        .link("d0", |l| l.dummy().up())
+        .address("d0", "10.97.0.1/24")
+        .expect("an address")
+        .qdisc("d0", |q| q.htb().default_class(0x10))
+        .tc("d0", |t| {
+            t.class(h(1, 0), h(1, 0x10), HtbClassConfig::new(Rate::mbit(10)))
+                .class(h(1, 0), h(1, 0x20), HtbClassConfig::new(Rate::mbit(10)))
+                .filter(
+                    h(1, 0),
+                    FilterPriority::new(1),
+                    EthProto::IP,
+                    U32Filter::new().match_mark(0x10, 0xff).classid(h(1, 0x20)),
+                )
+        });
+    let applied = cfg.apply(&conn).await?;
+    assert!(applied.is_success(), "{applied:?}");
+    let before = cfg.diff(&conn).await?;
+    assert!(before.is_empty(), "the tree converges before any traffic:\n{before}");
+
+    // Five datagrams with the mark, out of d0.
+    let sent = in_ns(&ns, || -> std::io::Result<usize> {
+        let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let mark: libc::c_int = 0x10;
+        // SAFETY: a valid fd and a c_int option of its size.
+        let rc = unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mark as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut sent = 0;
+        for _ in 0..5 {
+            sent += usize::from(s.send_to(b"nlink", (Ipv4Addr::new(10, 97, 0, 9), 9)).is_ok());
+        }
+        Ok(sent)
+    })
+    .map_err(nlink::Error::from)?;
+    assert_eq!(sent, 5, "five marked datagrams leave");
+    // The filter saw them: they are in the class it names.
+    let stats = ns.exec("tc", &["-s", "class", "show", "dev", "d0", "classid", "1:20"])?;
+    let through = word_after(&stats, "bytes").and_then(|n| n.parse::<u32>().ok());
+    assert_eq!(through, Some(5), "the marked datagrams went through class 1:20:\n{stats}");
+
+    let after = cfg.diff(&conn).await?;
+    assert!(after.is_empty(), "the tree still converges after marked traffic:\n{after}");
+    let again = cfg.apply(&conn).await?;
+    assert_eq!(again.changes_made, 0, "and a second apply changes nothing: {again:?}");
+    Ok(())
+}
+
