@@ -217,7 +217,7 @@ fn an_ipv6_default_route_without_a_gateway_round_trips_through_json() {
 }
 
 /// #928: a plan is stored with its routes written the same way, so a
-/// stored "delete ::/0 dev d0" must not reload as "delete 0.0.0.0/0 dev
+/// stored "delete ::/0 dev d0" must not be read again as "delete 0.0.0.0/0 dev
 /// d0": that is the IPv4 default route.
 #[cfg(feature = "serde")]
 #[tokio::test]
@@ -900,6 +900,43 @@ async fn a_route_delete_matches_what_it_names_and_nothing_it_does_not() -> nlink
     assert!(routes("-4", "10.3.0.0/16").is_empty());
 
     assert_eq!(routes("-4", "10.6.0.0/16").len(), 1, "the IPv4 route no delete named");
+    Ok(())
+}
+
+/// #934, with `verify`: the diff after an apply that went on past a failed
+/// step is never empty, and the reconcile answered with that, "did not
+/// converge", in place of the step and its errno.
+#[tokio::test]
+async fn a_verified_reconcile_still_reports_the_step_it_went_on_past() -> nlink::Result<()> {
+    use nlink::netlink::config::ApplyOptions;
+    use nlink::reconcile::ReconcileOptions;
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-reconverify")?;
+    let conn = ns.connection()?;
+    let cfg = NetworkConfig::new()
+        .link("d0", |l| l.dummy().up())
+        .address("d0", "192.0.2.1/24")
+        .expect("a valid address")
+        .route("10.9.0.0/16", |r| r.via("198.51.100.1"))
+        .expect("a valid route")
+        .route("10.7.0.0/16", |r| r.via("192.0.2.254"))
+        .expect("a valid route");
+    let options = ReconcileOptions::new().with_backoff(std::time::Duration::from_millis(1));
+    let apply = ApplyOptions::default().with_continue_on_error(true).with_verify(true);
+
+    let report = cfg.apply_reconcile_with_options(&conn, options, apply.clone()).await;
+    let report = report.unwrap_or_else(|e| panic!("the failed step is in the report, not lost in {e}"));
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert_eq!(report.errors[0].errno, Some(libc::ENETUNREACH), "{}", report.errors[0]);
+    assert!(!report.is_success());
+
+    // Without `continue_on_error` nothing changes: the step is the error.
+    let stopped = cfg
+        .apply_reconcile_with_options(&conn, options, ApplyOptions::default().with_verify(true))
+        .await
+        .expect_err("the unreachable gateway stops the apply");
+    assert_eq!(stopped.errno(), Some(libc::ENETUNREACH), "{stopped}");
     Ok(())
 }
 

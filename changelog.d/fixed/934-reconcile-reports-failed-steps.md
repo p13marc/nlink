@@ -7,4 +7,5 @@
   context, object, namespace), and `is_success()`. A step that fails with a
   transient error (`EBUSY`, `EAGAIN`, an interrupted dump) is retried like
   an error that stops an attempt, and `changes_made` counts the changes of
-  every attempt, not the last one's alone (#934).
+  every attempt, not the last one's alone (#934). With `verify` on as well, the report carries the steps where the
+  reconcile used to answer "did not converge".

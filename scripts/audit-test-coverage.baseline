@@ -157,6 +157,7 @@ crates/nlink/src/netlink/genl/devlink/connection.rs::get_traps
 crates/nlink/src/netlink/genl/devlink/connection.rs::health_reporter_recover
 crates/nlink/src/netlink/genl/devlink/connection.rs::port_split
 crates/nlink/src/netlink/genl/devlink/connection.rs::port_unsplit
+crates/nlink/src/netlink/genl/devlink/connection.rs::reload
 crates/nlink/src/netlink/genl/devlink/connection.rs::set_health_reporter
 crates/nlink/src/netlink/genl/devlink/connection.rs::set_param
 crates/nlink/src/netlink/genl/devlink/connection.rs::set_port_function_state

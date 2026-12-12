@@ -2506,8 +2506,6 @@ async fn secondaries_of(conn: &Connection<Route>, addr: &DeclaredAddress) -> Res
     }))
 }
 
-/// Delete an address, and only it (#931).
-///
 /// Whether a delete request for `rule` matches the kernel rule `live`: the
 /// kernel's `rule_find` and `fib4_rule_compare`, for what a declared rule
 /// can name. A selector the request leaves out matches anything, and `not`

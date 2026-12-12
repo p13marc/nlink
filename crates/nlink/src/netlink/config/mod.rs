@@ -319,9 +319,15 @@ impl NetworkConfig {
                     return (0, Ok(Vec::new()));
                 }
                 let (result, stopped) = apply::apply_diff_as_far_as_it_goes(&diff, conn, exec).await;
+                // With `verify`, the diff after an apply that went on past
+                // a failed step is never empty. The steps say why, so they
+                // are the answer, not "did not converge".
+                let went_on = !result.errors.is_empty();
                 let ended = match stopped {
-                    Some(error) => Err(error),
-                    None => Ok(result.errors.into_iter().map(|e| (e.operation, e.error)).collect()),
+                    Some(error) if !(went_on && error.kind() == crate::netlink::ErrorKind::NotConverged) => {
+                        Err(error)
+                    }
+                    _ => Ok(result.errors.into_iter().map(|e| (e.operation, e.error)).collect()),
                 };
                 (result.changes_made, ended)
             })
