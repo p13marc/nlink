@@ -2180,7 +2180,8 @@ impl QdiscConfig for MqConfig {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct EtsConfig {
-    /// Total number of bands (`nbands`, 1..=16).
+    /// Total number of bands (`nbands`, 1..=16). `None`: as many as the
+    /// strict bands and the quanta imply, as tc infers it.
     pub bands: Option<u8>,
     /// Number of leading strict-priority bands (`nstrict`).
     pub strict: Option<u8>,
@@ -2318,7 +2319,15 @@ impl QdiscConfig for EtsConfig {
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        if let Some(nbands) = self.bands {
+        // The kernel requires the band count. With none given, tc sends as
+        // many as the strict bands and the quanta imply (`q_ets.c`:
+        // `nbands = nquanta + nstrict`), and so does this; with neither,
+        // nothing is sent and the kernel says the count is missing (#955).
+        let implied = usize::from(self.strict.unwrap_or(0)) + self.quanta.len();
+        let nbands = self
+            .bands
+            .or_else(|| u8::try_from(implied).ok().filter(|&n| n > 0));
+        if let Some(nbands) = nbands {
             builder.append_attr(ets::TCA_ETS_NBANDS, &[nbands]);
         }
         if let Some(nstrict) = self.strict {

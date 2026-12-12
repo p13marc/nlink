@@ -559,8 +559,7 @@ async fn an_ets_without_bands_gets_the_bands_tc_infers() -> nlink::Result<()> {
     let added = conn.add_qdisc("d1", EtsConfig::parse_params(&words)?).await;
 
     let by_nlink = word_after(&tc_show(&ns, "qdisc", "d1"), "bands");
-    known_bug!(
-        955,
+    assert!(
         added.is_ok() && by_nlink == by_tc,
         "the line installs with tc's band count (tc {by_tc:?}; nlink {}, bands {by_nlink:?})",
         said(&added)

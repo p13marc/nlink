@@ -3540,6 +3540,10 @@ const QDISC_ROWS: &[(&str, &str, &str)] = &[
     ("dummy0", "plug", ""),
     ("dummy0", "ets", "bands 3"),
     ("dummy0", "ets", "bands 4 strict 2 quanta 1500 1500 priomap 0 1 2 3"),
+    // No `bands`: as many as the strict bands and the quanta imply (#955).
+    ("dummy0", "ets", "strict 3 quanta 3500 3000 2500 priomap 0 1 1 1 2 3 4 5"),
+    ("dummy0", "ets", "strict 8"),
+    ("dummy0", "ets", "quanta 5000 3000 2000"),
     ("mq0", "mq", ""),
     ("mq0", "multiq", ""),
     ("mq0", "mqprio", "num_tc 2 map 0 0 0 0 1 1 1 1 queues 1@0 1@1 hw 0"),
