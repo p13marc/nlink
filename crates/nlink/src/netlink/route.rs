@@ -483,10 +483,11 @@ pub struct Ipv4Route {
     prefsrc: Option<Ipv4Addr>,
     /// Output interface reference
     dev: Option<InterfaceRef>,
-    /// Route type
-    route_type: RouteType,
-    /// Route protocol
-    protocol: RouteProtocol,
+    /// Route type. Unset: unicast for an add, any type for a delete.
+    route_type: Option<RouteType>,
+    /// Route protocol. Unset: `boot` for an add, any protocol for a
+    /// delete (#933).
+    protocol: Option<RouteProtocol>,
     /// Route scope
     scope: Option<RouteScope>,
     /// Routing table
@@ -542,8 +543,8 @@ impl Ipv4Route {
             via6: None,
             prefsrc: None,
             dev: None,
-            route_type: RouteType::Unicast,
-            protocol: RouteProtocol::Boot,
+            route_type: None,
+            protocol: None,
             scope: None,
             table: rt_table::MAIN as u32,
             priority: None,
@@ -566,8 +567,8 @@ impl Ipv4Route {
             via6: None,
             prefsrc: None,
             dev: None,
-            route_type: RouteType::Unicast,
-            protocol: RouteProtocol::Boot,
+            route_type: None,
+            protocol: None,
             scope: None,
             table: rt_table::MAIN as u32,
             priority: None,
@@ -616,19 +617,26 @@ impl Ipv4Route {
         self
     }
 
-    /// Set the route type.
+    /// Set the route type. Unset, an add installs a unicast route and a
+    /// delete matches a route of any type.
     pub fn route_type(mut self, rtype: RouteType) -> Self {
-        self.route_type = rtype;
+        self.route_type = Some(rtype);
         self
     }
 
-    /// Set the route protocol.
+    /// Set the route protocol: who installed the route. Unset, an add
+    /// installs it as `boot`, as `ip route add` does, and a delete matches
+    /// a route of any protocol, as `ip route del` does. Until 0.34 a delete
+    /// sent `boot` too, and so missed every route another protocol
+    /// installed (#933).
     pub fn protocol(mut self, protocol: RouteProtocol) -> Self {
-        self.protocol = protocol;
+        self.protocol = Some(protocol);
         self
     }
 
-    /// Set the route scope.
+    /// Set the route scope. Unset, an add takes it from the route (link
+    /// for a route with no gateway, universe otherwise) and a delete
+    /// matches a route of any scope.
     pub fn scope(mut self, scope: RouteScope) -> Self {
         self.scope = Some(scope);
         self
@@ -781,7 +789,7 @@ impl Ipv4Route {
         }
 
         // Default scope determination based on route type
-        match self.route_type {
+        match self.route_type.unwrap_or(RouteType::Unicast) {
             RouteType::Local | RouteType::Nat => RouteScope::Host,
             RouteType::Broadcast | RouteType::Multicast | RouteType::Anycast => RouteScope::Link,
             RouteType::Unicast | RouteType::Unspec => {
@@ -829,9 +837,9 @@ impl RouteConfig for Ipv4Route {
             .with_family(AF_INET)
             .with_dst_len(self.prefix_len)
             .with_table(table_u8)
-            .with_protocol(self.protocol.number())
+            .with_protocol(self.protocol.unwrap_or(RouteProtocol::Boot).number())
             .with_scope(scope as u8)
-            .with_type(self.route_type as u8)
+            .with_type(self.route_type.unwrap_or(RouteType::Unicast) as u8)
             .with_flags(self.flags);
 
         builder.append(&rtmsg);
@@ -963,15 +971,19 @@ impl RouteConfig for Ipv4Route {
             self.table as u8
         };
 
-        let scope = self.determine_scope();
-
+        // What the caller did not name matches anything, as for `ip route
+        // del`: type 0, protocol 0 and scope `nowhere`. The kernel compares
+        // each of the three whenever it is set, and the add-time defaults
+        // (unicast, `boot`, link or universe) were what went out here, so a
+        // delete by destination found no route with a gateway and none
+        // another protocol installed (#933).
         let rtmsg = RtMsg::new()
             .with_family(AF_INET)
             .with_dst_len(self.prefix_len)
             .with_table(table_u8)
-            .with_protocol(self.protocol.number())
-            .with_scope(scope as u8)
-            .with_type(self.route_type as u8)
+            .with_protocol(self.protocol.map_or(0, |p| p.number()))
+            .with_scope(self.scope.unwrap_or(RouteScope::Nowhere) as u8)
+            .with_type(self.route_type.map_or(0, |t| t as u8))
             .with_flags(self.flags);
 
         builder.append(&rtmsg);
@@ -1030,10 +1042,11 @@ pub struct Ipv6Route {
     prefsrc: Option<Ipv6Addr>,
     /// Output interface reference
     dev: Option<InterfaceRef>,
-    /// Route type
-    route_type: RouteType,
-    /// Route protocol
-    protocol: RouteProtocol,
+    /// Route type. Unset: unicast for an add, any type for a delete.
+    route_type: Option<RouteType>,
+    /// Route protocol. Unset: `boot` for an add, any protocol for a
+    /// delete (#933).
+    protocol: Option<RouteProtocol>,
     /// Route scope
     scope: Option<RouteScope>,
     /// Routing table
@@ -1082,8 +1095,8 @@ impl Ipv6Route {
             gateway: None,
             prefsrc: None,
             dev: None,
-            route_type: RouteType::Unicast,
-            protocol: RouteProtocol::Boot,
+            route_type: None,
+            protocol: None,
             scope: None,
             table: rt_table::MAIN as u32,
             priority: None,
@@ -1106,8 +1119,8 @@ impl Ipv6Route {
             gateway: None,
             prefsrc: None,
             dev: None,
-            route_type: RouteType::Unicast,
-            protocol: RouteProtocol::Boot,
+            route_type: None,
+            protocol: None,
             scope: None,
             table: rt_table::MAIN as u32,
             priority: None,
@@ -1147,19 +1160,26 @@ impl Ipv6Route {
         self
     }
 
-    /// Set the route type.
+    /// Set the route type. Unset, an add installs a unicast route and a
+    /// delete matches a route of any type.
     pub fn route_type(mut self, rtype: RouteType) -> Self {
-        self.route_type = rtype;
+        self.route_type = Some(rtype);
         self
     }
 
-    /// Set the route protocol.
+    /// Set the route protocol: who installed the route. Unset, an add
+    /// installs it as `boot`, as `ip route add` does, and a delete matches
+    /// a route of any protocol, as `ip route del` does. Until 0.34 a delete
+    /// sent `boot` too, and so missed every route another protocol
+    /// installed (#933).
     pub fn protocol(mut self, protocol: RouteProtocol) -> Self {
-        self.protocol = protocol;
+        self.protocol = Some(protocol);
         self
     }
 
-    /// Set the route scope.
+    /// Set the route scope. Unset, an add takes it from the route (link
+    /// for a route with no gateway, universe otherwise) and a delete
+    /// matches a route of any scope.
     pub fn scope(mut self, scope: RouteScope) -> Self {
         self.scope = Some(scope);
         self
@@ -1279,7 +1299,7 @@ impl Ipv6Route {
             return scope;
         }
 
-        match self.route_type {
+        match self.route_type.unwrap_or(RouteType::Unicast) {
             RouteType::Local => RouteScope::Host,
             RouteType::Unicast | RouteType::Unspec => {
                 if self.gateway.is_some() || self.multipath.is_some() || self.nexthop_id.is_some() {
@@ -1322,9 +1342,9 @@ impl RouteConfig for Ipv6Route {
             .with_family(AF_INET6)
             .with_dst_len(self.prefix_len)
             .with_table(table_u8)
-            .with_protocol(self.protocol.number())
+            .with_protocol(self.protocol.unwrap_or(RouteProtocol::Boot).number())
             .with_scope(scope as u8)
-            .with_type(self.route_type as u8)
+            .with_type(self.route_type.unwrap_or(RouteType::Unicast) as u8)
             .with_flags(self.flags);
 
         builder.append(&rtmsg);
@@ -1437,15 +1457,19 @@ impl RouteConfig for Ipv6Route {
             self.table as u8
         };
 
-        let scope = self.determine_scope();
-
+        // What the caller did not name matches anything, as for `ip route
+        // del`: type 0, protocol 0 and scope `nowhere`. The kernel compares
+        // each of the three whenever it is set, and the add-time defaults
+        // (unicast, `boot`, link or universe) were what went out here, so a
+        // delete by destination found no route with a gateway and none
+        // another protocol installed (#933).
         let rtmsg = RtMsg::new()
             .with_family(AF_INET6)
             .with_dst_len(self.prefix_len)
             .with_table(table_u8)
-            .with_protocol(self.protocol.number())
-            .with_scope(scope as u8)
-            .with_type(self.route_type as u8)
+            .with_protocol(self.protocol.map_or(0, |p| p.number()))
+            .with_scope(self.scope.unwrap_or(RouteScope::Nowhere) as u8)
+            .with_type(self.route_type.map_or(0, |t| t as u8))
             .with_flags(self.flags);
 
         builder.append(&rtmsg);
@@ -1641,12 +1665,16 @@ impl Connection<Route> {
 
     /// Delete a route using a config.
     ///
-    /// Resolves any device references (`.dev("eth0")`) to ifindex
-    /// and calls [`RouteConfig::write_delete_with_interfaces`] so
-    /// the kernel matches the route on the full key — newer
-    /// kernels return `ESRCH` if the request omits fields the
-    /// original `add` set (e.g. `RTA_OIF` when the route was
-    /// added with `.dev(...)`).
+    /// The route deleted is the first one that has what the config names:
+    /// the destination and table always, and the gateway, device, metric,
+    /// preferred source, type, protocol and scope when they are set. What
+    /// is left unset matches anything, as for `ip route del`. Until 0.34
+    /// the type, protocol and scope went out with their add-time defaults
+    /// (unicast, `boot`, link or universe), so a config that named none of
+    /// them found only the routes an nlink add with the same config had
+    /// made (#933).
+    ///
+    /// Device references (`.dev("eth0")`) are resolved to an ifindex.
     pub async fn del_route<R: RouteConfig>(&self, config: R) -> Result<()> {
         let interfaces = self.resolve_route_interfaces(&config).await?;
         let mut builder = MessageBuilder::new(NlMsgType::RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK);
@@ -1690,7 +1718,10 @@ impl Connection<Route> {
         }
     }
 
-    /// Delete an IPv4 route by destination.
+    /// Delete an IPv4 route by destination: the first route to it in the
+    /// main table, whatever its gateway, device, type, protocol and scope,
+    /// as `ip route del <destination>` does. To pick one of several, name
+    /// what tells it apart with [`del_route`](Self::del_route).
     ///
     /// # Example
     ///
@@ -1708,7 +1739,8 @@ impl Connection<Route> {
         self.del_route(route).await
     }
 
-    /// Delete an IPv6 route by destination.
+    /// Delete an IPv6 route by destination. See
+    /// [`del_route_v4`](Self::del_route_v4).
     #[tracing::instrument(level = "debug", skip_all, fields(method = "del_route_v6"))]
     pub async fn del_route_v6(&self, destination: Ipv6Addr, prefix_len: u8) -> Result<()> {
         let route = Ipv6Route::new(destination, prefix_len);
@@ -1770,6 +1802,46 @@ impl Connection<Route> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `(protocol, scope, type)` from the `rtmsg` after the 16-byte
+    /// `nlmsghdr`: family, dst_len, src_len, tos, table, protocol, scope,
+    /// type.
+    fn protocol_scope_type(write: impl FnOnce(&mut MessageBuilder)) -> (u8, u8, u8) {
+        let mut b = MessageBuilder::new(0, 0);
+        write(&mut b);
+        let bytes = b.finish();
+        (bytes[16 + 5], bytes[16 + 6], bytes[16 + 7])
+    }
+
+    /// #933: an add fills in `boot`, the scope and unicast; a delete sends
+    /// what was set and leaves the rest to match anything (protocol 0,
+    /// scope `nowhere`, type 0), as `ip route del` does.
+    #[test]
+    fn a_delete_names_only_the_type_protocol_and_scope_that_were_set() {
+        let none = ResolvedRouteInterfaces::default();
+        let (boot, unicast) = (RouteProtocol::Boot.number(), RouteType::Unicast as u8);
+        let (link, universe, nowhere) =
+            (RouteScope::Link as u8, RouteScope::Universe as u8, RouteScope::Nowhere as u8);
+        let v4 = || Ipv4Route::new(Ipv4Addr::new(10, 0, 0, 0), 8);
+        let v6 = || Ipv6Route::new("2001:db8::".parse().unwrap(), 32);
+
+        assert_eq!(protocol_scope_type(|b| v4().write_add(b, &none)), (boot, link, unicast));
+        assert_eq!(protocol_scope_type(|b| v6().write_add(b, &none)), (boot, link, unicast));
+        let via = v4().gateway(Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(protocol_scope_type(|b| via.write_add(b, &none)), (boot, universe, unicast));
+
+        assert_eq!(protocol_scope_type(|b| v4().write_delete_with_interfaces(b, &none)), (0, nowhere, 0));
+        assert_eq!(protocol_scope_type(|b| v6().write_delete_with_interfaces(b, &none)), (0, nowhere, 0));
+        assert_eq!(protocol_scope_type(|b| via.write_delete_with_interfaces(b, &none)), (0, nowhere, 0));
+
+        let named = v4()
+            .protocol(RouteProtocol::Static)
+            .scope(RouteScope::Link)
+            .route_type(RouteType::Blackhole);
+        let all = (RouteProtocol::Static.number(), link, RouteType::Blackhole as u8);
+        assert_eq!(protocol_scope_type(|b| named.write_add(b, &none)), all);
+        assert_eq!(protocol_scope_type(|b| named.write_delete_with_interfaces(b, &none)), all);
+    }
 
     // ---- Plan 184 — default_route constructors ----
 

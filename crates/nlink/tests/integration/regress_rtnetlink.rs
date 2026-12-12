@@ -823,18 +823,83 @@ async fn del_route_v4_removes_a_gateway_route_and_a_static_route() -> nlink::Res
         has("10.6.0.0/16"),
         "the route no delete named is still there"
     );
-    known_bug!(
-        933,
+    assert!(
         via.is_ok() && !has("10.9.0.0/16"),
         "del_route_v4 removes a route through a gateway (got {})",
         said(&via)
     );
-    known_bug!(
-        933,
+    assert!(
         stat.is_ok() && !has("10.8.0.0/16"),
         "del_route_v4 removes a `proto static` route (got {})",
         said(&stat)
     );
+    Ok(())
+}
+
+/// #933, for the rest of the deletes: IPv6 routes another protocol
+/// installed, a blackhole, the `if_exists` forms (which reported such a
+/// route absent and left it), and a config that names a gateway or a
+/// protocol and must take that route and no other.
+#[tokio::test]
+async fn a_route_delete_matches_what_it_names_and_nothing_it_does_not() -> nlink::Result<()> {
+    use nlink::netlink::route::Ipv4Route;
+    use nlink::netlink::types::route::RouteProtocol;
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-delroute2")?;
+    let conn = ns.connection()?;
+    ip_all(
+        &ns,
+        &[
+            &["link", "add", "d0", "type", "dummy"],
+            &["link", "set", "d0", "up"],
+            &["addr", "add", "192.0.2.1/24", "dev", "d0"],
+            &["addr", "add", "2001:db8::1/64", "dev", "d0", "nodad"],
+            &["-6", "route", "add", "2001:db8:8::/48", "dev", "d0", "proto", "static"],
+            &["-6", "route", "add", "2001:db8:9::/48", "via", "2001:db8::fe", "proto", "ra"],
+            &["-6", "route", "add", "2001:db8:6::/48", "dev", "d0"],
+            &["route", "add", "blackhole", "10.5.0.0/16", "proto", "static"],
+            &["route", "add", "10.4.0.0/16", "via", "192.0.2.254", "proto", "dhcp"],
+            // One destination, three routes: what a delete names picks one.
+            &["route", "add", "10.3.0.0/16", "via", "192.0.2.253", "metric", "10", "proto", "static"],
+            &["route", "add", "10.3.0.0/16", "via", "192.0.2.254", "metric", "20", "proto", "static"],
+            &["route", "add", "10.3.0.0/16", "via", "192.0.2.254", "metric", "30", "proto", "dhcp"],
+            &["route", "add", "10.6.0.0/16", "dev", "d0"],
+        ],
+    )?;
+    let routes = |family: &str, dst: &str| -> Vec<String> {
+        items(&ip_json(&ns, &[family, "route", "show", dst]).expect("ip route show"))
+            .iter()
+            .map(|r| format!("{} {}", text(&r["gateway"]), text(&r["metric"])))
+            .collect()
+    };
+    let v6 = |a: u16| Ipv6Addr::new(0x2001, 0xdb8, a, 0, 0, 0, 0, 0);
+
+    conn.del_route_v6(v6(8), 48).await?;
+    assert!(conn.del_route_v6_if_exists(v6(9), 48).await?, "the `proto ra` route was there");
+    assert!(routes("-6", "2001:db8:8::/48").is_empty() && routes("-6", "2001:db8:9::/48").is_empty());
+    assert!(!conn.del_route_v6_if_exists(v6(9), 48).await?, "and is gone now");
+    assert_eq!(routes("-6", "2001:db8:6::/48").len(), 1, "the IPv6 route no delete named");
+
+    assert!(conn.del_route_v4_if_exists(Ipv4Addr::new(10, 5, 0, 0), 16).await?, "the blackhole");
+    assert!(conn.del_route_v4_if_exists(Ipv4Addr::new(10, 4, 0, 0), 16).await?, "the dhcp route");
+    assert!(routes("-4", "10.5.0.0/16").is_empty() && routes("-4", "10.4.0.0/16").is_empty());
+
+    // A gateway names the second and third; a protocol with it, the third.
+    let dst = || Ipv4Route::new(Ipv4Addr::new(10, 3, 0, 0), 16);
+    let gw = Ipv4Addr::new(192, 0, 2, 254);
+    conn.del_route(dst().gateway(gw).protocol(RouteProtocol::Dhcp)).await?;
+    assert_eq!(routes("-4", "10.3.0.0/16"), ["192.0.2.253 10", "192.0.2.254 20"]);
+    conn.del_route(dst().gateway(gw)).await?;
+    assert_eq!(routes("-4", "10.3.0.0/16"), ["192.0.2.253 10"]);
+    // A protocol the last one does not have matches nothing.
+    let other = conn.del_route_if_exists(dst().protocol(RouteProtocol::Dhcp)).await?;
+    assert!(!other, "no dhcp route to 10.3.0.0/16 is left");
+    assert_eq!(routes("-4", "10.3.0.0/16"), ["192.0.2.253 10"]);
+    conn.del_route(dst().metric(10)).await?;
+    assert!(routes("-4", "10.3.0.0/16").is_empty());
+
+    assert_eq!(routes("-4", "10.6.0.0/16").len(), 1, "the IPv4 route no delete named");
     Ok(())
 }
 
