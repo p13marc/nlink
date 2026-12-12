@@ -271,6 +271,17 @@ impl NetworkConfig {
     /// for every diff, and its execution (`continue_on_error`, `verify`)
     /// for every apply. Either's `dry_run` makes it a dry run.
     ///
+    /// With `continue_on_error` a step that fails does not end the
+    /// reconcile: the steps the last attempt could not run are in the
+    /// report's [`errors`](crate::reconcile::ReconcileReport::errors), and
+    /// `Ok` is not success until
+    /// [`is_success`](crate::reconcile::ReconcileReport::is_success) says
+    /// so. A step that fails with a transient error is retried like an
+    /// error that stops an attempt, and `changes_made` counts every
+    /// attempt's changes. Until 0.34 the failed steps were dropped, a
+    /// transient one was not retried, and the count was the last
+    /// attempt's alone (#934).
+    ///
     /// ```no_run
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// # let conn = nlink::Connection::<nlink::Route>::new()?;
@@ -298,19 +309,34 @@ impl NetworkConfig {
         let mut exec = apply.exec;
         exec.dry_run |= opts.dry_run;
         let plan = &apply.plan;
-        let (changes_made, attempts) = opts
-            .retry(crate::netlink::reconcile::transient, || async move {
-                let diff = self.diff_with_options(conn, plan.clone()).await?;
+        let (changes_made, errors, attempts) = opts
+            .retry_counting(crate::netlink::reconcile::transient, || async move {
+                let diff = match self.diff_with_options(conn, plan.clone()).await {
+                    Ok(diff) => diff,
+                    Err(e) => return (0, Err(e)),
+                };
                 if diff.is_empty() {
-                    return Ok(0);
+                    return (0, Ok(Vec::new()));
                 }
-                Ok(apply::apply_diff(&diff, conn, exec).await?.changes_made)
+                let (result, stopped) = apply::apply_diff_as_far_as_it_goes(&diff, conn, exec).await;
+                // With `verify`, the diff after an apply that went on past
+                // a failed step is never empty. The steps say why, so they
+                // are the answer, not "did not converge".
+                let went_on = !result.errors.is_empty();
+                let ended = match stopped {
+                    Some(error) if !(went_on && error.kind() == crate::netlink::ErrorKind::NotConverged) => {
+                        Err(error)
+                    }
+                    _ => Ok(result.errors.into_iter().map(|e| (e.operation, e.error)).collect()),
+                };
+                (result.changes_made, ended)
             })
             .await?;
         Ok(crate::reconcile::ReconcileReport {
             attempts,
             changes_made,
             dry_run: exec.dry_run,
+            errors,
             ..Default::default()
         })
     }

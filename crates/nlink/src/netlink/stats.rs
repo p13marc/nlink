@@ -271,7 +271,11 @@ pub struct StatsSnapshot {
     /// `RTM_GETSTATS` does not. Another name at an ifindex is another link,
     /// which has no rate.
     pub names: HashMap<u32, String>,
-    /// Qdisc statistics by (ifindex, handle).
+    /// Qdisc statistics by (ifindex, handle). A qdisc with no handle of
+    /// its own, such as the default qdisc of each queue under an `mq` root,
+    /// is under its parent instead (`1:3`, or `0:3` under a default root):
+    /// see [`qdisc_key`](Self::qdisc_key). Keyed by their handle, which is
+    /// 0 for all of them, they were one entry (#936).
     pub qdiscs: HashMap<(u32, u32), TcStats>,
     /// Class statistics by (ifindex, handle).
     pub classes: HashMap<(u32, u32), TcStats>,
@@ -335,13 +339,26 @@ impl StatsSnapshot {
         }
     }
 
-    /// Add qdisc statistics to the snapshot.
+    /// Add qdisc statistics to the snapshot, each under its
+    /// [`qdisc_key`](Self::qdisc_key).
     pub fn add_qdiscs(&mut self, qdiscs: &[TcMessage]) {
         for qdisc in qdiscs {
             let stats = TcStats::from_tc_message(qdisc);
-            self.qdiscs
-                .insert((qdisc.ifindex(), qdisc.handle_raw()), stats);
+            self.qdiscs.insert(Self::qdisc_key(qdisc), stats);
         }
+    }
+
+    /// The key of a qdisc in [`qdiscs`](Self::qdiscs): its ifindex, and
+    /// its handle. A qdisc the kernel attached by default has handle 0;
+    /// the root one keeps 0, and one under a parent (each queue's, under
+    /// `mq`) takes its parent's handle, which is a class id (`1:3`) and so
+    /// never another qdisc's handle.
+    pub fn qdisc_key(qdisc: &TcMessage) -> (u32, u32) {
+        let handle = match (qdisc.handle_raw(), qdisc.parent_raw()) {
+            (0, parent) if parent != crate::TcHandle::ROOT.as_raw() => parent,
+            (handle, _) => handle,
+        };
+        (qdisc.ifindex(), handle)
     }
 
     /// Add class statistics to the snapshot.
@@ -556,7 +573,8 @@ impl StatsTracker {
 
     /// Get the cached rate for a specific qdisc.
     ///
-    /// The key is (ifindex, handle).
+    /// The key is (ifindex, handle), or (ifindex, parent) for a qdisc
+    /// with no handle: see [`StatsSnapshot::qdisc_key`].
     pub fn get_qdisc_rate(&self, ifindex: u32, handle: u32) -> Option<&TcRates> {
         self.last_rates.as_ref()?.qdiscs.get(&(ifindex, handle))
     }

@@ -250,7 +250,7 @@ pub use netlink::tc_handle::{FilterPriority, TcHandle, TcHandleParseError};
 // apply executes (#519): `nlink::reconcile::*`, and the common names here.
 pub use netlink::reconcile;
 pub use netlink::reconcile::{
-    ExecOptions, ReconcileOptions, ReconcileReport, StaleObject, UnmanagedObject,
+    ExecOptions, ReconcileOptions, ReconcileReport, StaleObject, StepFailure, UnmanagedObject,
 };
 pub use netlink::{
     Connection, Error, ErrorDetail, ErrorKind, ErrorObject, LinkCond, NamespaceSpec, NetworkEvent, Protocol, Result,

@@ -1394,7 +1394,7 @@ impl IssueStream {
                 Some(Issue {
                     severity: Severity::Info,
                     category: IssueCategory::NoAddress,
-                    message: format!("Address {:?} removed from {}", addr.address(), name),
+                    message: format!("Address {:?} removed from {}", addr.primary_address(), name),
                     details: None,
                     interface: Some(name),
                     timestamp,

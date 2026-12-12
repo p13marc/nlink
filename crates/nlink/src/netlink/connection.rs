@@ -2493,7 +2493,11 @@ impl Connection<Route> {
 
     /// Get an address entry by IP address.
     ///
-    /// Returns `None` if no address entry matches the given IP.
+    /// Returns `None` if no address entry matches the given IP. The IP is
+    /// the interface's own address: on a point-to-point address that is
+    /// `IFA_LOCAL`, and `IFA_ADDRESS` is the peer. Until 0.34 the peer was
+    /// what this compared, so such an address was found by its peer and
+    /// not by itself (#932).
     ///
     /// # Example
     ///
@@ -2515,7 +2519,7 @@ impl Connection<Route> {
         addr: std::net::IpAddr,
     ) -> Result<Option<AddressMessage>> {
         let addresses = self.get_addresses().await?;
-        Ok(addresses.into_iter().find(|a| a.address == Some(addr)))
+        Ok(addresses.into_iter().find(|a| a.primary_address() == Some(&addr)))
     }
 
     /// Get all routes.

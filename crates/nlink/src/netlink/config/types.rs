@@ -145,8 +145,10 @@ impl NetworkConfig {
             if let Some(why) = r.gateway_family_mismatch() {
                 errors.push(ValidationErrorInfo::new(at(), why));
             }
-            // `rtnh_hops` is a u8, the weight less one (#783).
-            if let Some(h) = r.attrs.multipath.iter().find(|h| h.weight > 256) {
+            // `rtnh_hops` is a u8, the weight less one (#783). The builder
+            // reads 0 as 1; JSON has to say it, or the 0 is sent as 1 and
+            // never matches what is read back (#936).
+            if let Some(h) = r.attrs.multipath.iter().find(|h| h.weight == 0 || h.weight > 256) {
                 errors.push(ValidationErrorInfo::new(
                     at(),
                     format!("a next hop's weight is 1 to 256, not {}", h.weight),
@@ -4427,9 +4429,11 @@ pub enum AddressParseError {
 /// Declared route configuration.
 ///
 /// Round-trips through serde with `destination` (and `gateway`) as
-/// strings: a CIDR like `10.0.0.0/8`, or the bare keyword `default`
-/// for `0.0.0.0/0` / `::/0` (family inferred from the gateway, IPv4
-/// when there is none). Deserialization validates the prefix length
+/// strings: a CIDR like `10.0.0.0/8` or `::/0`, or the bare keyword
+/// `default`. `0.0.0.0/0` is written as `default` and `::/0` as itself.
+/// Read, `default` is `::/0` when the gateway is an IPv6 address and
+/// `0.0.0.0/0` otherwise, so an IPv6 default route without a gateway is
+/// spelled `::/0` (#928). Deserialization validates the prefix length
 /// and the gateway address, so malformed input is a deserialize error.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(into = "RouteRepr", try_from = "RouteRepr"))]
@@ -4603,7 +4607,9 @@ impl RouteAttrs {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct RouteRepr {
-    /// CIDR-notation destination, or the bare keyword `"default"`.
+    /// CIDR-notation destination, or the bare keyword `"default"`:
+    /// `0.0.0.0/0`, or `::/0` when the gateway is an IPv6 address. An IPv6
+    /// default route without a gateway is `"::/0"`.
     destination: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gateway: Option<String>,
@@ -4682,9 +4688,12 @@ impl schemars::JsonSchema for DeclaredRoute {
 #[cfg(feature = "serde")]
 impl From<DeclaredRoute> for RouteRepr {
     fn from(r: DeclaredRoute) -> Self {
-        // A `0.0.0.0/0` or `::/0` destination renders as the iproute2
-        // `default` keyword for readability.
-        let destination = if r.prefix_len == 0 && r.destination.is_unspecified() {
+        // `0.0.0.0/0` renders as the iproute2 `default` keyword for
+        // readability. `::/0` is written out: `default` says no family,
+        // and reading takes it from the gateway alone, so an IPv6 default
+        // route with only a device, a type, a nexthop object or next hops
+        // came back as `0.0.0.0/0` (#928).
+        let destination = if r.prefix_len == 0 && r.destination.is_ipv4() && r.destination.is_unspecified() {
             "default".to_string()
         } else {
             format!("{}/{}", r.destination, r.prefix_len)
@@ -6993,6 +7002,40 @@ mod serde_roundtrip_tests {
         }
     }
 
+    /// #936: a hop's weight is 1 to 256 in JSON too. The builder turns 0
+    /// into 1; JSON kept the 0, which went out as 1 and never matched what
+    /// the kernel read back.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_json_hop_with_weight_zero_is_refused() {
+        let json = |weight: &str| {
+            format!(
+                r#"{{"routes":[{{"destination":"10.1.0.0/16","nexthops":[
+                    {{"gateway":"10.0.0.2","dev":"eth0"{weight}}},
+                    {{"gateway":"10.0.1.2","dev":"eth1"}}]}}]}}"#
+            )
+        };
+        for bad in ["0", "257"] {
+            let err = NetworkConfig::from_json_str(&json(&format!(r#","weight":{bad}"#)))
+                .expect_err("a weight out of range")
+                .to_string();
+            let says = format!("a next hop's weight is 1 to 256, not {bad}");
+            assert!(err.contains(&says), "{err}");
+        }
+        for good in ["", r#","weight":1"#, r#","weight":256"#] {
+            NetworkConfig::from_json_str(&json(good)).expect("a weight in range");
+        }
+        // The builder still reads 0 as 1.
+        let cfg = NetworkConfig::new()
+            .route("10.1.0.0/16", |r| {
+                r.nexthop(|h| h.via("10.0.0.2").dev("eth0").weight(0))
+                    .nexthop(|h| h.via("10.0.1.2").dev("eth1"))
+            })
+            .unwrap();
+        cfg.validate().expect("a valid config");
+        assert_eq!(cfg.routes()[0].attrs.multipath[0].weight, 1);
+    }
+
     #[test]
     fn multipath_routes_roundtrip_and_validate() {
         let cfg = NetworkConfig::new()
@@ -7653,6 +7696,37 @@ mod serde_roundtrip_tests {
         let back = NetworkConfig::from_json_str(&json).unwrap();
         assert!(back.routes()[0].destination().is_unspecified());
         assert_eq!(back.routes()[0].prefix_len(), 0);
+    }
+
+    /// #928: `::/0` is written as itself. As `default` it read back as
+    /// `0.0.0.0/0` whenever the route had no top-level gateway to take the
+    /// family from, and a stored plan's "delete ::/0 dev wg0" became
+    /// "delete 0.0.0.0/0 dev wg0".
+    #[test]
+    fn an_ipv6_default_route_reads_back_as_itself() {
+        let hop = |gw: &'static str| move |h: RouteNexthopBuilder| h.via(gw).dev("eth0");
+        let configs = [
+            NetworkConfig::new().route("::/0", |r| r.dev("wg0")),
+            NetworkConfig::new().route("::/0", |r| r.blackhole()),
+            NetworkConfig::new().route("::/0", |r| r.unreachable().metric(10)),
+            NetworkConfig::new().route("::/0", |r| r.nhid(7)),
+            NetworkConfig::new().route("::/0", |r| r.dev("wg0").src("2001:db8::1")),
+            NetworkConfig::new().route("::/0", |r| r.nexthop(hop("fe80::1")).nexthop(hop("fe80::2"))),
+            // With a gateway it read back right before, and still does.
+            NetworkConfig::new().route("::/0", |r| r.via("2001:db8::1")),
+            // The IPv4 forms are untouched.
+            NetworkConfig::new().route("0.0.0.0/0", |r| r.dev("wg0")),
+            NetworkConfig::new().route("0.0.0.0/0", |r| r.nexthop(hop("10.0.0.1")).nexthop(hop("10.0.0.2"))),
+        ];
+        for cfg in configs {
+            let cfg = cfg.expect("a valid route");
+            let json = cfg.to_json_string().expect("serialize");
+            let v6 = cfg.routes()[0].destination().is_ipv6();
+            let written = if v6 { r#""destination":"::/0""# } else { r#""destination":"default""# };
+            assert!(json.contains(written), "{json}");
+            let back = NetworkConfig::from_json_str(&json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert_eq!(back, cfg, "{json}");
+        }
     }
 
     #[test]

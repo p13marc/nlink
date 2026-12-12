@@ -125,7 +125,9 @@ pub enum Step {
     /// Change an address's metric, lifetimes or (IPv6) flags in place
     /// (#516).
     ChangeAddress(DeclaredAddress),
-    /// Delete an address.
+    /// Delete an address, and only it. Where the kernel takes an IPv4
+    /// primary's secondaries along (`promote_secondaries` off), they and
+    /// the routes that went with them are put back (#931).
     DeleteAddress {
         /// The address.
         address: DeclaredAddress,

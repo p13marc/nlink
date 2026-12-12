@@ -742,7 +742,7 @@ impl ToNetlink for RouteMessage {
             + u32_attr(self.iif)
             + self.pref.map_or(0, |_| nla_size(1))
             + u32_attr(self.expires)
-            + self.multipath.as_deref().map_or(0, multipath_attr_size)
+            + self.multipath.as_deref().map_or(0, |hops| multipath_attr_size(hops, self.header.rtm_family))
             + u32_attr(self.nh_id)
             + self.via.as_ref().map_or(0, |v| nla_size(2 + ip_len(v)))
             + self.mpls_labels.as_ref().map_or(0, |l| nla_size(nla_size(4 * l.len())) + nla_size(2))
@@ -789,22 +789,13 @@ impl ToNetlink for RouteMessage {
             write_attr_u32(buf, attr_ids::RTA_EXPIRES, expires);
         }
         if let Some(ref nexthops) = self.multipath {
-            write_attr_multipath(buf, attr_ids::RTA_MULTIPATH, nexthops);
+            write_attr_multipath(buf, attr_ids::RTA_MULTIPATH, nexthops, self.header.rtm_family);
         }
         if let Some(nh_id) = self.nh_id {
             write_attr_u32(buf, attr_ids::RTA_NH_ID, nh_id);
         }
         if let Some(via) = &self.via {
-            let family = match via {
-                IpAddr::V4(_) => libc::AF_INET as u16,
-                IpAddr::V6(_) => libc::AF_INET6 as u16,
-            };
-            let mut data = family.to_ne_bytes().to_vec();
-            match via {
-                IpAddr::V4(a) => data.extend_from_slice(&a.octets()),
-                IpAddr::V6(a) => data.extend_from_slice(&a.octets()),
-            }
-            write_attr_raw(buf, attr_ids::RTA_VIA, &data);
+            write_attr_via(buf, via);
         }
         if let Some(labels) = &self.mpls_labels {
             let last = labels.len().saturating_sub(1);
@@ -839,12 +830,42 @@ fn ip_attr_size(addr: &IpAddr) -> usize {
 /// The size of an `RTA_MULTIPATH` attribute, as `write_attr_multipath`
 /// writes it: per nexthop an 8-byte `struct rtnexthop` and its gateway
 /// attribute, each nexthop 4-byte aligned.
-fn multipath_attr_size(nexthops: &[ParsedNextHop]) -> usize {
+fn multipath_attr_size(nexthops: &[ParsedNextHop], family: u8) -> usize {
+    let gateway = |gw: &IpAddr| {
+        if is_via(gw, family) {
+            nla_size(2 + ip_len(gw))
+        } else {
+            ip_attr_size(gw)
+        }
+    };
     let body: usize = nexthops
         .iter()
-        .map(|nh| (8 + nh.gateway.as_ref().map_or(0, ip_attr_size) + 3) & !3)
+        .map(|nh| (8 + nh.gateway.as_ref().map_or(0, gateway) + 3) & !3)
         .sum();
     (4 + body + 3) & !3
+}
+
+/// Whether a hop's gateway is of another family than its route's, and so
+/// an `RTA_VIA` (RFC 5549): today an IPv4 route's IPv6 gateway.
+fn is_via(gateway: &IpAddr, family: u8) -> bool {
+    match gateway {
+        IpAddr::V4(_) => i32::from(family) == libc::AF_INET6,
+        IpAddr::V6(_) => i32::from(family) == libc::AF_INET,
+    }
+}
+
+/// `RTA_VIA`: a `struct rtvia`, the gateway's family and then its address.
+fn write_attr_via(buf: &mut Vec<u8>, via: &IpAddr) {
+    let family = match via {
+        IpAddr::V4(_) => libc::AF_INET as u16,
+        IpAddr::V6(_) => libc::AF_INET6 as u16,
+    };
+    let mut data = family.to_ne_bytes().to_vec();
+    match via {
+        IpAddr::V4(a) => data.extend_from_slice(&a.octets()),
+        IpAddr::V6(a) => data.extend_from_slice(&a.octets()),
+    }
+    write_attr_raw(buf, attr_ids::RTA_VIA, &data);
 }
 
 fn ip_len(addr: &IpAddr) -> usize {
@@ -906,7 +927,7 @@ fn write_attr_u8_padded(buf: &mut Vec<u8>, attr_type: u16, value: u8) {
 /// `rtnh_len`(u16) + `rtnh_flags`(u8) + `rtnh_hops`(u8) +
 /// `rtnh_ifindex`(u32) + nested attrs | per-nh 4-byte align +
 /// outer 4-byte align.
-fn write_attr_multipath(buf: &mut Vec<u8>, attr_type: u16, nexthops: &[ParsedNextHop]) {
+fn write_attr_multipath(buf: &mut Vec<u8>, attr_type: u16, nexthops: &[ParsedNextHop], family: u8) {
     let attr_header_offset = buf.len();
     // Placeholder for nla_len; backfilled below.
     buf.extend_from_slice(&0u16.to_ne_bytes());
@@ -923,8 +944,14 @@ fn write_attr_multipath(buf: &mut Vec<u8>, attr_type: u16, nexthops: &[ParsedNex
         buf.push((nh.weight.clamp(1, 256) - 1) as u8);
         buf.extend_from_slice(&nh.ifindex.to_ne_bytes());
 
-        if let Some(ref gw) = nh.gateway {
-            write_attr_ip(buf, attr_ids::RTA_GATEWAY, gw);
+        // A gateway of the route's family is `RTA_GATEWAY`; one of the
+        // other family is `RTA_VIA`, as `parse_multipath` reads it. An
+        // IPv4 route's IPv6 hop went out as a 16-byte `RTA_GATEWAY`
+        // (#936).
+        match &nh.gateway {
+            Some(gw) if is_via(gw, family) => write_attr_via(buf, gw),
+            Some(gw) => write_attr_ip(buf, attr_ids::RTA_GATEWAY, gw),
+            None => {}
         }
 
         // Backfill rtnh_len.
@@ -1166,6 +1193,60 @@ mod tests {
         assert_eq!(parsed.destination, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0))));
         assert_eq!(parsed.oif, Some(7));
         assert_eq!(parsed.priority, Some(100));
+    }
+
+    /// #936: a hop of an IPv4 route with an IPv6 gateway (RFC 5549) is
+    /// written as it is read, as `RTA_VIA`. It went out as a 16-byte
+    /// `RTA_GATEWAY`, which neither the kernel nor `parse` takes for an
+    /// IPv4 route.
+    #[test]
+    fn a_hop_with_a_gateway_of_the_other_family_is_written_as_via() {
+        use std::net::Ipv6Addr;
+        let hop = |ifindex, gateway| ParsedNextHop {
+            ifindex,
+            weight: 1,
+            flags: 0,
+            gateway: Some(gateway),
+            encap_type: None,
+            flow: None,
+        };
+        let v6 = IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2));
+        let v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let nexthops = vec![hop(7, v6), hop(9, v4)];
+        let msg = RouteMessageBuilder::new()
+            .destination(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8)
+            .multipath(nexthops.clone())
+            .build();
+        assert_eq!(msg.header.rtm_family, libc::AF_INET as u8);
+
+        let mut buf = Vec::new();
+        let written = msg.write_to(&mut buf).unwrap();
+        assert_eq!(msg.netlink_len(), written);
+        let parsed = RouteMessage::parse(&mut buf.as_slice()).unwrap();
+        assert_eq!(parsed.multipath, Some(nexthops));
+
+        // The first hop: rtnexthop (8), then RTA_VIA with a `struct rtvia`
+        // (family, 16 bytes), 24 with its padding. The second: RTA_GATEWAY.
+        let multipath = buf.len() - (8 + 24) - (8 + 8);
+        let first = &buf[multipath..multipath + 32];
+        assert_eq!(u16::from_ne_bytes([first[0], first[1]]), 32);
+        assert_eq!(u16::from_ne_bytes([first[8], first[9]]), 22);
+        assert_eq!(u16::from_ne_bytes([first[10], first[11]]), attr_ids::RTA_VIA);
+        assert_eq!(u16::from_ne_bytes([first[12], first[13]]), libc::AF_INET6 as u16);
+        let second = &buf[multipath + 32..];
+        assert_eq!(u16::from_ne_bytes([second[10], second[11]]), attr_ids::RTA_GATEWAY);
+
+        // An IPv6 route's IPv6 hops are gateways, as before.
+        let v6_route = RouteMessageBuilder::new()
+            .destination(IpAddr::V6(Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 0)), 64)
+            .multipath(vec![hop(7, v6)])
+            .build();
+        let mut buf = Vec::new();
+        let written = v6_route.write_to(&mut buf).unwrap();
+        assert_eq!(v6_route.netlink_len(), written);
+        let hop_attr = &buf[buf.len() - 20..];
+        assert_eq!(u16::from_ne_bytes([hop_attr[2], hop_attr[3]]), attr_ids::RTA_GATEWAY);
+        assert_eq!(RouteMessage::parse(&mut buf.as_slice()).unwrap().multipath, Some(vec![hop(7, v6)]));
     }
 
     /// An IPv4 route via an IPv6 gateway (`RTA_VIA`) and an MPLS

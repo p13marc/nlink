@@ -19,6 +19,7 @@ use crate::netlink::{
     connection::Connection,
     error::{Error, Result},
     link::{BondLink, BridgeLink, DummyLink, IfbLink, MacvlanLink, VethLink, VlanLink, VxlanLink},
+    messages::{AddressMessage, RouteMessage, RuleMessage},
     protocol::Route,
     route::{Ipv4Route, Ipv6Route},
     tc_spec::QdiscSpec,
@@ -343,33 +344,45 @@ pub async fn apply_diff(
     conn: &Connection<Route>,
     options: ExecOptions,
 ) -> Result<ApplyResult> {
-    let result = apply_steps(diff, conn, options).await?;
+    match apply_diff_as_far_as_it_goes(diff, conn, options).await {
+        (result, None) => Ok(result),
+        (_, Some(error)) => Err(error),
+    }
+}
+
+/// [`apply_diff`], with what was done before an error stopped it: a
+/// reconcile counts the changes of an attempt it makes again (#934).
+pub(super) async fn apply_diff_as_far_as_it_goes(
+    diff: &ConfigDiff,
+    conn: &Connection<Route>,
+    options: ExecOptions,
+) -> (ApplyResult, Option<Error>) {
+    // If no changes needed, return early
+    if diff.is_empty() {
+        return (ApplyResult::default(), None);
+    }
+    let (result, stopped) = execute_plan_as_far_as_it_goes(&diff.plan(), conn, options).await;
+    if stopped.is_some() {
+        return (result, stopped);
+    }
     // Diff again, with the config and plan this diff came from (#518).
     if options.verify
         && !options.dry_run
         && let Some(source) = &diff.source
     {
         let (config, plan) = &**source;
-        let remaining = compute_diff_with_options(config, conn, plan).await?;
-        if !remaining.is_empty() {
-            return Err(Error::from(crate::netlink::ErrorDetail::NotConverged {
-                remaining: Box::new(remaining),
-            }));
+        match compute_diff_with_options(config, conn, plan).await {
+            Ok(remaining) if remaining.is_empty() => {}
+            Ok(remaining) => {
+                let not_converged = crate::netlink::ErrorDetail::NotConverged {
+                    remaining: Box::new(remaining),
+                };
+                return (result, Some(Error::from(not_converged)));
+            }
+            Err(e) => return (result, Some(e)),
         }
     }
-    Ok(result)
-}
-
-async fn apply_steps(
-    diff: &ConfigDiff,
-    conn: &Connection<Route>,
-    options: ExecOptions,
-) -> Result<ApplyResult> {
-    // If no changes needed, return early
-    if diff.is_empty() {
-        return Ok(ApplyResult::default());
-    }
-    execute_plan(&diff.plan(), conn, options).await
+    (result, None)
 }
 
 #[nlink_macros::send_futures]
@@ -400,6 +413,19 @@ enum Outcome {
 }
 
 async fn execute_plan(plan: &Plan, conn: &Connection<Route>, options: ExecOptions) -> Result<ApplyResult> {
+    match execute_plan_as_far_as_it_goes(plan, conn, options).await {
+        (result, None) => Ok(result),
+        (_, Some(error)) => Err(error),
+    }
+}
+
+/// Run the steps of `plan`: the result so far, and the error that stopped
+/// it, if one did.
+async fn execute_plan_as_far_as_it_goes(
+    plan: &Plan,
+    conn: &Connection<Route>,
+    options: ExecOptions,
+) -> (ApplyResult, Option<Error>) {
     let mut result = ApplyResult::default();
     for step in &plan.steps {
         let outcome = if options.dry_run {
@@ -432,11 +458,12 @@ async fn execute_plan(plan: &Plan, conn: &Connection<Route>, options: ExecOption
             // The bare error said `File exists` and nothing about which
             // route or qdisc.
             Err(error) => {
-                return Err(with_step_object(error, step).with_context(step_operation(step)));
+                let error = with_step_object(error, step).with_context(step_operation(step));
+                return (result, Some(error));
             }
         }
     }
-    Ok(result)
+    (result, None)
 }
 
 /// `error`, naming what `step` was done to.
@@ -1082,10 +1109,9 @@ async fn run_step(
         }
         Step::DeleteRule(r) => {
             let protocol = u8::from(plan.routes_protocol.unwrap_or(RouteProtocol::Boot));
-            match conn.del_rule(rule_config(r, protocol)).await {
-                Ok(()) => Outcome::Changed(format!("Removed {r}"), 1),
-                Err(e) if e.is_not_found() => Outcome::Unchanged(Some(format!("{r} already absent"))),
-                Err(e) => return Err(e),
+            match del_rule_alone(conn, r, protocol).await? {
+                Some(put_back) => Outcome::Changed(format!("Removed {r}{put_back}"), 1),
+                None => Outcome::Unchanged(Some(format!("{r} already absent"))),
             }
         }
         Step::ChangeAddress(addr) => {
@@ -1098,10 +1124,10 @@ async fn run_step(
                 1,
             )
         }
-        Step::DeleteAddress { address: addr, .. } => match del_address(conn, addr).await {
-            Ok(()) => Outcome::Changed(
+        Step::DeleteAddress { address: addr, .. } => match del_address_alone(conn, addr).await {
+            Ok(put_back) => Outcome::Changed(
                 format!(
-                    "Removed address {}/{} on {}",
+                    "Removed address {}/{} on {}{put_back}",
                     addr.address, addr.prefix_len, addr.dev
                 ),
                 1,
@@ -2394,6 +2420,302 @@ fn multipath_hops(hops: &[super::types::RouteNexthop]) -> Vec<crate::netlink::ro
         .collect()
 }
 
+/// What deleting an IPv4 primary address takes with it where
+/// `promote_secondaries` is off.
+struct Secondaries {
+    ifindex: u32,
+    /// The other addresses of its subnet on the device, as declarations.
+    addresses: Vec<DeclaredAddress>,
+    /// The routes the kernel flushes with them: those through the device,
+    /// if these were its only addresses, and those that prefer a secondary
+    /// as their source.
+    routes: Vec<(DeclaredRoute, RouteProtocol)>,
+}
+
+/// A route's place in the kernel's tables, to find it again in a dump.
+fn route_place(r: &RouteMessage) -> (u32, Option<IpAddr>, u8, u32) {
+    let destination = r.destination().copied().filter(|_| r.dst_len() != 0);
+    (r.table_id(), destination, r.dst_len(), r.priority().unwrap_or(0))
+}
+
+/// The secondaries of `addr`, when it is an IPv4 primary address that has
+/// any, and the routes that go when they do.
+async fn secondaries_of(conn: &Connection<Route>, addr: &DeclaredAddress) -> Result<Option<Secondaries>> {
+    if !addr.address.is_ipv4() {
+        return Ok(None);
+    }
+    let links = conn.get_links().await?;
+    let Some(ifindex) = links.iter().find(|l| l.name() == Some(addr.dev.as_str())).map(|l| l.ifindex()) else {
+        return Ok(None);
+    };
+    let on_device: Vec<AddressMessage> =
+        conn.get_addresses_by_index(ifindex).await?.into_iter().filter(|a| a.is_ipv4()).collect();
+    let Some(primary) = on_device.iter().find(|a| {
+        a.primary_address() == Some(&addr.address)
+            && a.prefix_len() == addr.prefix_len
+            && a.peer() == addr.attrs.peer.as_ref()
+            && !a.is_secondary()
+    }) else {
+        return Ok(None);
+    };
+    // `__inet_del_ifa`: a secondary with the primary's mask whose
+    // `IFA_ADDRESS` (the peer of a point-to-point address) is in its
+    // subnet.
+    let mask = u32::MAX.checked_shl(32 - u32::from(primary.prefix_len().min(32))).unwrap_or(0);
+    let subnet = |a: &AddressMessage| match a.address().or(a.local()) {
+        Some(IpAddr::V4(v4)) => Some(u32::from(*v4) & mask),
+        _ => None,
+    };
+    let theirs = |a: &&AddressMessage| {
+        a.is_secondary() && a.prefix_len() == primary.prefix_len() && subnet(a) == subnet(primary)
+    };
+    let addresses: Vec<DeclaredAddress> = on_device
+        .iter()
+        .filter(theirs)
+        .filter_map(|a| super::diff::address_from_live(&addr.dev, a))
+        .collect();
+    if addresses.is_empty() {
+        return Ok(None);
+    }
+
+    // The last address to leave a device takes every IPv4 route through it
+    // (`fib_disable_ip`); a route that names an address as its preferred
+    // source goes with the address (`fib_sync_down_addr`).
+    let emptied = on_device.iter().all(|a| std::ptr::eq(a, primary) || theirs(&a));
+    let names: std::collections::HashMap<u32, &str> =
+        links.iter().filter_map(|l| Some((l.ifindex(), l.name()?))).collect();
+    let routes = conn
+        .get_routes()
+        .await?
+        .iter()
+        .filter(|r| r.is_ipv4() && r.protocol() != RouteProtocol::Kernel)
+        .filter(|r| {
+            let through = r.oif() == Some(ifindex)
+                || r.multipath().is_some_and(|hops| hops.iter().any(|h| h.ifindex == ifindex));
+            let prefers = r.prefsrc().is_some_and(|src| addresses.iter().any(|a| a.address == *src));
+            (emptied && through) || prefers
+        })
+        // One that prefers the address being deleted cannot come back.
+        .filter(|r| r.prefsrc() != Some(&addr.address))
+        .filter_map(|r| Some((super::diff::declared_from_live(r, &names)?, r.protocol())))
+        .collect();
+    Ok(Some(Secondaries {
+        ifindex,
+        addresses,
+        routes,
+    }))
+}
+
+/// Whether a delete request for `rule` matches the kernel rule `live`: the
+/// kernel's `rule_find` and `fib4_rule_compare`, for what a declared rule
+/// can name. A selector the request leaves out matches anything, and `not`
+/// is not compared at all.
+fn rule_delete_matches(live: &RuleMessage, rule: &super::DeclaredRule) -> bool {
+    use crate::netlink::types::rule::FibRuleAction as A;
+    let prefix = |want: Option<(IpAddr, u8)>, addr: Option<IpAddr>, len: u8| {
+        want.filter(|(_, l)| *l != 0)
+            .is_none_or(|(a, l)| addr == Some(a) && len == l)
+    };
+    let ports = |want: Option<(u16, u16)>, have: Option<crate::netlink::types::rule::FibRulePortRange>| {
+        want.is_none_or(|want| have.map(|p| (p.start, p.end)) == Some(want))
+    };
+    let action = match rule.action {
+        super::RuleAction::Table(table) => live.action() == A::ToTbl && live.table_id() == table,
+        super::RuleAction::Blackhole => live.action() == A::Blackhole,
+        super::RuleAction::Unreachable => live.action() == A::Unreachable,
+        super::RuleAction::Prohibit => live.action() == A::Prohibit,
+    };
+    action
+        && live.priority() == rule.priority
+        && prefix(rule.from, live.source(), live.src_len())
+        && prefix(rule.to, live.destination(), live.dst_len())
+        && rule.iif.as_deref().is_none_or(|dev| live.iifname() == Some(dev))
+        && rule.oif.as_deref().is_none_or(|dev| live.oifname() == Some(dev))
+        && rule.fwmark.is_none_or(|mark| {
+            live.fwmark() == Some(mark)
+                && live.fwmask().unwrap_or(u32::MAX) == rule.fwmask.unwrap_or(u32::MAX)
+        })
+        && rule.ipproto.is_none_or(|proto| live.ip_proto() == Some(proto))
+        && ports(rule.sport, live.sport_range())
+        && ports(rule.dport, live.dport_range())
+        && rule.suppress_prefixlen.is_none_or(|len| live.suppress_prefixlen() == Some(len))
+}
+
+/// The first of `have` that `now` no longer has, as many times.
+fn first_missing(have: &[super::DeclaredRule], now: &[super::DeclaredRule]) -> Option<super::DeclaredRule> {
+    let mut now = now.to_vec();
+    for rule in have {
+        match now.iter().position(|n| n == rule) {
+            Some(i) => {
+                now.remove(i);
+            }
+            None => return Some(rule.clone()),
+        }
+    }
+    None
+}
+
+/// Delete `rule`, and only it (#936). `None` when the kernel has no such
+/// rule; otherwise what was put back, as the end of a summary line.
+///
+/// `RTM_DELRULE` removes the first rule that has what the request names:
+/// a selector the request leaves out matches anything, and `not` is not
+/// compared. So with `pref 100 from 10.0.0.0/8 iif eth0 lookup 100` listed
+/// ahead of `pref 100 not from 10.0.0.0/8 lookup 100`, a delete of the
+/// second took the first, and no request can say otherwise. The delete is
+/// therefore repeated until the rule that goes is the one meant, and the
+/// rules that went before it are added again, in their order. They end up
+/// after the other rules of their priority, and are absent in between.
+///
+/// A rule ahead that the delete would take and that a declaration cannot
+/// describe (one with a TOS, realms, a uid range) could not be put back,
+/// so the delete is refused instead.
+async fn del_rule_alone(
+    conn: &Connection<Route>,
+    rule: &super::DeclaredRule,
+    protocol: u8,
+) -> Result<Option<String>> {
+    let wanted = super::diff::normal_rule(rule);
+    let ours = |rules: Vec<RuleMessage>| -> Vec<RuleMessage> {
+        rules
+            .into_iter()
+            .filter(|r| r.protocol() == Some(protocol) && r.is_ipv6() == wanted.ipv6)
+            .collect()
+    };
+    let declared = |rules: &[RuleMessage]| -> Vec<super::DeclaredRule> {
+        rules.iter().filter_map(super::diff::rule_from_live).collect()
+    };
+
+    let live = ours(conn.get_rules().await?);
+    let Some(at) = live
+        .iter()
+        .position(|r| super::diff::rule_from_live(r).as_ref() == Some(&wanted))
+    else {
+        return Ok(None);
+    };
+    if let Some(other) = live[..at]
+        .iter()
+        .find(|r| rule_delete_matches(r, rule) && super::diff::rule_from_live(r).is_none())
+    {
+        return Err(Error::not_supported(format!(
+            "remove {rule}: the kernel would delete another rule first, one at priority {} with \
+             selectors a declaration has no word for, which could not be put back. Remove that \
+             rule, or give this one another priority.",
+            other.priority()
+        )));
+    }
+
+    let mut have = declared(&live);
+    let mut taken = Vec::new();
+    let mut outcome = Ok(false);
+    for _ in 0..live.len() {
+        if let Err(e) = conn.del_rule(rule_config(rule, protocol)).await {
+            outcome = Err(e);
+            break;
+        }
+        let now = declared(&ours(conn.get_rules().await?));
+        let gone = first_missing(&have, &now);
+        have = now;
+        match gone {
+            Some(gone) if gone == wanted => {
+                outcome = Ok(true);
+                break;
+            }
+            Some(gone) => taken.push(gone),
+            None => break,
+        }
+    }
+    // What the kernel took on the way is put back whatever happened.
+    for other in &taken {
+        conn.add_rule_alongside(rule_config(other, protocol)).await?;
+    }
+    match outcome {
+        Ok(true) if taken.is_empty() => Ok(Some(String::new())),
+        Ok(true) => {
+            let list: Vec<String> = taken.iter().map(ToString::to_string).collect();
+            Ok(Some(format!(
+                "; put back {}, which the kernel's delete matched first (it compares neither `not` nor what \
+                 a rule leaves out)",
+                list.join(", ")
+            )))
+        }
+        Ok(false) => Err(Error::not_supported(format!(
+            "remove {rule}: the kernel deleted something else each time it was asked"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+/// The kernel deletes an IPv4 primary address together with its
+/// secondaries, the other addresses of its subnet on the device, unless
+/// `promote_secondaries` is on there. It is off by default; systemd turns
+/// it on. With it off, a plan that replaced an address with another in its
+/// subnet added the new one, which made it a secondary, and then deleted
+/// the old one, which took the new one with it: the device was left with
+/// no address, and with no IPv4 route if it had no other.
+///
+/// So what the kernel took is put back: the secondaries, as they were read
+/// before the delete, and the routes that went with them. Where the kernel
+/// promoted a secondary instead, nothing is missing and nothing is sent.
+/// Returns what was put back, as the end of a summary line.
+async fn del_address_alone(conn: &Connection<Route>, addr: &DeclaredAddress) -> Result<String> {
+    let secondaries = secondaries_of(conn, addr).await?;
+    del_address(conn, addr).await?;
+    let Some(before) = secondaries else {
+        return Ok(String::new());
+    };
+
+    let left = conn.get_addresses_by_index(before.ifindex).await?;
+    let mut put_back = Vec::new();
+    for secondary in &before.addresses {
+        let there = left
+            .iter()
+            .any(|a| a.primary_address() == Some(&secondary.address) && a.prefix_len() == secondary.prefix_len);
+        if !there {
+            add_address(conn, secondary).await.map_err(|e| {
+                e.with_context(format!(
+                    "put back {}/{}, which the kernel removed with its primary address",
+                    secondary.address, secondary.prefix_len
+                ))
+            })?;
+            put_back.push(format!("{}/{}", secondary.address, secondary.prefix_len));
+        }
+    }
+    if put_back.is_empty() {
+        return Ok(String::new());
+    }
+
+    let left: Vec<_> = conn.get_routes().await?.iter().map(route_place).collect();
+    let mut routes = 0;
+    for (route, protocol) in &before.routes {
+        let place = (
+            route.table.unwrap_or(254),
+            (route.prefix_len != 0).then_some(route.destination),
+            route.prefix_len,
+            route.metric.unwrap_or(0),
+        );
+        if left.contains(&place) {
+            continue;
+        }
+        add_route(conn, route, *protocol).await.map_err(|e| {
+            e.with_context(format!(
+                "put back route {}, which the kernel removed with the addresses",
+                super::diff::route_text(route)
+            ))
+        })?;
+        routes += 1;
+    }
+    let routes = match routes {
+        0 => String::new(),
+        1 => " and 1 route".to_string(),
+        n => format!(" and {n} routes"),
+    };
+    Ok(format!(
+        "; put back {}{routes}, which the kernel removed with it (promote_secondaries is off)",
+        put_back.join(", ")
+    ))
+}
+
 async fn del_address(conn: &Connection<Route>, addr: &DeclaredAddress) -> Result<()> {
     // The peer names a point-to-point address (#516).
     match address_config(addr) {
@@ -2413,7 +2735,7 @@ async fn address_present(conn: &Connection<Route>, addr: &DeclaredAddress) -> Re
         .get_addresses_by_index(link.ifindex())
         .await?
         .iter()
-        .any(|a| a.address == Some(addr.address) && a.prefix_len() == addr.prefix_len))
+        .any(|a| a.primary_address() == Some(&addr.address) && a.prefix_len() == addr.prefix_len))
 }
 
 async fn del_route(conn: &Connection<Route>, route: &DeclaredRoute) -> Result<bool> {

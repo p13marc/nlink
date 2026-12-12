@@ -106,9 +106,12 @@ impl From<NexthopGroupType> for u16 {
 pub struct ResilientParams {
     /// Number of hash buckets.
     pub buckets: u16,
-    /// Idle timer in seconds.
+    /// Idle timer in seconds, as [`NexthopGroupBuilder::idle_timer`]
+    /// takes it. Until 0.34 this read the kernel's USER_HZ ticks: 100
+    /// times the seconds (#936).
     pub idle_timer: u32,
-    /// Unbalanced timer in seconds.
+    /// Unbalanced timer in seconds; 0 is never. In ticks until 0.34, as
+    /// `idle_timer`.
     pub unbalanced_timer: u32,
 }
 
@@ -313,13 +316,17 @@ impl Nexthop {
                                 params.buckets =
                                     u16::from_ne_bytes([res_payload[0], res_payload[1]]);
                             }
+                            // Both timers are `clock_t`: USER_HZ ticks,
+                            // which the builder converts on the way in.
+                            // Read raw into fields that say seconds, 120 s
+                            // read 12000 (#936).
                             nha_res_group::IDLE_TIMER if res_payload.len() >= 4 => {
                                 params.idle_timer = u32::from_ne_bytes([
                                     res_payload[0],
                                     res_payload[1],
                                     res_payload[2],
                                     res_payload[3],
-                                ]);
+                                ]) / USER_HZ;
                             }
                             nha_res_group::UNBALANCED_TIMER if res_payload.len() >= 4 => {
                                 params.unbalanced_timer = u32::from_ne_bytes([
@@ -327,7 +334,7 @@ impl Nexthop {
                                     res_payload[1],
                                     res_payload[2],
                                     res_payload[3],
-                                ]);
+                                ]) / USER_HZ;
                             }
                             _ => {}
                         }

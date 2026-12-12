@@ -102,11 +102,8 @@ async fn test_delete_route() -> Result<()> {
     let target = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0));
     assert!(routes.iter().any(|r| r.destination() == Some(&target)));
 
-    // Delete it. Use the symmetric Route-builder form (with the same
-    // `dev` binding the add used) — the convenience `del_route_v4`
-    // doesn't carry the device binding, and newer kernels return
-    // ESRCH ("no matching route") rather than fuzzy-matching the
-    // dst+prefix alone.
+    // Delete it with the config that added it. `del_route_v4` would do
+    // too: it names the destination alone (#933).
     conn.del_route(Ipv4Route::new(Ipv4Addr::new(10, 0, 0, 0), 8).dev("dummy0"))
         .await?;
 
