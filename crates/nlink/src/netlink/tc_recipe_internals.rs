@@ -244,11 +244,15 @@ pub(crate) fn netem_matches(desired: &NetemConfig, live: &TcMessage) -> bool {
         return false;
     };
 
-    // Delay / jitter — `delay()` returns Some only when ns > 0.
-    if desired.delay != live_opts.delay() {
+    // Delay / jitter — `delay()` returns Some only when ns > 0, so a
+    // declared zero (`delay 10ms 0ms`) is no delay here too. Compared as
+    // `Some(ZERO)` it never equalled the kernel's, and the qdisc was
+    // rewritten on every apply (#953).
+    let set = |d: Option<std::time::Duration>| d.filter(|d| !d.is_zero());
+    if set(desired.delay) != live_opts.delay() {
         return false;
     }
-    if desired.jitter != live_opts.jitter() {
+    if set(desired.jitter) != live_opts.jitter() {
         return false;
     }
 
@@ -335,7 +339,13 @@ pub(crate) fn netem_matches(desired: &NetemConfig, live: &TcMessage) -> bool {
         want.unwrap_or(0) == live
     };
     let nanos = |d: std::time::Duration| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
-    match (&desired.slot, &live_opts.slot) {
+    // A slot with no delays is no slot, to the kernel (`get_slot`) and to
+    // the decoder, whatever its limits say (#953).
+    let desired_slot = desired
+        .slot
+        .as_ref()
+        .filter(|s| !(s.min_delay.is_zero() && s.max_delay.is_zero()));
+    match (desired_slot, &live_opts.slot) {
         (None, None) => {}
         (Some(d), Some(l))
             if nanos(d.min_delay) == l.min_delay_ns

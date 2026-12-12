@@ -7,6 +7,7 @@
 //! expectation: CI's tc is 6.1 and a developer's is newer.
 
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 use nlink::netlink::Connection;
 use nlink::netlink::Route;
@@ -14,12 +15,14 @@ use nlink::netlink::config::{ApplyResult, NetworkConfig};
 use nlink::netlink::filter::{FwFilter, MatchallFilter, U32Filter};
 use nlink::netlink::tc::{
     CakeConfig, DrrClassConfig, DrrConfig, EtfConfig, EtsConfig, FqPieConfig, HtbClassConfig,
-    HtbQdiscConfig, QdiscConfig, QfqClassConfig, TbfConfig,
+    HtbQdiscConfig, NetemConfig, NetemSlot, QdiscConfig, QfqClassConfig, TbfConfig,
 };
 use nlink::{Bytes, EthProto, FilterPriority, Rate, TcHandle};
 
 use crate::common::TestNamespace;
-use crate::common::converge::{assert_transition, assert_transition_with_previous};
+use crate::common::converge::{
+    assert_converges, assert_transition, assert_transition_with_previous, case,
+};
 use crate::common::known_bug::said;
 
 fn h(major: u16, minor: u16) -> TcHandle {
@@ -384,33 +387,54 @@ async fn a_declared_u32_filter_converges() -> nlink::Result<()> {
     .await
 }
 
-/// #953: a declared netem with a zero jitter converges. The kernel's zero
-/// read back as "unset" and never equalled the declared `Some(0)`.
+/// #953: a declared netem with a zero jitter, a zero delay or a slot with
+/// no delays converges. The kernel's zero read back as "unset" and never
+/// equalled the declared `Some(0)`, so the qdisc was rewritten on every
+/// apply.
 #[tokio::test]
 async fn a_declared_netem_with_zero_jitter_converges() -> nlink::Result<()> {
     require_root!();
     nlink::require_modules!("dummy", "sch_netem");
-    let ns = TestNamespace::new("rg-netem0")?;
-    let conn = ns.connection()?;
-    let cfg = NetworkConfig::new()
-        .link("d1", |l| l.dummy().up())
-        .qdisc("d1", |q| q.netem().delay_ms(10).jitter_ms(0));
-    assert!(cfg.apply(&conn).await?.is_success(), "the netem applies");
-    assert!(
-        tc_show(&ns, "qdisc", "d1").contains("netem"),
-        "the netem is in the kernel"
-    );
-
-    let again = cfg.apply(&conn).await?;
-    let empty = cfg.diff(&conn).await?.is_empty();
-
-    known_bug!(
-        953,
-        again.changes_made == 0 && empty,
-        "the second apply changes nothing and the diff is empty ({} changes, diff empty: {empty})",
-        again.changes_made
-    );
-    Ok(())
+    let netem = |cfg: NetemConfig| {
+        NetworkConfig::new()
+            .link("d1", |l| l.dummy().up())
+            .qdisc("d1", |q| q.spec(cfg))
+    };
+    let ms = Duration::from_millis;
+    assert_converges(
+        "rg-netem0",
+        vec![
+            case(
+                "delay 10ms 0ms",
+                vec![netem(NetemConfig::new().delay(ms(10)).jitter(ms(0)))],
+            ),
+            case("delay 0ms", vec![netem(NetemConfig::new().delay(ms(0)))]),
+            case(
+                "delay 10ms slot 0 0",
+                vec![netem(
+                    NetemConfig::new()
+                        .delay(ms(10))
+                        .slot(NetemSlot::new(ms(0), ms(0))),
+                )],
+            ),
+            // A jitter that goes to zero in place is still a change.
+            case(
+                "delay 10ms 5ms, then 10ms 0ms",
+                vec![
+                    netem(NetemConfig::new().delay(ms(10)).jitter(ms(5))),
+                    netem(NetemConfig::new().delay(ms(10)).jitter(ms(0))),
+                ],
+            )
+            .check(|ns| {
+                let shown = tc_show(ns, "qdisc", "d1");
+                match word_after(&shown, "delay").as_deref() {
+                    Some("10ms") if !shown.contains("5ms") => Ok(()),
+                    _ => Err(format!("want delay 10ms and no jitter: {shown}")),
+                }
+            }),
+        ],
+    )
+    .await
 }
 
 /// Add `first` at the root of `d1`, then replace it with `second`; the
