@@ -344,33 +344,45 @@ pub async fn apply_diff(
     conn: &Connection<Route>,
     options: ExecOptions,
 ) -> Result<ApplyResult> {
-    let result = apply_steps(diff, conn, options).await?;
+    match apply_diff_as_far_as_it_goes(diff, conn, options).await {
+        (result, None) => Ok(result),
+        (_, Some(error)) => Err(error),
+    }
+}
+
+/// [`apply_diff`], with what was done before an error stopped it: a
+/// reconcile counts the changes of an attempt it makes again (#934).
+pub(super) async fn apply_diff_as_far_as_it_goes(
+    diff: &ConfigDiff,
+    conn: &Connection<Route>,
+    options: ExecOptions,
+) -> (ApplyResult, Option<Error>) {
+    // If no changes needed, return early
+    if diff.is_empty() {
+        return (ApplyResult::default(), None);
+    }
+    let (result, stopped) = execute_plan_as_far_as_it_goes(&diff.plan(), conn, options).await;
+    if stopped.is_some() {
+        return (result, stopped);
+    }
     // Diff again, with the config and plan this diff came from (#518).
     if options.verify
         && !options.dry_run
         && let Some(source) = &diff.source
     {
         let (config, plan) = &**source;
-        let remaining = compute_diff_with_options(config, conn, plan).await?;
-        if !remaining.is_empty() {
-            return Err(Error::from(crate::netlink::ErrorDetail::NotConverged {
-                remaining: Box::new(remaining),
-            }));
+        match compute_diff_with_options(config, conn, plan).await {
+            Ok(remaining) if remaining.is_empty() => {}
+            Ok(remaining) => {
+                let not_converged = crate::netlink::ErrorDetail::NotConverged {
+                    remaining: Box::new(remaining),
+                };
+                return (result, Some(Error::from(not_converged)));
+            }
+            Err(e) => return (result, Some(e)),
         }
     }
-    Ok(result)
-}
-
-async fn apply_steps(
-    diff: &ConfigDiff,
-    conn: &Connection<Route>,
-    options: ExecOptions,
-) -> Result<ApplyResult> {
-    // If no changes needed, return early
-    if diff.is_empty() {
-        return Ok(ApplyResult::default());
-    }
-    execute_plan(&diff.plan(), conn, options).await
+    (result, None)
 }
 
 #[nlink_macros::send_futures]
@@ -401,6 +413,19 @@ enum Outcome {
 }
 
 async fn execute_plan(plan: &Plan, conn: &Connection<Route>, options: ExecOptions) -> Result<ApplyResult> {
+    match execute_plan_as_far_as_it_goes(plan, conn, options).await {
+        (result, None) => Ok(result),
+        (_, Some(error)) => Err(error),
+    }
+}
+
+/// Run the steps of `plan`: the result so far, and the error that stopped
+/// it, if one did.
+async fn execute_plan_as_far_as_it_goes(
+    plan: &Plan,
+    conn: &Connection<Route>,
+    options: ExecOptions,
+) -> (ApplyResult, Option<Error>) {
     let mut result = ApplyResult::default();
     for step in &plan.steps {
         let outcome = if options.dry_run {
@@ -433,11 +458,12 @@ async fn execute_plan(plan: &Plan, conn: &Connection<Route>, options: ExecOption
             // The bare error said `File exists` and nothing about which
             // route or qdisc.
             Err(error) => {
-                return Err(with_step_object(error, step).with_context(step_operation(step)));
+                let error = with_step_object(error, step).with_context(step_operation(step));
+                return (result, Some(error));
             }
         }
     }
-    Ok(result)
+    (result, None)
 }
 
 /// `error`, naming what `step` was done to.

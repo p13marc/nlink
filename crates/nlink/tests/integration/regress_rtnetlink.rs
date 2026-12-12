@@ -903,6 +903,88 @@ async fn a_route_delete_matches_what_it_names_and_nothing_it_does_not() -> nlink
     Ok(())
 }
 
+/// #934: a reconcile told to go on past a failed step says which step
+/// failed. `apply_reconcile_with_options` kept only the count of changes
+/// from each apply, so with `continue_on_error` it returned `Ok` and a
+/// report with nothing in it about the route it could not install.
+#[cfg(feature = "serde")]
+#[tokio::test]
+async fn a_reconcile_that_goes_on_past_a_failed_step_reports_the_step() -> nlink::Result<()> {
+    use nlink::netlink::config::ApplyOptions;
+    use nlink::reconcile::ReconcileOptions;
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-reconerr")?;
+    let conn = ns.connection()?;
+    // The second route's gateway is on no network d0 reaches.
+    let cfg = NetworkConfig::new()
+        .link("d0", |l| l.dummy().up())
+        .address("d0", "192.0.2.1/24")
+        .expect("a valid address")
+        .route("10.8.0.0/16", |r| r.dev("d0"))
+        .expect("a valid route")
+        .route("10.9.0.0/16", |r| r.via("198.51.100.1"))
+        .expect("a valid route")
+        .route("10.7.0.0/16", |r| r.via("192.0.2.254"))
+        .expect("a valid route");
+    let options = ReconcileOptions::new().with_backoff(std::time::Duration::from_millis(1));
+
+    let report = cfg
+        .apply_reconcile_with_options(
+            &conn,
+            options,
+            ApplyOptions::default().with_continue_on_error(true),
+        )
+        .await;
+
+    // The steps before and after the failed one ran.
+    let has = |dst: &str| !items(&ip_json(&ns, &["route", "show", dst]).expect("ip route")).is_empty();
+    assert_eq!(v4_locals(&ns, "d0"), ["192.0.2.1"], "the address was added");
+    assert!(has("10.8.0.0/16") && has("10.7.0.0/16"), "the routes around the bad one were added");
+    assert!(!has("10.9.0.0/16"), "the route through an unreachable gateway was not");
+
+    // Red against the unfixed reconcile, which answered `Ok` with a report
+    // that had no `errors` at all.
+    let reported = match &report {
+        Err(_) => true,
+        Ok(report) => serde_json::to_value(report).expect("a report serializes")["errors"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty()),
+    };
+    assert!(
+        reported,
+        "the reconcile reports the route it could not install (got {report:?})"
+    );
+
+    // What it says: the step, the errno, and that this was not a success.
+    let report = report?;
+    assert!(!report.is_success() && !report.is_noop());
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    let failed = &report.errors[0];
+    assert!(failed.operation.contains("10.9.0.0/16"), "{failed}");
+    assert_eq!(failed.errno, Some(libc::ENETUNREACH), "{failed}");
+    assert_eq!(failed.kind, nlink::ErrorKind::NetworkUnreachable);
+    // Not transient, so not tried again.
+    assert_eq!(report.attempts, 1);
+
+    // A second reconcile has only the bad route left to do, and says so
+    // again; without `continue_on_error` the same step is the error.
+    let again = cfg
+        .apply_reconcile_with_options(
+            &conn,
+            options,
+            ApplyOptions::default().with_continue_on_error(true),
+        )
+        .await?;
+    assert_eq!((again.changes_made, again.errors.len()), (0, 1), "{again:?}");
+    let stopped = cfg
+        .apply_reconcile(&conn, options)
+        .await
+        .expect_err("the route still cannot be installed");
+    assert!(stopped.is_network_unreachable(), "{stopped}");
+    Ok(())
+}
+
 /// A namespace for seg6local routes: a dummy with an IPv6 address, and a
 /// VRF on table 100.
 fn srv6_namespace(name: &str) -> nlink::Result<TestNamespace> {

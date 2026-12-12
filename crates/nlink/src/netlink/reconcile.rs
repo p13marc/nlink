@@ -182,6 +182,44 @@ impl ReconcileOptions {
     }
 }
 
+impl ReconcileOptions {
+    /// [`retry`](Self::retry) for an apply that can go on past a failed
+    /// step (#934). An attempt `f` returns what it changed, and how it
+    /// ended: with the steps it went on past, each `(operation, error)`,
+    /// or with an error that stopped it. The attempt is made again while
+    /// either holds an error `transient` accepts and retries are left.
+    ///
+    /// Returns the changes of every attempt together, the last attempt's
+    /// failed steps, and the attempts made. Kept apart from `retry`, which
+    /// returned the last attempt's count alone and dropped the steps.
+    pub(crate) async fn retry_counting<Fut>(
+        &self,
+        transient: impl Fn(&Error) -> bool,
+        mut f: impl FnMut() -> Fut,
+    ) -> Result<(usize, Vec<StepFailure>, usize)>
+    where
+        Fut: Future<Output = (usize, Result<Vec<(String, Error)>>)>,
+    {
+        let mut changes_made = 0usize;
+        let mut attempt = 0;
+        loop {
+            let (made, ended) = f().await;
+            changes_made = changes_made.saturating_add(made);
+            let again = match &ended {
+                Ok(failed) => failed.iter().any(|(_, e)| transient(e)),
+                Err(e) => transient(e),
+            };
+            if again && attempt < self.max_retries {
+                tokio::time::sleep(self.backoff_for(attempt)).await;
+                attempt += 1;
+                continue;
+            }
+            let failed = ended?.iter().map(|(operation, e)| StepFailure::new(operation, e)).collect();
+            return Ok((changes_made, failed, attempt + 1));
+        }
+    }
+}
+
 /// What a concurrent change to rtnetlink state can make an apply fail with,
 /// so that trying again can succeed.
 pub(crate) fn transient(e: &Error) -> bool {
@@ -221,12 +259,73 @@ pub struct ReconcileReport {
     /// Objects outside a recipe's handle range: reported, never touched —
     /// someone else may have put them there.
     pub unmanaged: Vec<UnmanagedObject>,
+    /// The steps that failed, where the reconcile was told to go on past a
+    /// failure ([`ExecOptions::continue_on_error`]): those of the last
+    /// attempt. Empty otherwise, since the first failure is then the
+    /// reconcile's error. Check [`is_success`](Self::is_success): `Ok` with
+    /// a failure in here is not a reconciled kernel (#934).
+    pub errors: Vec<StepFailure>,
 }
 
 impl ReconcileReport {
     /// Whether nothing changed: the kernel already held what was declared.
     pub fn is_noop(&self) -> bool {
         self.changes_made == 0
+    }
+
+    /// Whether every step went through: no [`errors`](Self::errors).
+    pub fn is_success(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// A step that failed in a reconcile that went on
+/// ([`ReconcileReport::errors`], #934): what a declarative apply's
+/// `ApplyError` serializes as, as plain data. An [`Error`] is neither
+/// `Clone` nor comparable, and a report is both.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StepFailure {
+    /// What was being done: `add route 10.9.0.0/16`.
+    pub operation: String,
+    /// The error, as it prints.
+    pub error: String,
+    /// What kind of error it was.
+    pub kind: super::ErrorKind,
+    /// The kernel's errno, when the kernel refused.
+    pub errno: Option<i32>,
+    /// The kernel's own words for it, when it gave any.
+    pub ext_ack: Option<String>,
+    /// What was being done, outermost first.
+    pub context: Vec<String>,
+    /// The object the step was about.
+    pub object: Option<super::ErrorObject>,
+    /// The namespace it happened in, when the connection has a name for it.
+    pub netns: Option<String>,
+}
+
+impl StepFailure {
+    /// The failure of `operation` with `error`.
+    pub(crate) fn new(operation: &str, error: &Error) -> Self {
+        Self {
+            operation: operation.to_string(),
+            error: error.to_string(),
+            kind: error.kind(),
+            errno: error.errno(),
+            ext_ack: error.ext_ack().map(str::to_string),
+            context: error.context().to_vec(),
+            object: error.object().cloned(),
+            netns: error.netns().map(str::to_string),
+        }
+    }
+}
+
+impl std::fmt::Display for StepFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.operation, self.error)
     }
 }
 
@@ -333,6 +432,73 @@ mod tests {
             .unwrap_err();
         assert!(e.is_invalid_argument());
         assert_eq!(calls, 1);
+    }
+
+    /// #934: the changes of every attempt count, a step that failed with a
+    /// transient error is tried again, and the steps of the last attempt
+    /// are what is reported.
+    #[tokio::test]
+    async fn retry_counting_sums_changes_and_keeps_the_last_attempts_failures() {
+        let o = ReconcileOptions::new().with_max_retries(2).with_backoff(Duration::ZERO);
+        let busy = || Error::from_errno_ext_ack(libc::EBUSY, None, None);
+        let invalid = || Error::from_errno_ext_ack(libc::EINVAL, None, None);
+        let step = |what: &str, e: Error| (what.to_string(), e);
+
+        // A busy step, then an attempt stopped by a busy error, then a
+        // clean one: three attempts, and every change counted.
+        let mut calls = 0;
+        let (changes, failed, attempts) = o
+            .retry_counting(transient, || {
+                calls += 1;
+                ready(match calls {
+                    1 => (3, Ok(vec![step("add route a", busy())])),
+                    2 => (1, Err(busy())),
+                    _ => (2, Ok(vec![])),
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!((changes, attempts), (6, 3));
+        assert!(failed.is_empty());
+
+        // A step that fails for good is not retried, and is reported.
+        let mut calls = 0;
+        let (changes, failed, attempts) = o
+            .retry_counting(transient, || {
+                calls += 1;
+                ready((4, Ok(vec![step("add route b", invalid())])))
+            })
+            .await
+            .unwrap();
+        assert_eq!((changes, attempts, calls), (4, 1, 1));
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].operation, "add route b");
+        assert_eq!(failed[0].errno, Some(libc::EINVAL));
+        assert_eq!(failed[0].kind, crate::netlink::ErrorKind::InvalidArgument);
+        assert!(failed[0].to_string().starts_with("add route b: "), "{}", failed[0]);
+
+        // Busy on every attempt: the last attempt's steps, after the retries.
+        let mut calls = 0;
+        let (changes, failed, attempts) = o
+            .retry_counting(transient, || {
+                calls += 1;
+                ready((1, Ok(vec![step("add route c", busy()), step("add route d", invalid())])))
+            })
+            .await
+            .unwrap();
+        assert_eq!((changes, attempts), (3, 3));
+        assert_eq!(failed.len(), 2);
+
+        // An error that stops the attempt for good is the result.
+        let e = o.retry_counting(transient, || ready((5, Err(invalid())))).await.unwrap_err();
+        assert!(e.is_invalid_argument());
+
+        // A report with failures is not a success, and one without is.
+        let report = ReconcileReport {
+            errors: failed,
+            ..Default::default()
+        };
+        assert!(!report.is_success() && ReconcileReport::default().is_success());
     }
 }
 
