@@ -1189,7 +1189,6 @@ impl XfrmSaBuilder {
         self
     }
 
-    /// Address family inferred from `src`/`dst` (must match).
     /// What names the SA this builder describes, for [`Connection::get_sa`]
     /// and [`Connection::del_sa`]: its addresses, SPI and protocol, and
     /// its mark if it has one.
@@ -1203,6 +1202,7 @@ impl XfrmSaBuilder {
         }
     }
 
+    /// Address family inferred from `src`/`dst` (must match).
     fn family(&self) -> u16 {
         family_for_pair(self.src, self.dst)
     }
@@ -3074,8 +3074,6 @@ mod tests {
         assert_eq!(encap.encap_type, UDP_ENCAP_ESPINUDP);
     }
 
-    /// #971: the encapsulation is `espinudp` whatever the peer's port. A
-    /// port other than 4500 chose type 1, which the kernel refuses.
     /// #974: a flush request is the header and `struct xfrm_usersa_flush`,
     /// one byte padded to four. Anything after that the kernel parses as
     /// attributes, and logs "4 bytes leftover after parsing attributes"
@@ -3092,6 +3090,8 @@ mod tests {
         assert_eq!(msg[16..], [50, 0, 0, 0]);
     }
 
+    /// #971: the encapsulation is `espinudp` whatever the peer's port. A
+    /// port other than 4500 chose type 1, which the kernel refuses.
     #[test]
     fn nat_t_is_espinudp_to_any_peer_port() {
         for dport in [4500, 54321, 1] {

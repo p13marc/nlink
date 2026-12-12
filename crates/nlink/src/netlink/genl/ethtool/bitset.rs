@@ -457,7 +457,6 @@ mod tests {
         assert_eq!(active, vec!["magic".to_string(), "phy".to_string()]);
     }
 
-    /// Emit a netlink attribute (TLV, 4-byte aligned) into `buf`.
     /// The types of the entries nested in a bitset's `BITS`, and whether
     /// the bitset carries `NOMASK`.
     fn entry_types(bytes: &[u8], attr: u16) -> (Vec<u16>, bool) {
@@ -522,6 +521,7 @@ mod tests {
         assert_eq!(active, ["1000baseT/Full", "100baseT/Full"]);
     }
 
+    /// Emit a netlink attribute (TLV, 4-byte aligned) into `buf`.
     fn push_attr(buf: &mut Vec<u8>, atype: u16, payload: &[u8]) {
         let len = 4 + payload.len();
         buf.extend_from_slice(&(len as u16).to_ne_bytes());
