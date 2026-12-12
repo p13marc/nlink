@@ -40,8 +40,6 @@ crates/nlink/src/macros/mod.rs::resolve_genl_family
 crates/nlink/src/macros/mod.rs::resolve_genl_family_with_groups
 crates/nlink/src/netlink/action.rs::del_action
 crates/nlink/src/netlink/action.rs::get_action
-crates/nlink/src/netlink/addr.rs::add_address_by_index
-crates/nlink/src/netlink/addr.rs::del_address_by_index
 crates/nlink/src/netlink/addr.rs::del_address_v4
 crates/nlink/src/netlink/addr.rs::del_address_v6
 crates/nlink/src/netlink/addr.rs::flush_addresses_by_index

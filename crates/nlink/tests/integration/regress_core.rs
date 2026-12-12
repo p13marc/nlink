@@ -328,6 +328,61 @@ fn a_time_too_large_to_hold_is_refused() {
     );
 }
 
+/// #944: a stream dump lists what the dump answered. A notification that
+/// carries the dump's sequence number (the kernel stamps one with the seq
+/// of the request that caused it, and another socket's request can have
+/// any) is not part of it.
+#[tokio::test]
+async fn a_stream_dump_lists_no_notification() -> nlink::Result<()> {
+    use nlink::netlink::RtnetlinkGroup;
+    use std::net::IpAddr;
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-dumpmc")?;
+    // More links than the dump's first datagram holds, so the dump is
+    // still running when the notification is queued behind it.
+    many_links(&ns, 300)?;
+    let address: IpAddr = Ipv4Addr::new(10, 44, 0, 1).into();
+
+    for (mode, conn) in [
+        ("mutex", ns.connection()?),
+        ("dispatcher", ns.connection()?.with_dispatcher()),
+    ] {
+        let other = ns.connection()?;
+        let dm0 = other.get_link_by_name("dm0").await?.expect("dm0").ifindex();
+        other.add_address_by_index(dm0, address, 32).await?;
+        let links = other.get_links().await?.len();
+
+        conn.subscribe(&[RtnetlinkGroup::Ipv4Addr])?;
+        // The stream's request takes the sequence number after this one.
+        for _ in 0..64 {
+            conn.socket().next_seq();
+        }
+        let seq = conn.socket().next_seq() + 1;
+        let mut stream = conn.stream_links().await?;
+
+        // Another socket deletes an address with a request of that same
+        // sequence number: its `RTM_DELADDR` notification carries it. An
+        // address is not a link, so the link dump is not interrupted.
+        while other.socket().next_seq() + 1 < seq {}
+        other.del_address_by_index(dm0, address, 32).await?;
+
+        let mut listed = Vec::new();
+        while let Some(link) = stream.next().await {
+            let link = link.map_err(|e| e.with_context(format!("{mode}: an item of the link dump")))?;
+            listed.push((link.ifindex(), link.name().map(str::to_string)));
+        }
+        let strangers: Vec<_> = listed.iter().filter(|(_, name)| name.is_none()).collect();
+        assert!(
+            listed.len() == links && strangers.is_empty(),
+            "{mode}: the stream lists the {links} links and nothing else \
+             ({} listed; without a name: {strangers:?})",
+            listed.len()
+        );
+    }
+    Ok(())
+}
+
 /// #943: NFLOG delivers packets by unicast, with sequence number 0, to the
 /// socket that bound the group. A dispatcher connection hands them to its
 /// event stream as a plain one does.

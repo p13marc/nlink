@@ -437,7 +437,8 @@ where
             }
             #[cfg(not(feature = "syscall_batch"))]
             {
-                match this.conn.socket().poll_recv(cx) {
+                // Not a notification, whatever its seq (#944).
+                match this.conn.socket().poll_recv_unicast(cx) {
                     Poll::Ready(Ok(data)) => {
                         this.drain_into_pending(&data);
                         if let Some(item) = this.pending.pop_front() {

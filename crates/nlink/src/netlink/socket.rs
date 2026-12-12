@@ -1137,11 +1137,35 @@ impl NetlinkSocket {
     /// socket asked for them ([`set_pktinfo`](Self::set_pktinfo),
     /// [`set_listen_all_nsid`](Self::set_listen_all_nsid)) (#523).
     pub(crate) fn poll_recv_meta(&self, cx: &mut Context<'_>) -> Poll<Result<(Vec<u8>, RecvMeta)>> {
+        self.poll_recv_full(cx)
+            .map(|r| r.map(|(data, _, meta)| (data, meta)))
+    }
+
+    /// [`poll_recv`](Self::poll_recv) for the answer to a request: a
+    /// datagram the kernel sent to a multicast group is a notification, and
+    /// is skipped. A notification carries the sequence number of the
+    /// request that caused it, which another socket's request can share
+    /// with the one being answered here (#944).
+    #[cfg_attr(feature = "syscall_batch", allow(dead_code))]
+    pub(crate) fn poll_recv_unicast(&self, cx: &mut Context<'_>) -> Poll<Result<Vec<u8>>> {
+        loop {
+            match self.poll_recv_full(cx) {
+                Poll::Ready(Ok((_, true, _))) => continue,
+                Poll::Ready(Ok((data, false, _))) => return Poll::Ready(Ok(data)),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
+    /// One datagram, whether it was a multicast copy, and its control
+    /// messages.
+    fn poll_recv_full(&self, cx: &mut Context<'_>) -> Poll<Result<(Vec<u8>, bool, RecvMeta)>> {
         #[cfg(feature = "replay")]
         if let Some(replay) = self.replaying() {
             return replay
                 .poll_recv(cx)
-                .map(|r| r.map(|(data, _)| (data, RecvMeta::default())));
+                .map(|r| r.map(|(data, multicast)| (data, multicast, RecvMeta::default())));
         }
         loop {
             let mut guard = match self.fd.poll_read_ready(cx) {
@@ -1157,7 +1181,7 @@ impl NetlinkSocket {
                         if let Ok((data, multicast)) = &got {
                             self.received(data, *multicast);
                         }
-                        return Poll::Ready(got.map(|(data, _)| (data, meta)));
+                        return Poll::Ready(got.map(|(data, multicast)| (data, multicast, meta)));
                     }
                     Err(e) => {
                         // Plan 234 §4 — see recv_msg for the

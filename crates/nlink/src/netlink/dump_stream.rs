@@ -465,7 +465,8 @@ impl<P: ProtocolState, T: FromNetlink + Unpin> DumpStream<'_, P, T> {
             }
             #[cfg(not(feature = "syscall_batch"))]
             {
-                match this.conn.socket().poll_recv(cx) {
+                // Not a notification, whatever its seq (#944).
+                match this.conn.socket().poll_recv_unicast(cx) {
                     Poll::Ready(Ok(data)) => {
                         this.reset_idle();
                         this.drain_into_pending(&data);
