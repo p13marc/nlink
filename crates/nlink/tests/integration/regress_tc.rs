@@ -348,7 +348,6 @@ async fn a_declared_u32_filter_converges() -> nlink::Result<()> {
     require_root!();
     nlink::require_modules!("dummy", "sch_htb", "cls_u32");
     let ns = TestNamespace::new("rg-u32tree")?;
-    let conn = ns.connection()?;
     let cfg = htb_base().tc("d0", |t| {
         t.class(h(1, 0), h(1, 0x10), HtbClassConfig::new(Rate::mbit(1)))
             .filter(
@@ -360,23 +359,29 @@ async fn a_declared_u32_filter_converges() -> nlink::Result<()> {
                     .classid(h(1, 0x10)),
             )
     });
-    assert!(cfg.apply(&conn).await?.is_success(), "the tree applies");
-    assert!(
-        ns.exec("tc", &["filter", "show", "dev", "d0", "parent", "1:"])?
-            .contains("u32"),
-        "the u32 filter is in the kernel"
-    );
-
-    let again = cfg.apply(&conn).await?;
-    let empty = cfg.diff(&conn).await?.is_empty();
-
-    known_bug!(
-        952,
-        again.changes_made == 0 && empty,
-        "the second apply changes nothing and the diff is empty ({} changes, diff empty: {empty})",
-        again.changes_made
-    );
-    Ok(())
+    // The same filter with another address: a change in place.
+    let moved = htb_base().tc("d0", |t| {
+        t.class(h(1, 0), h(1, 0x10), HtbClassConfig::new(Rate::mbit(1)))
+            .filter(
+                h(1, 0),
+                FilterPriority::new(1),
+                EthProto::IP,
+                U32Filter::new()
+                    .match_dst_ipv4(Ipv4Addr::new(10, 0, 0, 2), 32)
+                    .classid(h(1, 0x10)),
+            )
+    });
+    assert_transition(&ns, &[cfg, moved], false, async |i, _conn| {
+        let filters = ns
+            .exec("tc", &["filter", "show", "dev", "d0", "parent", "1:"])
+            .map_err(|e| e.to_string())?;
+        let key = if i == 0 { "0a000001/ffffffff" } else { "0a000002/ffffffff" };
+        if filters.matches(" match ").count() != 1 || !filters.contains(key) {
+            return Err(format!("want one u32 key, {key}: {filters}"));
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// #953: a declared netem with a zero jitter converges. The kernel's zero

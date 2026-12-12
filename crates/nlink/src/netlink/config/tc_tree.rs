@@ -1389,8 +1389,16 @@ pub(crate) fn diff_tree(
     let recreated_major = |parent: TcHandle| destroyed.contains(&parent.major());
     for f in &tree.filters {
         let chain = f.spec.chain();
+        // A u32 dump lists the hash table the kernel made for the priority
+        // (`800:`, a divisor and nothing else) before the key node
+        // (`800::800`). The table is not the filter: taken for it, it
+        // never matched, and a declared u32 filter was deleted and added
+        // on every apply (#952).
         let named = |l: &&TcMessage| {
-            l.parent() == f.parent && l.priority() == f.priority && l.protocol() == f.protocol
+            l.parent() == f.parent
+                && l.priority() == f.priority
+                && l.protocol() == f.protocol
+                && !super::preserve::automatic_u32_table(l)
         };
         // One of its name in another chain is another filter, and goes
         // (#793): the lookup used to take it for this one.
