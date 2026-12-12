@@ -1218,7 +1218,12 @@ impl NfGenMsg {
 
 #[nlink_macros::send_futures]
 impl Connection<Netfilter> {
-    /// Get all connection tracking entries.
+    /// Get all connection tracking entries, of both families: one dump
+    /// with `AF_UNSPEC`, as `conntrack -L -f unspec` sends.
+    ///
+    /// Until 0.34 this dumped `AF_INET` only, whatever its name said
+    /// (#974). [`get_conntrack_v4`](Self::get_conntrack_v4) and
+    /// [`get_conntrack_v6`](Self::get_conntrack_v6) list one family.
     ///
     /// # Example
     ///
@@ -1240,6 +1245,12 @@ impl Connection<Netfilter> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_conntrack"))]
     pub async fn get_conntrack(&self) -> Result<Vec<ConntrackEntry>> {
+        self.get_conntrack_family(libc::AF_UNSPEC as u8, None).await
+    }
+
+    /// Get connection tracking entries for IPv4.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_conntrack_v4"))]
+    pub async fn get_conntrack_v4(&self) -> Result<Vec<ConntrackEntry>> {
         self.get_conntrack_family(libc::AF_INET as u8, None).await
     }
 

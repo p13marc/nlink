@@ -178,8 +178,8 @@ fn udp_entry(v6: bool, sport: u16, dport: u16) -> ConntrackBuilder {
 async fn ct_inventory(
     nf: &Connection<Netfilter>,
 ) -> nlink::Result<Vec<(AddressFamily, u16, Option<u16>)>> {
-    let mut all = nf.get_conntrack().await?;
-    all.extend(nf.get_conntrack_v6().await?);
+    // Both families: one `AF_UNSPEC` dump (#974).
+    let all = nf.get_conntrack().await?;
     let mut v: Vec<_> = all
         .iter()
         .map(|e| (e.family, e.orig.dst_port.unwrap_or(0), e.zone))
@@ -368,8 +368,8 @@ async fn ct_flush_is_per_family() -> nlink::Result<()> {
 async fn ct_flows(
     nf: &Connection<Netfilter>,
 ) -> nlink::Result<Vec<(AddressFamily, u8, u16, u16, u16)>> {
-    let mut all = nf.get_conntrack().await?;
-    all.extend(nf.get_conntrack_v6().await?);
+    // Both families: one `AF_UNSPEC` dump (#974).
+    let all = nf.get_conntrack().await?;
     let mut v: Vec<_> = all
         .iter()
         .map(|e| {

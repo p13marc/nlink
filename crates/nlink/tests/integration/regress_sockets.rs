@@ -514,11 +514,15 @@ async fn get_conntrack_lists_the_entries_of_both_families() -> nlink::Result<()>
         all.iter().any(|e| e.proto == IpProtocol::Tcp),
         "the IPv4 entry is listed"
     );
-    known_bug!(
-        974,
+    assert!(
         all.len() == 2 && all.iter().any(|e| e.proto == IpProtocol::Udp),
         "get_conntrack lists the IPv4 and the IPv6 entry (it lists {})",
         all.len()
     );
+
+    // One family is still there to ask for.
+    let v4 = nf.get_conntrack_v4().await?;
+    assert_eq!(v4.len(), 1, "{v4:?}");
+    assert_eq!(v4[0].proto, IpProtocol::Tcp);
     Ok(())
 }
