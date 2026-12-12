@@ -28,28 +28,112 @@ fn many_links(ns: &TestNamespace, count: u32) -> nlink::Result<()> {
 
 /// #937: a dump on a connection whose last dump stream was dropped early
 /// succeeds. The kernel keeps a dump running until it is read to the end,
-/// and refuses another on that socket until then.
+/// and refuses another on that socket until then. Both ways a connection
+/// reads its socket, and a stream after the stream as well as an eager
+/// dump.
 #[tokio::test]
 async fn a_dump_after_a_stream_dropped_early_succeeds() -> nlink::Result<()> {
     require_root!();
     nlink::require_modules!("dummy");
     let ns = TestNamespace::new("rg-dumpdrop")?;
     many_links(&ns, 300)?;
-    let conn = ns.connection()?;
-    {
+    for (mode, conn) in [
+        ("mutex", ns.connection()?),
+        ("dispatcher", ns.connection()?.with_dispatcher()),
+    ] {
+        {
+            let mut links = conn.stream_links().await?;
+            let first = links.next().await;
+            assert!(matches!(first, Some(Ok(_))), "{mode}: the stream yields a link");
+        }
+        let next = conn.get_links().await;
+        assert!(
+            next.as_ref().is_ok_and(|links| links.len() >= 300),
+            "{mode}: the dump after a dropped stream lists every link (got {})",
+            said(&next)
+        );
+
+        // And a stream after a stream that was dropped.
+        {
+            let mut links = conn.stream_links().await?;
+            let _ = links.next().await;
+        }
+        let mut links = conn.stream_links().await?;
+        let mut listed = 0;
+        while let Some(link) = links.next().await {
+            link.map_err(|e| e.with_context(format!("{mode}: the second stream")))?;
+            listed += 1;
+        }
+        assert!(listed >= 300, "{mode}: the second stream lists every link ({listed})");
+    }
+    Ok(())
+}
+
+/// #937: `DumpStream::cancel` reads the dump out there and then, so what
+/// follows on the connection finds nothing in its way.
+#[tokio::test]
+async fn a_cancelled_stream_leaves_the_connection_free() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-dumpcancel")?;
+    many_links(&ns, 300)?;
+    for (mode, conn) in [
+        ("mutex", ns.connection()?),
+        ("dispatcher", ns.connection()?.with_dispatcher()),
+    ] {
         let mut links = conn.stream_links().await?;
         let first = links.next().await;
-        assert!(matches!(first, Some(Ok(_))), "the stream yields a link");
+        assert!(matches!(first, Some(Ok(_))), "{mode}: the stream yields a link");
+        links.cancel().await;
+
+        // Not a dump: a request that would not have read the old one out.
+        conn.set_link_up("dm1").await?;
+        let next = conn.get_links().await;
+        assert!(
+            next.as_ref().is_ok_and(|links| links.len() >= 300),
+            "{mode}: the dump after a cancelled stream lists every link (got {})",
+            said(&next)
+        );
     }
+    Ok(())
+}
 
-    let next = conn.get_links().await;
-
-    known_bug!(
-        937,
-        next.as_ref().is_ok_and(|links| links.len() >= 300),
-        "the dump after a dropped stream lists every link (got {})",
-        said(&next)
-    );
+/// #937: an eager dump whose future is dropped before it has read its
+/// answer leaves the kernel's dump running, and the next dump reads it
+/// out. The future is dropped after one, two and three polls: one of them
+/// is after the request went out and before its answer was read.
+#[tokio::test]
+async fn a_dump_after_an_eager_dump_was_dropped_succeeds() -> nlink::Result<()> {
+    use std::future::Future;
+    use std::task::Poll;
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-dumpeager")?;
+    many_links(&ns, 300)?;
+    for (mode, conn) in [
+        ("mutex", ns.connection()?),
+        ("dispatcher", ns.connection()?.with_dispatcher()),
+    ] {
+        for polls in 1..=3 {
+            {
+                let mut dump = Box::pin(conn.get_links());
+                for _ in 0..polls {
+                    let polled =
+                        std::future::poll_fn(|cx| Poll::Ready(dump.as_mut().poll(cx).is_ready())).await;
+                    if polled {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+            let next = conn.get_links().await;
+            assert!(
+                next.as_ref().is_ok_and(|links| links.len() >= 300),
+                "{mode}: the dump after one dropped at poll {polls} lists every link (got {})",
+                said(&next)
+            );
+        }
+    }
     Ok(())
 }
 
@@ -70,11 +154,41 @@ async fn a_dump_issued_while_a_stream_is_alive_answers() -> nlink::Result<()> {
 
     let answer = tokio::time::timeout(Duration::from_secs(4), conn.get_addresses()).await;
 
-    known_bug!(
-        938,
+    assert!(
         answer.is_ok(),
         "a second dump answers while a stream is alive, instead of waiting past its own 1 s timeout"
     );
+    // And the answer names the stream, not a kernel that went quiet.
+    let error = answer.expect("answered").expect_err("the stream holds the connection");
+    assert!(error.is_dump_stream_active() && !error.is_timeout(), "{error}");
+    assert_eq!(error.kind(), nlink::ErrorKind::DumpStreamActive);
+    // A request that is not a dump waits for the same lock.
+    let up = tokio::time::timeout(Duration::from_secs(4), conn.set_link_up("dm1")).await;
+    assert!(
+        up.is_ok_and(|up| up.is_err_and(|e| e.is_dump_stream_active())),
+        "a request answers too"
+    );
+
+    // The stream is not hurt by it, and the connection is free after it.
+    let mut listed = 1;
+    while let Some(link) = links.next().await {
+        link?;
+        listed += 1;
+    }
+    assert!(listed >= 300, "the stream lists every link ({listed})");
+    assert!(!conn.get_addresses().await?.is_empty(), "lo has an address");
+
+    // With a dispatcher a dump still waits for the stream (the kernel runs
+    // one per socket), and answers the same way; a request does not wait.
+    let conn = ns.connection()?.with_dispatcher().timeout(Duration::from_secs(1));
+    let mut links = conn.stream_links().await?;
+    let _ = links.next().await;
+    let answer = tokio::time::timeout(Duration::from_secs(4), conn.get_addresses()).await;
+    assert!(
+        answer.is_ok_and(|answer| answer.is_err_and(|e| e.is_dump_stream_active())),
+        "dispatcher: a second dump answers while a stream is alive"
+    );
+    conn.set_link_up("dm2").await?;
     drop(links);
     Ok(())
 }

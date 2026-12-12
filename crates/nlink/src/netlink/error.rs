@@ -540,6 +540,29 @@ pub enum ErrorDetail {
     )]
     EventStreamActive,
 
+    /// A request waited out the operation timeout for a connection that a
+    /// [`DumpStream`](crate::netlink::dump_stream::DumpStream) owns. The
+    /// stream holds the connection's request lock until it ends or is
+    /// dropped (the kernel runs one dump per socket), so a request made
+    /// while it is alive can only wait. From the task that reads the
+    /// stream that is a deadlock:
+    ///
+    /// ```text
+    /// while let Some(link) = links.next().await {
+    ///     conn.get_addresses_by_index(link?.ifindex()).await?;   // waits for `links`
+    /// }
+    /// ```
+    ///
+    /// Collect the stream first, or send the inner requests on a second
+    /// connection (a [`ConnectionPool`](crate::ConnectionPool)).
+    ///
+    /// Added in 0.34.0 (#938). The wait used to have no bound at all.
+    #[error(
+        "connection busy: a dump stream on it is still open, and a request waits for it to end; \
+         finish or drop the stream first, or send requests on a second connection"
+    )]
+    DumpStreamActive,
+
     /// Invalid message format.
     #[error("invalid message: {0}")]
     InvalidMessage(String),
@@ -795,6 +818,9 @@ pub enum ErrorKind {
     /// A request was refused because an event stream holds the
     /// connection.
     EventStreamActive,
+    /// A request waited out its timeout for a connection a dump stream
+    /// holds.
+    DumpStreamActive,
     /// A connection pool had no connection to give.
     PoolExhausted,
     /// A connection pool was closed.
@@ -877,6 +903,7 @@ impl std::fmt::Display for ErrorKind {
             Self::Invalid => "invalid",
             Self::NamespaceDeleted => "namespace deleted",
             Self::EventStreamActive => "event stream active",
+            Self::DumpStreamActive => "dump stream active",
             Self::PoolExhausted => "pool exhausted",
             Self::PoolClosed => "pool closed",
             Self::DadFailed => "duplicate address detection failed",
@@ -1301,6 +1328,10 @@ impl Error {
         ErrorDetail::EventStreamActive.into()
     }
 
+    pub(crate) fn dump_stream_active() -> Self {
+        ErrorDetail::DumpStreamActive.into()
+    }
+
     /// nlink's own machinery failed ([`ErrorDetail::Internal`]).
     pub(crate) fn internal(message: impl Into<String>) -> Self {
         ErrorDetail::Internal(message.into()).into()
@@ -1327,6 +1358,7 @@ impl Error {
             ErrorDetail::Validation(_) => ErrorKind::Validation,
             ErrorDetail::NamespaceDeleted { .. } => ErrorKind::NamespaceDeleted,
             ErrorDetail::EventStreamActive => ErrorKind::EventStreamActive,
+            ErrorDetail::DumpStreamActive => ErrorKind::DumpStreamActive,
             ErrorDetail::PoolExhausted { .. } => ErrorKind::PoolExhausted,
             ErrorDetail::PoolClosed => ErrorKind::PoolClosed,
             ErrorDetail::DadFailed { .. } => ErrorKind::DadFailed,
@@ -1614,6 +1646,15 @@ impl Error {
     /// Added in 0.31.0 (#505).
     pub fn is_event_stream_active(&self) -> bool {
         matches!(self.detail(), ErrorDetail::EventStreamActive)
+    }
+
+    /// Check if this is the dump-stream-active error: a request that waited
+    /// out the operation timeout for a connection a
+    /// [`DumpStream`](crate::netlink::dump_stream::DumpStream) holds.
+    ///
+    /// Added in 0.34.0 (#938).
+    pub fn is_dump_stream_active(&self) -> bool {
+        matches!(self.detail(), ErrorDetail::DumpStreamActive)
     }
 
     /// Check if this is an [`ErrorDetail::NamespaceDeleted`](crate::ErrorDetail::NamespaceDeleted) — an event stream
