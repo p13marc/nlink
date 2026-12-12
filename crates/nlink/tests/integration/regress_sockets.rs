@@ -235,6 +235,70 @@ async fn tcp_info_reads_its_window_scales_and_app_limited_flag_as_ss_does() -> n
     Ok(())
 }
 
+/// #974: a FIB lookup connection opens in a namespace, like every other
+/// protocol's, and answers from that namespace's tables.
+/// `Connection::<FibLookup>::new_in` did not compile: the protocol type
+/// had no `Default`.
+///
+/// And what a lookup with a mark answers: `NETLINK_FIB_LOOKUP` looks in
+/// the one table the request names (main, for none) and never consults
+/// the rules, so a mark that a rule sends to another table changes
+/// nothing. `ip route get … mark` is what a marked packet would do.
+#[tokio::test]
+async fn a_fib_lookup_opens_in_a_namespace_and_reads_one_table() -> nlink::Result<()> {
+    use nlink::netlink::FibLookup;
+    use nlink::netlink::fib_lookup::{FibResultNl, RouteType};
+
+    require_root!();
+    let ns = TestNamespace::new("rg-fib")?;
+    let empty = TestNamespace::new("rg-fib-empty")?;
+    for args in [
+        "link add d0 type dummy",
+        "link set d0 up",
+        "addr add 10.9.0.1/24 dev d0",
+        "route add 10.20.0.0/16 via 10.9.0.2",
+        "route add 10.20.30.0/24 via 10.9.0.3 table 100",
+        "rule add fwmark 0x100 lookup 100",
+    ] {
+        ns.exec("ip", &args.split(' ').collect::<Vec<_>>())?;
+    }
+    let addr = Ipv4Addr::new(10, 20, 30, 40);
+
+    let fib: Connection<FibLookup> = Connection::new_in(ns.name())?;
+    let main = fib.lookup(addr).await?;
+    assert!(main.is_success(), "{main:?}");
+    assert_eq!(
+        (main.table_id, main.prefix_len, main.route_type),
+        (254, 16, RouteType::Unicast),
+        "the main table's /16: {main:?}"
+    );
+    let other = fib.lookup_in_table(addr, 100).await?;
+    assert_eq!((other.table_id, other.prefix_len), (100, 24), "table 100's /24: {other:?}");
+    let custom = fib
+        .lookup_with_options(FibResultNl::for_addr_in_table(addr, 100))
+        .await?;
+    assert_eq!((custom.table_id, custom.prefix_len), (100, 24), "{custom:?}");
+
+    // The same question in a namespace with no routes has no answer.
+    let nowhere: Connection<FibLookup> = Connection::new_in(empty.name())?;
+    let none = nowhere.lookup(addr).await?;
+    assert!(!none.is_success(), "an empty namespace has no route: {none:?}");
+
+    // A marked packet takes table 100, by the rule…
+    let marked = ns.exec("ip", &["route", "get", "10.20.30.40", "mark", "0x100"])?;
+    assert!(marked.contains("via 10.9.0.3"), "the rule sends mark 0x100 to table 100: {marked}");
+    // …and the lookup still answers from main: the kernel does not walk
+    // the rules for it.
+    #[allow(deprecated)]
+    let with_mark = fib.lookup_with_mark(addr, 0x100).await?;
+    assert_eq!(
+        (with_mark.table_id, with_mark.prefix_len),
+        (main.table_id, main.prefix_len),
+        "a mark does not change which table a FIB lookup reads: {with_mark:?}"
+    );
+    Ok(())
+}
+
 const SRC: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 const DST: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
 

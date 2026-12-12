@@ -314,7 +314,7 @@ impl ProtocolState for Xfrm {
 ///
 /// Used for performing FIB (Forwarding Information Base) route lookups.
 /// This is a zero-sized type with no additional state.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct FibLookup;
 
 impl private::Sealed for FibLookup {}
