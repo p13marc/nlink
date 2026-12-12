@@ -31,7 +31,30 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # Whether this change can reach the suite: anything under crates/nlink or
+  # crates/nlink-macros, a manifest, the lockfile, a workflow, or a file
+  # scripts/ci_changes.py has no rule for. A manual run always does.
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      integration: ${{ steps.classify.outputs.integration }}
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - id: classify
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            python3 scripts/ci_changes.py --base "origin/$BASE_REF" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_changes.py >> "$GITHUB_OUTPUT"
+          fi
+
   integration:
+    needs: changes
+    if: always() && needs.changes.outputs.integration != 'false'
     runs-on: integration
     container:
       image: rust:1.97-bookworm
