@@ -71,10 +71,13 @@ pub mod mptcp_pm_addr_attr {
     pub const IF_IDX: u16 = 7;
 }
 
-/// MPTCP event/subflow attributes.
+/// MPTCP event attributes (`MPTCP_ATTR_*`, `enum mptcp_event_attr`).
 ///
-/// Used for per-connection operations (ANNOUNCE, REMOVE, SUBFLOW_CREATE, SUBFLOW_DESTROY).
-/// These attributes are from the mptcp_event_attr enum.
+/// What the kernel puts in the events it sends on the `mptcp_pm_events`
+/// group. A request never carries them: the per-connection commands
+/// (ANNOUNCE, REMOVE, SUBFLOW_CREATE, SUBFLOW_DESTROY) take
+/// [`mptcp_pm_attr`], with each address in a nest of
+/// [`mptcp_pm_addr_attr`] (#975).
 pub mod mptcp_attr {
     /// Connection token (u32) - identifies the MPTCP connection.
     pub const TOKEN: u16 = 1;
