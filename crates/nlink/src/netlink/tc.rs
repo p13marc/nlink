@@ -6130,27 +6130,48 @@ impl QdiscConfig for HhfConfig {
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_hhf(builder, false)
+    }
+
+    /// Every attribute but the quantum, with the value `hhf_init` gives it
+    /// where the config sets none: `hhf_change` keeps what it is not sent
+    /// (#957). The quantum's default is the device's MTU plus its header,
+    /// which nothing reports, so an unset quantum stays what it was.
+    fn write_change_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_hhf(builder, true)
+    }
+}
+
+impl HhfConfig {
+    /// `change`: the options of a change to a live hhf, where an unset
+    /// field is written as the kernel's default for it.
+    fn write_hhf(&self, builder: &mut MessageBuilder, change: bool) -> Result<()> {
         use super::types::tc::qdisc::hhf::*;
 
-        if let Some(limit) = self.limit {
-            builder.append_attr_u32(TCA_HHF_BACKLOG_LIMIT, limit.as_u32());
+        // `hhf_init`'s values: 1000 packets, 2048 heavy hitters, a 40 ms
+        // reset, 128 KiB to be admitted, a 1 s eviction and a weight of 2.
+        let or_default = |set: Option<u32>, default: u32| set.or(change.then_some(default));
+        if let Some(limit) = or_default(self.limit.map(|l| l.as_u32()), 1000) {
+            builder.append_attr_u32(TCA_HHF_BACKLOG_LIMIT, limit);
         }
         if let Some(q) = self.quantum {
             builder.append_attr_u32(TCA_HHF_QUANTUM, q.as_u32_saturating());
         }
-        if let Some(hh) = self.hh_limit {
+        if let Some(hh) = or_default(self.hh_limit, 2048) {
             builder.append_attr_u32(TCA_HHF_HH_FLOWS_LIMIT, hh);
         }
-        if let Some(t) = self.reset_timeout {
-            builder.append_attr_u32(TCA_HHF_RESET_TIMEOUT, t.as_micros() as u32);
+        let us = |t: Duration| t.as_micros() as u32;
+        if let Some(t) = or_default(self.reset_timeout.map(us), 40_000) {
+            builder.append_attr_u32(TCA_HHF_RESET_TIMEOUT, t);
         }
-        if let Some(a) = self.admit_bytes {
-            builder.append_attr_u32(TCA_HHF_ADMIT_BYTES, a.as_u32_saturating());
+        let admit = self.admit_bytes.map(|a| a.as_u32_saturating());
+        if let Some(a) = or_default(admit, 128 * 1024) {
+            builder.append_attr_u32(TCA_HHF_ADMIT_BYTES, a);
         }
-        if let Some(t) = self.evict_timeout {
-            builder.append_attr_u32(TCA_HHF_EVICT_TIMEOUT, t.as_micros() as u32);
+        if let Some(t) = or_default(self.evict_timeout.map(us), 1_000_000) {
+            builder.append_attr_u32(TCA_HHF_EVICT_TIMEOUT, t);
         }
-        if let Some(w) = self.non_hh_weight {
+        if let Some(w) = or_default(self.non_hh_weight, 2) {
             builder.append_attr_u32(TCA_HHF_NON_HH_WEIGHT, w);
         }
         Ok(())
@@ -7091,14 +7112,38 @@ impl QdiscConfig for CakeConfig {
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_cake(builder, false)
+    }
+
+    /// Every valued attribute, with the value `cake_init` gives it where
+    /// the config sets none: `cake_change` keeps what it is not sent, so
+    /// a replace by a config without `bandwidth` left the live qdisc
+    /// shaping at the old one, where the field's doc says "unlimited"
+    /// (#957; #635 did this for the flags).
+    fn write_change_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_cake(builder, true)
+    }
+}
+
+impl CakeConfig {
+    /// `change`: the options of a change to a live cake, where an unset
+    /// field is written as the kernel's default for it; a new qdisc has
+    /// those already, and gets only what is set.
+    fn write_cake(&self, builder: &mut MessageBuilder, change: bool) -> Result<()> {
         use super::types::tc::qdisc::cake::*;
 
-        if let Some(bw) = self.bandwidth {
-            builder.append_attr_u64(TCA_CAKE_BASE_RATE64, bw.as_bytes_per_sec());
+        // `cake_init`'s values: no rate, a 100 ms interval with a 5 ms
+        // target, diffserv3, triple-isolate, and zero for the rest.
+        let bandwidth = self
+            .bandwidth
+            .map(|bw| bw.as_bytes_per_sec())
+            .or(change.then_some(0));
+        if let Some(bw) = bandwidth {
+            builder.append_attr_u64(TCA_CAKE_BASE_RATE64, bw);
         }
         let us = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
-        if let Some(rtt) = self.rtt {
-            builder.append_attr_u32(TCA_CAKE_RTT, us(rtt));
+        if let Some(rtt) = self.rtt.map(us).or(change.then_some(100_000)) {
+            builder.append_attr_u32(TCA_CAKE_RTT, rtt);
         }
         // tc(8) sends a twentieth of the RTT as the target with every
         // `rtt`, and has no `target` of its own; without it the kernel
@@ -7106,23 +7151,34 @@ impl QdiscConfig for CakeConfig {
         let target = self
             .target
             .map(us)
-            .or_else(|| self.rtt.map(|rtt| (us(rtt) / 20).max(1)));
+            .or_else(|| self.rtt.map(|rtt| (us(rtt) / 20).max(1)))
+            .or(change.then_some(5_000));
         if let Some(target) = target {
             builder.append_attr_u32(TCA_CAKE_TARGET, target);
         }
-        if let Some(overhead) = self.overhead {
+        // With no overhead a new cake is in raw mode with none. A live one
+        // gets there by an overhead of 0, which takes the old value away
+        // but leaves raw mode, and then `raw`, which the kernel reads
+        // after it.
+        let back_to_raw = change && self.overhead.is_none();
+        if let Some(overhead) = self.overhead.or(back_to_raw.then_some(0)) {
             builder.append_attr(TCA_CAKE_OVERHEAD, &overhead.to_ne_bytes());
         }
-        if let Some(mpu) = self.mpu {
+        if let Some(mpu) = self.mpu.or(change.then_some(0)) {
             builder.append_attr_u32(TCA_CAKE_MPU, mpu);
         }
-        if let Some(mem) = self.memory_limit {
-            builder.append_attr_u32(TCA_CAKE_MEMORY, mem.as_u32_saturating());
+        let memory = self
+            .memory_limit
+            .map(|mem| mem.as_u32_saturating())
+            .or(change.then_some(0));
+        if let Some(mem) = memory {
+            builder.append_attr_u32(TCA_CAKE_MEMORY, mem);
         }
-        if let Some(mask) = self.fwmark {
+        if let Some(mask) = self.fwmark.or(change.then_some(0)) {
             builder.append_attr_u32(TCA_CAKE_FWMARK, mask);
         }
-        if let Some(mode) = self.diffserv_mode {
+        let diffserv = self.diffserv_mode.or(change.then_some(CakeDiffserv::Diffserv3));
+        if let Some(mode) = diffserv {
             let v = match mode {
                 CakeDiffserv::Diffserv3 => CAKE_DIFFSERV_DIFFSERV3,
                 CakeDiffserv::Diffserv4 => CAKE_DIFFSERV_DIFFSERV4,
@@ -7132,7 +7188,7 @@ impl QdiscConfig for CakeConfig {
             };
             builder.append_attr_u32(TCA_CAKE_DIFFSERV_MODE, v);
         }
-        if let Some(mode) = self.flow_mode {
+        if let Some(mode) = self.flow_mode.or(change.then_some(CakeFlowMode::Triple)) {
             let v = match mode {
                 CakeFlowMode::Flowblind => CAKE_FLOW_NONE,
                 CakeFlowMode::Srchost => CAKE_FLOW_SRC_IP,
@@ -7145,7 +7201,7 @@ impl QdiscConfig for CakeConfig {
             };
             builder.append_attr_u32(TCA_CAKE_FLOW_MODE, v);
         }
-        if let Some(mode) = self.atm_mode {
+        if let Some(mode) = self.atm_mode.or(change.then_some(CakeAtmMode::None)) {
             let v = match mode {
                 CakeAtmMode::None => CAKE_ATM_NONE,
                 CakeAtmMode::Atm => CAKE_ATM_ATM,
@@ -7153,7 +7209,7 @@ impl QdiscConfig for CakeConfig {
             };
             builder.append_attr_u32(TCA_CAKE_ATM, v);
         }
-        if let Some(mode) = self.ack_filter {
+        if let Some(mode) = self.ack_filter.or(change.then_some(CakeAckFilter::Disabled)) {
             let v = match mode {
                 CakeAckFilter::Disabled => CAKE_ACK_NONE,
                 CakeAckFilter::Filter => CAKE_ACK_FILTER,
@@ -7168,7 +7224,7 @@ impl QdiscConfig for CakeConfig {
         // attribute's presence, and turns raw mode off with an overhead.
         builder.append_attr_u32(TCA_CAKE_AUTORATE, u32::from(self.autorate));
         builder.append_attr_u32(TCA_CAKE_NAT, u32::from(self.nat));
-        if self.raw {
+        if self.raw || back_to_raw {
             builder.append_attr_u32(TCA_CAKE_RAW, 1);
         }
         builder.append_attr_u32(TCA_CAKE_WASH, u32::from(self.wash));

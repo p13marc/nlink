@@ -15,7 +15,7 @@ use nlink::netlink::config::NetworkConfig;
 use nlink::netlink::filter::{FwFilter, MatchallFilter, U32Filter};
 use nlink::netlink::tc::{
     CakeConfig, ClsactConfig, DrrClassConfig, DrrConfig, EtfConfig, EtsConfig, FqPieConfig,
-    HtbClassConfig, HtbQdiscConfig, IngressConfig, NetemConfig, NetemSlot, QdiscConfig,
+    HhfConfig, HtbClassConfig, HtbQdiscConfig, IngressConfig, NetemConfig, NetemSlot, QdiscConfig,
     QfqClassConfig, TbfConfig,
 };
 use nlink::{Bytes, EthProto, FilterPriority, Rate, TcHandle};
@@ -601,33 +601,73 @@ async fn classes_under_a_declared_classful_leaf_are_installed() -> nlink::Result
     .await
 }
 
-/// #957: a cake replace that sets no bandwidth leaves none, as the field's
-/// doc says (`None` is unlimited). The kernel keeps every attribute a
-/// change does not send; a fresh `tc qdisc add … cake` says what unset is.
+/// The options of `dev`'s root qdisc as `tc -d -j` lists them.
+fn root_options(ns: &TestNamespace, dev: &str) -> serde_json::Value {
+    let out = ns
+        .exec("tc", &["-d", "-j", "qdisc", "show", "dev", dev, "root"])
+        .unwrap_or_else(|e| panic!("tc qdisc show dev {dev}: {e}"));
+    let mut listed: serde_json::Value =
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("tc -j: {e}: {out}"));
+    listed[0]["options"].take()
+}
+
+/// #957: a cake or hhf replaced by a config that sets nothing reads as a
+/// fresh one does, as the fields' docs say (`None` is the default). The
+/// kernel keeps every attribute a change does not send; a fresh
+/// `tc qdisc add` on `d0` says what unset is.
 #[tokio::test]
 async fn a_cake_replace_without_a_bandwidth_clears_the_bandwidth() -> nlink::Result<()> {
     require_root!();
-    nlink::require_modules!("dummy", "sch_cake");
+    nlink::require_modules!("dummy", "sch_cake", "sch_hhf");
     let (ns, conn) = two_dummies("rg-cake")?;
     ns.exec("tc", &["qdisc", "add", "dev", "d0", "root", "cake"])?;
-    let fresh = word_after(&tc_show(&ns, "qdisc", "d0"), "bandwidth");
-    conn.add_qdisc("d1", CakeConfig::parse_params(&["bandwidth", "10mbit"])?)
-        .await?;
-    let set = word_after(&tc_show(&ns, "qdisc", "d1"), "bandwidth");
-    assert!(
-        set.is_some() && set != fresh,
-        "the 10mbit reached the kernel: {set:?}"
-    );
+    let fresh = root_options(&ns, "d0");
+    let mut failed = Vec::new();
+    for line in [
+        "bandwidth 10mbit",
+        "bandwidth 50mbit diffserv4 nat wash ack-filter",
+        "rtt 50ms overhead 18 mpu 64 atm",
+        "bandwidth 10mbit docsis ingress",
+        "dual-srchost memlimit 4mb fwmark 0xff",
+        "bandwidth 20mbit raw",
+    ] {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        conn.add_qdisc("d1", CakeConfig::parse_params(&words)?)
+            .await?;
+        let set = root_options(&ns, "d1");
+        assert_ne!(set, fresh, "`{line}` reached the kernel");
+        conn.replace_qdisc("d1", CakeConfig::parse_params(&[])?)
+            .await?;
+        let now = root_options(&ns, "d1");
+        if now != fresh {
+            failed.push(format!("cake {line}:\n  fresh: {fresh}\n  now:   {now}"));
+        }
+        // And the other way: the line over a bare cake is the line.
+        conn.replace_qdisc("d1", CakeConfig::parse_params(&words)?)
+            .await?;
+        let again = root_options(&ns, "d1");
+        if again != set {
+            failed.push(format!("cake {line}, replaced back:\n  added:    {set}\n  replaced: {again}"));
+        }
+        conn.del_qdisc("d1", TcHandle::ROOT).await?;
+    }
 
-    conn.replace_qdisc("d1", CakeConfig::parse_params(&[])?)
+    // hhf, but for its quantum: the default is the device's MTU plus its
+    // header, which nothing reports, so an unset quantum is left alone.
+    ns.exec("tc", &["qdisc", "replace", "dev", "d0", "root", "hhf"])?;
+    let fresh = root_options(&ns, "d0");
+    let line = "limit 500 hh_limit 1024 reset_timeout 80ms admit_bytes 65536 evict_timeout 2s non_hh_weight 4";
+    let words: Vec<&str> = line.split_whitespace().collect();
+    conn.add_qdisc("d1", HhfConfig::parse_params(&words)?)
         .await?;
-
-    let now = word_after(&tc_show(&ns, "qdisc", "d1"), "bandwidth");
-    known_bug!(
-        957,
-        now == fresh,
-        "a cake replaced with no bandwidth reads as a fresh cake does (fresh {fresh:?}, now {now:?})"
-    );
+    assert_ne!(root_options(&ns, "d1"), fresh, "`{line}` reached the kernel");
+    conn.replace_qdisc("d1", HhfConfig::parse_params(&[])?)
+        .await?;
+    let now = root_options(&ns, "d1");
+    if now != fresh {
+        failed.push(format!("hhf {line}:\n  fresh: {fresh}\n  now:   {now}"));
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
     Ok(())
 }
 
