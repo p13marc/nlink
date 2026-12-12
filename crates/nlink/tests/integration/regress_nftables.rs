@@ -600,3 +600,171 @@ async fn a_snapshot_survives_tables_deleted_under_it() -> nlink::Result<()> {
     );
     Ok(())
 }
+
+/// The table of the #985 tests: a base chain `input` whose rules jump and
+/// go to the regular chain `svc`, and a verdict map whose element jumps to
+/// it. `comment` is `svc`'s comment; `jumping` whether `input` still jumps.
+fn jump_table(comment: &str, jumping: bool) -> nlink::netlink::nftables::config::NftablesConfig {
+    use nlink::netlink::nftables::config::NftablesConfig;
+    use nlink::netlink::nftables::types::PacketField;
+    use nlink::netlink::nftables::{ChainName, FilterHook};
+    let comment = comment.to_string();
+    let svc = || ChainName::new("svc").expect("a chain name");
+    NftablesConfig::new().table("t", Family::Inet, move |t| {
+        let t = t
+            .chain("input", |c| c.base(BaseChain::filter(FilterHook::Input, Priority::Filter)))
+            .chain("svc", move |c| c.comment(comment))
+            .set("ports", |s| {
+                let s = s.key_type(SetKeyType::InetService).vmap();
+                if jumping {
+                    s.element(SetElement::port(53).verdict(Verdict::JumpTo(svc())))
+                } else {
+                    s
+                }
+            })
+            .rule_keyed("svc", "ok", |r| r.match_tcp_dport(22).accept());
+        if jumping {
+            t.rule_keyed("input", "first", |r| r.match_tcp_dport(1).accept())
+                .rule_keyed("input", "jump", |r| r.match_tcp_dport(80).jump(svc()))
+                .rule_keyed("input", "goto", |r| r.match_tcp_dport(81).goto(svc()))
+                .rule_keyed("input", "map", |r| r.vmap(PacketField::UdpDport, "ports"))
+                .rule_keyed("input", "last", |r| r.match_tcp_dport(2).accept())
+        } else {
+            t.rule_keyed("input", "first", |r| r.match_tcp_dport(1).accept())
+                .rule_keyed("input", "jump", |r| r.match_tcp_dport(80).accept())
+                .rule_keyed("input", "last", |r| r.match_tcp_dport(2).accept())
+        }
+    })
+}
+
+/// #985: a regular chain that other rules jump to can be recreated. Its
+/// `DELCHAIN` was sent while the rules in other chains, and the verdict
+/// map elements, that jump to it were still there, and the kernel refuses
+/// to delete a chain in use: every apply failed with `EBUSY`. They move
+/// out of its way and back, as they do for a recreated set, and the chain
+/// they are in keeps its order.
+#[tokio::test]
+async fn a_chain_other_rules_jump_to_is_recreated() -> nlink::Result<()> {
+    use nlink::netlink::nftables::config::NftDiffOptions;
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let ns = TestNamespace::new("rg-nftjumprecreate")?;
+    let nft: Connection<Nftables> = Connection::new_in(ns.name())?;
+    let on = NftDiffOptions::default().recreate_on_comment_change(true);
+    let rules = |chain: &str| -> nlink::Result<Vec<String>> {
+        let listed = ns.exec("nft", &["list", "chain", "inet", "t", chain])?;
+        Ok(listed
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains("dport"))
+            .map(|l| l.split(" comment ").next().unwrap_or(l).to_string())
+            .collect())
+    };
+
+    // A → B → C: the comment changes twice, each a recreate; then the
+    // chain becomes one nothing jumps to, its comment changing with it.
+    let steps = [
+        jump_table("one", true),
+        jump_table("two", true),
+        jump_table("three", true),
+        jump_table("four", false),
+    ];
+    for (i, step) in steps.iter().enumerate() {
+        let diff = step.diff_with_options(&nft, &on).await?;
+        if i > 0 {
+            let recreated = diff.chains().filter(|c| c.op() == "recreate").count();
+            assert_eq!(recreated, 1, "step {i} recreates the chain:\n{diff}");
+            assert!(diff.blocked.is_empty(), "step {i}: {:?}", diff.blocked);
+        }
+        if i == 1 {
+            // One change, the chain, and under it what moves for it: its
+            // own rule, the two rules that jump to it, and the map's
+            // element, out and back.
+            use nlink::netlink::nftables::config::Change;
+            let chains: Vec<_> = diff.chains().collect();
+            let [Change::Recreate { cascade, .. }] = chains[..] else {
+                panic!("one chain recreate:\n{diff}");
+            };
+            assert_eq!((diff.change_count(), cascade.len()), (1, 5), "{diff}");
+            let shown = diff.to_string();
+            assert_eq!(shown.matches("the chain it jumps to is recreated").count(), 2, "{shown}");
+        }
+        diff.apply(&nft)
+            .await
+            .unwrap_or_else(|e| panic!("step {i}: the apply failed: {e}\n{diff}"));
+        let again = step.diff_with_options(&nft, &on).await?;
+        assert!(again.is_empty(), "step {i}: the second diff is not empty:\n{again}");
+
+        let listed = ns.exec("nft", &["list", "table", "inet", "t"])?;
+        let comment = ["one", "two", "three", "four"][i];
+        assert!(listed.contains(&format!("comment \"{comment}\"")), "step {i}:\n{listed}");
+        assert_eq!(rules("svc")?, ["tcp dport 22 accept"], "step {i}");
+        let want: &[&str] = if i < 3 {
+            &[
+                "tcp dport 1 accept",
+                "tcp dport 80 jump svc",
+                "tcp dport 81 goto svc",
+                "udp dport vmap @ports",
+                "tcp dport 2 accept",
+            ]
+        } else {
+            &["tcp dport 1 accept", "tcp dport 80 accept", "tcp dport 2 accept"]
+        };
+        assert_eq!(rules("input")?, want, "step {i}: `input` keeps its rules, in order");
+        let element = if i < 3 { "53 : jump svc" } else { "" };
+        assert_eq!(
+            listed.contains("53 : jump svc"),
+            !element.is_empty(),
+            "step {i}: the map's element:\n{listed}"
+        );
+    }
+    Ok(())
+}
+
+/// #985: what nlink cannot move out of the way is said before anything is
+/// sent. A rule someone else wrote that jumps to the chain refuses the
+/// recreate, by name, where the kernel's answer was a bare `EBUSY` for the
+/// whole batch; and a map nobody declared lets go of the chain before it
+/// is deleted.
+#[tokio::test]
+async fn a_chain_recreate_says_what_holds_the_chain() -> nlink::Result<()> {
+    use nlink::netlink::nftables::config::{Blocked, NftDiffOptions};
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let ns = TestNamespace::new("rg-nftjumpheld")?;
+    let nft: Connection<Nftables> = Connection::new_in(ns.name())?;
+    let on = NftDiffOptions::default().recreate_on_comment_change(true);
+    jump_table("one", true).diff(&nft).await?.apply(&nft).await?;
+
+    // A map nobody declared, jumping to the chain: the apply deletes it,
+    // and the chain with it in the same batch.
+    ns.exec("nft", &["add", "map", "inet", "t", "theirs", "{ type inet_service : verdict; }"])?;
+    ns.exec("nft", &["add", "element", "inet", "t", "theirs", "{ 99 : jump svc }"])?;
+    let two = jump_table("two", true);
+    let diff = two.diff_with_options(&nft, &on).await?;
+    diff.apply(&nft)
+        .await
+        .unwrap_or_else(|e| panic!("the apply failed with an undeclared map holding the chain: {e}\n{diff}"));
+    let again = two.diff_with_options(&nft, &on).await?;
+    assert!(again.is_empty(), "{again}");
+    let listed = ns.exec("nft", &["list", "table", "inet", "t"])?;
+    assert!(listed.contains("comment \"two\"") && !listed.contains("theirs"), "{listed}");
+
+    // A rule nlink did not write, jumping to the chain.
+    ns.exec("nft", &["add", "rule", "inet", "t", "input", "tcp", "dport", "99", "jump", "svc"])?;
+    let three = jump_table("three", true);
+    let diff = three.diff_with_options(&nft, &on).await?;
+    assert!(
+        diff.blocked.iter().any(|b| matches!(b, Blocked::Bound { rules, .. } if rules.len() == 1)),
+        "the foreign rule blocks the recreate: {:?}\n{diff}",
+        diff.blocked
+    );
+    let refused = diff.apply(&nft).await.expect_err("a blocked diff does not apply");
+    assert!(
+        refused.is_not_supported() && refused.to_string().contains("svc") && !refused.is_busy(),
+        "refused before the kernel is asked, naming the chain: {refused}"
+    );
+    let listed = ns.exec("nft", &["list", "table", "inet", "t"])?;
+    assert!(listed.contains("comment \"two\""), "nothing was changed:\n{listed}");
+    Ok(())
+}

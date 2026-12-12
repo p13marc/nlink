@@ -2750,6 +2750,20 @@ impl Transaction {
         self
     }
 
+    /// Empty a set: `NFT_MSG_DELSETELEM` naming the set and no element,
+    /// which the kernel takes as "all of them". What the elements held —
+    /// the chains a verdict map jumps to — is released here, ahead of the
+    /// set's own delete (#985).
+    pub(crate) fn empty_set(mut self, table: &str, name: &str, family: Family) -> Self {
+        let mut builder = MessageBuilder::new(nft_msg_type(NFT_MSG_DELSETELEM), NLM_F_REQUEST);
+        let nfgenmsg = NfGenMsg::new(family);
+        builder.append(&nfgenmsg);
+        builder.append_attr_str(NFTA_SET_ELEM_LIST_TABLE, table);
+        builder.append_attr_str(NFTA_SET_ELEM_LIST_SET, name);
+        self.push(builder);
+        self
+    }
+
     /// Add set-element insertions to the batch. Mirrors the
     /// imperative [`Connection::<Nftables>::add_set_elements`](Connection);
     /// an element that does not fit the set fails [`commit`](Self::commit).

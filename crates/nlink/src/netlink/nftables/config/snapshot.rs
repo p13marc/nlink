@@ -285,10 +285,16 @@ impl NftablesConfig {
                     .any(|s| s.name == set.name() && !s.flags.contains(SetFlags::ANONYMOUS));
                 // What the packet path put in a set nothing is declared
                 // into or removed from is not the diff's to read.
-                let object_map = matches!(set.data_type(), Some(super::super::SetDataType::Object(_)));
+                // An object map's elements hold objects, a verdict map's
+                // chains: the diff has to know which when it recreates one
+                // (#483, #985).
+                let holds = matches!(
+                    set.data_type(),
+                    Some(super::super::SetDataType::Object(_) | super::super::SetDataType::Verdict)
+                );
                 let needed = !(set.element_mode() == SetElementMode::Ensure
                     && set.elements().is_empty()
-                    && !object_map);
+                    && !holds);
                 if exists && needed {
                     let elements = conn.list_set_elements(name, set.name(), family).await?;
                     snapshot

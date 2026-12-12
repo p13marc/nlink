@@ -201,6 +201,13 @@ impl NftablesDiff {
             }
         }
 
+        // 2b. Undeclared verdict maps that may jump to a chain recreated in
+        //     step 3: emptied here, deleted with the other sets in step 12
+        //     (#985).
+        for (table, family, name) in &self.sets_to_empty_first {
+            tx = tx.empty_set(table, name, *family);
+        }
+
         // 3. Sets and objects recreated under the same name: deleted here,
         //    so the add in phase 2 does not find them (EEXIST). The rules
         //    bound to them were moved out of the way in step 1. Sets first:
@@ -231,7 +238,9 @@ impl NftablesDiff {
             }
         }
         // Chains recreated with another hook, priority, type or device;
-        // their rules went in step 1 (#478).
+        // their rules went in step 1 (#478), and so did the rules in other
+        // chains that jump to them; the map elements that do, in step 2
+        // (#985).
         for r in &self.chains_to_recreate {
             tx = tx.del_chain(&r.table, r.chain.name(), r.family);
         }
