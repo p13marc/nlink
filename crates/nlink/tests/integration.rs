@@ -361,3 +361,27 @@ mod replay;
 // into a pass.
 #[path = "integration/harness.rs"]
 mod harness;
+
+// Regression tests for the bugs the 2026-12-12 pre-release review found
+// (#1019). Each states what should hold; the one assertion a bug breaks is
+// a `known_bug!`, which the PR that fixes the bug turns into an `assert!`.
+#[path = "integration/regress_rtnetlink.rs"]
+mod regress_rtnetlink;
+
+#[path = "integration/regress_core.rs"]
+mod regress_core;
+
+#[path = "integration/regress_tc.rs"]
+mod regress_tc;
+
+#[path = "integration/regress_filters.rs"]
+mod regress_filters;
+
+#[path = "integration/regress_sockets.rs"]
+mod regress_sockets;
+
+#[path = "integration/regress_genl.rs"]
+mod regress_genl;
+
+#[path = "integration/regress_nftables.rs"]
+mod regress_nftables;

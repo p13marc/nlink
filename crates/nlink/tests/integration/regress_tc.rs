@@ -1,0 +1,494 @@
+//! Regression tests for the qdisc, class and declared-tree findings of the
+//! 2026-12-12 pre-release review (#1019).
+//!
+//! Each test states what should hold; the assertion a known bug breaks is a
+//! `known_bug!` naming its issue. Where the finding is "differs from tc",
+//! tc installs the same words on `d0` in the test and its answer is the
+//! expectation: CI's tc is 6.1 and a developer's is newer.
+
+use std::net::Ipv4Addr;
+
+use nlink::netlink::Connection;
+use nlink::netlink::Route;
+use nlink::netlink::config::{ApplyResult, NetworkConfig};
+use nlink::netlink::filter::{MatchallFilter, U32Filter};
+use nlink::netlink::tc::{
+    CakeConfig, DrrConfig, EtfConfig, EtsConfig, FqPieConfig, HtbClassConfig, HtbQdiscConfig,
+    QdiscConfig, TbfConfig,
+};
+use nlink::{Bytes, EthProto, FilterPriority, Rate, TcHandle};
+
+use crate::common::TestNamespace;
+use crate::common::known_bug::said;
+
+fn h(major: u16, minor: u16) -> TcHandle {
+    TcHandle::new(major, minor)
+}
+
+/// `tc -d <what> show dev <dev>` inside `ns`.
+fn tc_show(ns: &TestNamespace, what: &str, dev: &str) -> String {
+    ns.exec("tc", &["-d", what, "show", "dev", dev])
+        .unwrap_or_else(|e| panic!("tc {what} show dev {dev}: {e}"))
+}
+
+/// The word after `key` in `text`.
+fn word_after(text: &str, key: &str) -> Option<String> {
+    let mut words = text.split_whitespace();
+    words.find(|w| *w == key)?;
+    words.next().map(str::to_string)
+}
+
+/// A namespace with two dummies up: `d0` for tc, `d1` for nlink.
+fn two_dummies(name: &str) -> nlink::Result<(TestNamespace, Connection<Route>)> {
+    let ns = TestNamespace::new(name)?;
+    for dev in ["d0", "d1"] {
+        ns.exec("ip", &["link", "add", dev, "type", "dummy"])?;
+        ns.exec("ip", &["link", "set", dev, "up"])?;
+    }
+    let conn = ns.connection()?;
+    Ok((ns, conn))
+}
+
+/// How a declarative apply ended, for a marker's message.
+fn applied(result: &nlink::Result<ApplyResult>) -> String {
+    match result {
+        Ok(r) if r.is_success() => format!("{} changes", r.changes_made),
+        Ok(r) => r.summary_text(),
+        Err(e) => format!("error: {e}"),
+    }
+}
+
+/// An HTB root on a dummy `d0`, the base of every declared tree here.
+fn htb_base() -> NetworkConfig {
+    NetworkConfig::new()
+        .link("d0", |l| l.dummy().up())
+        .qdisc("d0", |q| q.htb().default_class(0x10))
+}
+
+/// #949: adding a class that exists is refused, as `tc class add` refuses
+/// it. Without `NLM_F_EXCL` the kernel changed the class in place.
+#[tokio::test]
+async fn adding_a_class_that_exists_is_refused() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb");
+    let (ns, conn) = two_dummies("rg-classexcl")?;
+    ns.exec(
+        "tc",
+        &["qdisc", "add", "dev", "d1", "root", "handle", "1:", "htb"],
+    )?;
+    conn.add_class(
+        "d1",
+        h(1, 0),
+        h(1, 0x10),
+        HtbClassConfig::new(Rate::mbit(1)),
+    )
+    .await?;
+
+    let again = conn
+        .add_class(
+            "d1",
+            h(1, 0),
+            h(1, 0x10),
+            HtbClassConfig::new(Rate::mbit(50)),
+        )
+        .await;
+
+    let rate = word_after(&tc_show(&ns, "class", "d1"), "rate");
+    known_bug!(
+        949,
+        again.as_ref().is_err_and(|e| e.is_already_exists()) && rate.as_deref() == Some("1Mbit"),
+        "a second add of class 1:10 is refused and the class keeps 1Mbit (got {}, rate {rate:?})",
+        said(&again)
+    );
+    Ok(())
+}
+
+/// #950: a declared class that drops its `prio` goes back to the default.
+/// The diff read an unset field as "anything", so dropping one converged
+/// with the old value still in the kernel.
+#[tokio::test]
+async fn a_declared_class_that_drops_its_prio_goes_back_to_the_default() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb");
+    let ns = TestNamespace::new("rg-classprio")?;
+    let conn = ns.connection()?;
+    let with = htb_base().tc("d0", |t| {
+        t.class(
+            h(1, 0),
+            h(1, 0x10),
+            HtbClassConfig::new(Rate::mbit(1))
+                .prio(3)
+                .cburst(Bytes::kb(64)),
+        )
+    });
+    let without = htb_base().tc("d0", |t| {
+        t.class(h(1, 0), h(1, 0x10), HtbClassConfig::new(Rate::mbit(1)))
+    });
+    assert!(
+        with.apply(&conn).await?.is_success(),
+        "the tree with prio 3 applies"
+    );
+    let prio = || word_after(&tc_show(&ns, "class", "d0"), "prio");
+    assert_eq!(
+        prio().as_deref(),
+        Some("3"),
+        "the declared prio reached the kernel"
+    );
+
+    let second = without.apply(&conn).await;
+    assert!(
+        matches!(&second, Ok(r) if r.is_success()),
+        "the tree without prio applies: {}",
+        applied(&second)
+    );
+
+    known_bug!(
+        950,
+        prio().as_deref() == Some("0"),
+        "class 1:10 has prio 0 once the declaration drops `prio(3)` (tc reports prio {:?})",
+        prio()
+    );
+    Ok(())
+}
+
+/// #951: a filter can move off a class that the same apply removes. The
+/// class was deleted before the filter was re-pointed, so the kernel
+/// refused the delete as busy, on every apply.
+#[tokio::test]
+async fn a_filter_can_move_off_a_class_the_same_apply_removes() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "cls_matchall");
+    let ns = TestNamespace::new("rg-repoint")?;
+    let conn = ns.connection()?;
+    let class = || HtbClassConfig::new(Rate::mbit(1));
+    let v1 = htb_base().tc("d0", |t| {
+        t.class(h(1, 0), h(1, 0x10), class())
+            .class(h(1, 0), h(1, 0x20), class())
+            .filter(
+                h(1, 0),
+                FilterPriority::new(2),
+                EthProto::IP,
+                MatchallFilter::new().classid(h(1, 0x20)),
+            )
+    });
+    let v2 = htb_base().tc("d0", |t| {
+        t.class(h(1, 0), h(1, 0x10), class()).filter(
+            h(1, 0),
+            FilterPriority::new(2),
+            EthProto::IP,
+            MatchallFilter::new().classid(h(1, 0x10)),
+        )
+    });
+    assert!(v1.apply(&conn).await?.is_success(), "v1 applies");
+    let has_class = |id: &str| tc_show(&ns, "class", "d0").contains(&format!("class htb {id} "));
+    assert!(
+        has_class("1:10") && has_class("1:20"),
+        "v1's classes are in the kernel"
+    );
+
+    let second = v2.apply(&conn).await;
+
+    assert!(has_class("1:10"), "the class v2 keeps is still there");
+    known_bug!(
+        951,
+        matches!(&second, Ok(r) if r.is_success()) && !has_class("1:20"),
+        "v2 applies and class 1:20 is gone (apply: {}, 1:20 present: {})",
+        applied(&second),
+        has_class("1:20")
+    );
+    Ok(())
+}
+
+/// #952: a declared u32 filter converges. The diff compared the declared
+/// filter with the automatic hash-table node a u32 dump lists first.
+#[tokio::test]
+async fn a_declared_u32_filter_converges() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "cls_u32");
+    let ns = TestNamespace::new("rg-u32tree")?;
+    let conn = ns.connection()?;
+    let cfg = htb_base().tc("d0", |t| {
+        t.class(h(1, 0), h(1, 0x10), HtbClassConfig::new(Rate::mbit(1)))
+            .filter(
+                h(1, 0),
+                FilterPriority::new(1),
+                EthProto::IP,
+                U32Filter::new()
+                    .match_dst_ipv4(Ipv4Addr::new(10, 0, 0, 1), 32)
+                    .classid(h(1, 0x10)),
+            )
+    });
+    assert!(cfg.apply(&conn).await?.is_success(), "the tree applies");
+    assert!(
+        ns.exec("tc", &["filter", "show", "dev", "d0", "parent", "1:"])?
+            .contains("u32"),
+        "the u32 filter is in the kernel"
+    );
+
+    let again = cfg.apply(&conn).await?;
+    let empty = cfg.diff(&conn).await?.is_empty();
+
+    known_bug!(
+        952,
+        again.changes_made == 0 && empty,
+        "the second apply changes nothing and the diff is empty ({} changes, diff empty: {empty})",
+        again.changes_made
+    );
+    Ok(())
+}
+
+/// #953: a declared netem with a zero jitter converges. The kernel's zero
+/// read back as "unset" and never equalled the declared `Some(0)`.
+#[tokio::test]
+async fn a_declared_netem_with_zero_jitter_converges() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_netem");
+    let ns = TestNamespace::new("rg-netem0")?;
+    let conn = ns.connection()?;
+    let cfg = NetworkConfig::new()
+        .link("d1", |l| l.dummy().up())
+        .qdisc("d1", |q| q.netem().delay_ms(10).jitter_ms(0));
+    assert!(cfg.apply(&conn).await?.is_success(), "the netem applies");
+    assert!(
+        tc_show(&ns, "qdisc", "d1").contains("netem"),
+        "the netem is in the kernel"
+    );
+
+    let again = cfg.apply(&conn).await?;
+    let empty = cfg.diff(&conn).await?.is_empty();
+
+    known_bug!(
+        953,
+        again.changes_made == 0 && empty,
+        "the second apply changes nothing and the diff is empty ({} changes, diff empty: {empty})",
+        again.changes_made
+    );
+    Ok(())
+}
+
+/// Add `first` at the root of `d1`, then replace it with `second`; the
+/// replace's result and what `tc -d qdisc show` then prints. The qdisc is
+/// removed again.
+async fn add_then_replace<C: QdiscConfig>(
+    ns: &TestNamespace,
+    conn: &Connection<Route>,
+    first: C,
+    second: C,
+) -> nlink::Result<(nlink::Result<()>, String)> {
+    conn.add_qdisc("d1", first).await?;
+    let replaced = conn.replace_qdisc("d1", second).await;
+    let shown = tc_show(ns, "qdisc", "d1");
+    conn.del_qdisc("d1", TcHandle::ROOT).await?;
+    Ok((replaced, shown))
+}
+
+/// #954: replacing a qdisc with one of its own kind succeeds. A kind with
+/// no options (drr) was sent an empty options nest, which the kernel reads
+/// as a change it cannot do; fq_pie's `flows` cannot be changed in place;
+/// and etf has no change operation, where the method promises a recreate.
+#[tokio::test]
+async fn replacing_a_qdisc_with_one_of_its_own_kind_succeeds() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_drr", "sch_fq_pie", "sch_etf");
+    let (ns, conn) = two_dummies("rg-replace")?;
+
+    // tc's own replace of a drr over a drr works: that is the expectation.
+    ns.exec("tc", &["qdisc", "replace", "dev", "d0", "root", "drr"])?;
+    ns.exec("tc", &["qdisc", "replace", "dev", "d0", "root", "drr"])?;
+    let (drr, _) = add_then_replace(
+        &ns,
+        &conn,
+        DrrConfig::parse_params(&[])?,
+        DrrConfig::parse_params(&[])?,
+    )
+    .await?;
+    known_bug!(
+        954,
+        drr.is_ok(),
+        "a drr replaces a drr, as with tc (got {})",
+        said(&drr)
+    );
+
+    let flows = || FqPieConfig::parse_params(&["flows", "1024"]);
+    let (fq_pie, _) = add_then_replace(&ns, &conn, flows()?, flows()?).await?;
+    known_bug!(
+        954,
+        fq_pie.is_ok(),
+        "an fq_pie with `flows 1024` replaces one with the same flows (got {})",
+        said(&fq_pie)
+    );
+
+    let etf = |delta| EtfConfig::parse_params(&["clockid", "CLOCK_TAI", "delta", delta]);
+    let (replaced, shown) = add_then_replace(&ns, &conn, etf("100000")?, etf("200000")?).await?;
+    let delta = word_after(&shown, "delta");
+    known_bug!(
+        954,
+        replaced.is_ok() && delta.as_deref() == Some("200000"),
+        "an etf replace with another delta takes effect (got {}, delta {delta:?})",
+        said(&replaced)
+    );
+    Ok(())
+}
+
+/// #955: an `ets` with no `bands` gets as many bands as its `strict` and
+/// `quanta` imply, as tc-ets(8) says and tc does.
+#[tokio::test]
+async fn an_ets_without_bands_gets_the_bands_tc_infers() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_ets");
+    let (ns, conn) = two_dummies("rg-ets")?;
+    let words = [
+        "strict", "3", "quanta", "3500", "3000", "2500", "priomap", "0", "1", "1", "1", "2", "3",
+        "4", "5",
+    ];
+    let mut tc_args = vec!["qdisc", "add", "dev", "d0", "root", "ets"];
+    tc_args.extend_from_slice(&words);
+    ns.exec("tc", &tc_args)?;
+    let by_tc = word_after(&tc_show(&ns, "qdisc", "d0"), "bands");
+    assert!(
+        by_tc.is_some(),
+        "tc installed the line and reports its bands"
+    );
+
+    let added = conn.add_qdisc("d1", EtsConfig::parse_params(&words)?).await;
+
+    let by_nlink = word_after(&tc_show(&ns, "qdisc", "d1"), "bands");
+    known_bug!(
+        955,
+        added.is_ok() && by_nlink == by_tc,
+        "the line installs with tc's band count (tc {by_tc:?}; nlink {}, bands {by_nlink:?})",
+        said(&added)
+    );
+    Ok(())
+}
+
+/// #956: classes under a declared classful leaf are installed. Every class
+/// was added before any leaf was set, so a class whose qdisc is a leaf had
+/// no qdisc to go under.
+#[tokio::test]
+async fn classes_under_a_declared_classful_leaf_are_installed() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb");
+    let ns = TestNamespace::new("rg-leafclass")?;
+    let conn = ns.connection()?;
+    let cfg = htb_base().tc("d0", |t| {
+        t.class(h(1, 0), h(1, 0x10), HtbClassConfig::new(Rate::mbit(1)))
+            .leaf(h(1, 0x10), h(0x10, 0), HtbQdiscConfig::new())
+            .class(h(0x10, 0), h(0x10, 1), HtbClassConfig::new(Rate::mbit(1)))
+    });
+
+    let first = cfg.apply(&conn).await;
+
+    let classes = tc_show(&ns, "class", "d0");
+    assert!(
+        classes.contains("class htb 1:10 "),
+        "the root's class is in the kernel: {classes}"
+    );
+    known_bug!(
+        956,
+        matches!(&first, Ok(r) if r.is_success()) && classes.contains("class htb 10:1 "),
+        "the tree applies and class 10:1 is under the leaf (apply: {})",
+        applied(&first)
+    );
+    Ok(())
+}
+
+/// #957: a cake replace that sets no bandwidth leaves none, as the field's
+/// doc says (`None` is unlimited). The kernel keeps every attribute a
+/// change does not send; a fresh `tc qdisc add … cake` says what unset is.
+#[tokio::test]
+async fn a_cake_replace_without_a_bandwidth_clears_the_bandwidth() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_cake");
+    let (ns, conn) = two_dummies("rg-cake")?;
+    ns.exec("tc", &["qdisc", "add", "dev", "d0", "root", "cake"])?;
+    let fresh = word_after(&tc_show(&ns, "qdisc", "d0"), "bandwidth");
+    conn.add_qdisc("d1", CakeConfig::parse_params(&["bandwidth", "10mbit"])?)
+        .await?;
+    let set = word_after(&tc_show(&ns, "qdisc", "d1"), "bandwidth");
+    assert!(
+        set.is_some() && set != fresh,
+        "the 10mbit reached the kernel: {set:?}"
+    );
+
+    conn.replace_qdisc("d1", CakeConfig::parse_params(&[])?)
+        .await?;
+
+    let now = word_after(&tc_show(&ns, "qdisc", "d1"), "bandwidth");
+    known_bug!(
+        957,
+        now == fresh,
+        "a cake replaced with no bandwidth reads as a fresh cake does (fresh {fresh:?}, now {now:?})"
+    );
+    Ok(())
+}
+
+/// Install `words` through tc on `d0` and `config` on `d1`, and return the
+/// word after `key` in each one's `tc -d qdisc show`.
+///
+/// #958's third row, a bare netem time, has no test: tc 6.1 (CI's) reads
+/// `netem delay 100` as microseconds, as nlink does, and newer tc reads
+/// nanoseconds, so which answer is right depends on the tc at hand.
+async fn tc_and_nlink(
+    ns: &TestNamespace,
+    conn: &Connection<Route>,
+    words: &[&str],
+    config: impl QdiscConfig,
+    key: &str,
+) -> nlink::Result<(Option<String>, Option<String>)> {
+    let mut tc_args = vec!["qdisc", "add", "dev", "d0", "root"];
+    tc_args.extend_from_slice(words);
+    ns.exec("tc", &tc_args)?;
+    conn.add_qdisc("d1", config).await?;
+    let by_tc = word_after(&tc_show(ns, "qdisc", "d0"), key);
+    let by_nlink = word_after(&tc_show(ns, "qdisc", "d1"), key);
+    assert!(
+        by_tc.is_some(),
+        "tc reports `{key}` for `{}`",
+        words.join(" ")
+    );
+    Ok((by_tc, by_nlink))
+}
+
+/// #958: a size written with a bit suffix is the size tc reads. iproute2's
+/// `get_size` reads `kbit` as 1024/8 bytes; nlink read 1000/8.
+#[tokio::test]
+async fn a_size_with_a_bit_suffix_is_the_size_tc_reads() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_tbf");
+    let (ns, conn) = two_dummies("rg-sizebits")?;
+    let words = ["rate", "1mbit", "burst", "10kbit", "limit", "20kb"];
+    let config = TbfConfig::parse_params(&words)?;
+    let (by_tc, by_nlink) = tc_and_nlink(
+        &ns,
+        &conn,
+        &["tbf", "rate", "1mbit", "burst", "10kbit", "limit", "20kb"],
+        config,
+        "burst",
+    )
+    .await?;
+    known_bug!(
+        958,
+        by_nlink == by_tc,
+        "`tbf burst 10kbit` is tc's burst (tc {by_tc:?}, nlink {by_nlink:?})"
+    );
+    Ok(())
+}
+
+/// #958: cake's `fwmark` is read in the base tc reads it in (base 0: `16`
+/// is sixteen). nlink read it as hex whatever the prefix.
+#[tokio::test]
+async fn a_cake_fwmark_is_read_in_the_base_tc_reads_it_in() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_cake");
+    let (ns, conn) = two_dummies("rg-cakemark")?;
+    let config = CakeConfig::parse_params(&["fwmark", "16"])?;
+    let (by_tc, by_nlink) =
+        tc_and_nlink(&ns, &conn, &["cake", "fwmark", "16"], config, "fwmark").await?;
+    known_bug!(
+        958,
+        by_nlink == by_tc,
+        "`cake fwmark 16` is tc's mask (tc {by_tc:?}, nlink {by_nlink:?})"
+    );
+    Ok(())
+}

@@ -186,6 +186,17 @@ preflight() {
         scripts/check-readme.sh >/dev/null || fail "scripts/check-readme.sh failed"
     fi
 
+    # Bugs the suite reproduces and nothing has fixed: each `known_bug!`
+    # marker is one. A release may ship with some, but not without
+    # someone having read the list.
+    local known
+    known=$(bash scripts/audit-known-bugs.sh) || fail "scripts/audit-known-bugs.sh failed"
+    if ! grep -q '^audit-known-bugs: 0 ' <<<"$known"; then
+        echo
+        echo "$known"
+        confirm "release $VERSION with these known bugs open"
+    fi
+
     echo "Pre-flight: cutting $VERSION (previous release ${prev:-none})."
     echo
     echo "REMINDER: hardware-only features (XFRM offload, devlink rate,"

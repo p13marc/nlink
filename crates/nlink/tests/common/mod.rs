@@ -7,6 +7,8 @@
 pub mod converge;
 pub mod counters;
 pub mod events;
+#[macro_use]
+pub mod known_bug;
 pub mod nft;
 pub mod topo;
 pub mod traffic;

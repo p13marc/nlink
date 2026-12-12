@@ -1,0 +1,374 @@
+//! Regression tests for the filter and action findings of the 2026-12-12
+//! pre-release review (#1019).
+//!
+//! Each test states what should hold; the assertion a known bug breaks is a
+//! `known_bug!` naming its issue. Where the finding is "differs from tc",
+//! tc installs the same words in the test and its answer is the expectation.
+
+use nlink::netlink::Connection;
+use nlink::netlink::Route;
+use nlink::netlink::action::{ActionConfig, ActionList, GactAction, PeditAction, VlanAction};
+use nlink::netlink::filter::{FlowerFilter, MatchallFilter};
+use nlink::{EthProto, FilterPriority, TcHandle};
+
+use crate::common::TestNamespace;
+use crate::common::known_bug::said;
+
+fn h(major: u16, minor: u16) -> TcHandle {
+    TcHandle::new(major, minor)
+}
+
+/// A namespace with a dummy `d1`, up.
+fn one_dummy(name: &str) -> nlink::Result<(TestNamespace, Connection<Route>)> {
+    let ns = TestNamespace::new(name)?;
+    ns.exec("ip", &["link", "add", "d1", "type", "dummy"])?;
+    ns.exec("ip", &["link", "set", "d1", "up"])?;
+    let conn = ns.connection()?;
+    Ok((ns, conn))
+}
+
+/// Run `tc` with each argument list in turn.
+fn tc_all(ns: &TestNamespace, commands: &[&[&str]]) -> nlink::Result<()> {
+    for args in commands {
+        ns.exec("tc", args)?;
+    }
+    Ok(())
+}
+
+/// `tc -d actions ls action <kind>`.
+fn actions(ns: &TestNamespace, kind: &str) -> String {
+    ns.exec("tc", &["-d", "actions", "ls", "action", kind])
+        .unwrap_or_else(|e| panic!("tc actions ls action {kind}: {e}"))
+}
+
+/// The word after `key` in `text`.
+fn word_after(text: &str, key: &str) -> Option<String> {
+    let mut words = text.split_whitespace();
+    words.find(|w| *w == key)?;
+    words.next().map(str::to_string)
+}
+
+/// The filters `tc filter show dev d1 <where>` lists: its lines that carry
+/// a handle. (A line without one is the kind's header for a priority.)
+fn filters(ns: &TestNamespace, at: &[&str]) -> Vec<String> {
+    let mut args = vec!["filter", "show", "dev", "d1"];
+    args.extend_from_slice(at);
+    let out = ns.exec("tc", &args).expect("tc filter show");
+    out.lines()
+        .filter(|l| l.starts_with("filter") && l.contains(" handle "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A namespace with a dummy `d1` that has a clsact qdisc.
+fn clsact_dummy(name: &str) -> nlink::Result<(TestNamespace, Connection<Route>)> {
+    let (ns, conn) = one_dummy(name)?;
+    ns.exec("tc", &["qdisc", "add", "dev", "d1", "clsact"])?;
+    Ok((ns, conn))
+}
+
+/// `tc -d filter show dev d1 ingress`.
+fn ingress_filters(ns: &TestNamespace) -> String {
+    ns.exec("tc", &["-d", "filter", "show", "dev", "d1", "ingress"])
+        .expect("tc filter show")
+}
+
+/// Install `words` as a `kind` action through tc, read `read` of it, remove
+/// it; then the same for `action` through nlink. Returns (tc's, nlink's add
+/// result, nlink's).
+///
+/// The action hangs off a matchall filter: a standalone one
+/// (`tc actions add`) needs root in the initial user namespace, which the
+/// CI lane does not have.
+async fn action_by_tc_and_nlink<T>(
+    ns: &TestNamespace,
+    conn: &Connection<Route>,
+    kind: &str,
+    words: &[&str],
+    action: impl ActionConfig + Clone + std::fmt::Debug + 'static,
+    read: impl Fn(&str) -> T,
+) -> nlink::Result<(T, nlink::Result<()>, T)> {
+    let mut tc_args = vec![
+        "filter", "add", "dev", "d1", "ingress", "prio", "1", "matchall", "action", kind,
+    ];
+    tc_args.extend_from_slice(words);
+    ns.exec("tc", &tc_args)?;
+    let by_tc = read(&ingress_filters(ns));
+    ns.exec("tc", &["filter", "del", "dev", "d1", "ingress"])?;
+
+    let added = conn
+        .add_filter_full(
+            "d1",
+            TcHandle::CLSACT_INGRESS,
+            None,
+            EthProto::ALL,
+            FilterPriority::new(1),
+            MatchallFilter::new().actions(ActionList::new().with(action)),
+        )
+        .await;
+    let by_nlink = read(&ingress_filters(ns));
+    ns.exec("tc", &["filter", "del", "dev", "d1", "ingress"])?;
+    Ok((by_tc, added, by_nlink))
+}
+
+/// #960: gact's `random netrand <verdict> <n>` is "one packet in n" to the
+/// kernel, and tc sends the number as typed. nlink scaled it as a
+/// percentage of 65535.
+#[tokio::test]
+async fn a_gact_netrand_value_is_the_one_tc_sends() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_matchall", "act_gact");
+    let (ns, conn) = clsact_dummy("rg-gact")?;
+    let words = ["pass", "random", "netrand", "drop", "25"];
+
+    let (by_tc, added, by_nlink) = action_by_tc_and_nlink(
+        &ns,
+        &conn,
+        "gact",
+        &words,
+        GactAction::parse_params(&words)?,
+        |text| word_after(text, "val"),
+    )
+    .await?;
+
+    assert!(by_tc.is_some(), "tc reports the action's `val`");
+    added?;
+    known_bug!(
+        960,
+        by_nlink == by_tc,
+        "`gact pass random netrand drop 25` has tc's value (tc {by_tc:?}, nlink {by_nlink:?})"
+    );
+    Ok(())
+}
+
+/// #962: a pedit `munge` writes the keys tc writes. The field width was
+/// skipped, `retain` was sent as the keep-mask where it names the bits to
+/// write, and a source MAC was written at offsets the kernel refuses.
+#[tokio::test]
+async fn pedit_munge_writes_the_keys_tc_writes() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_matchall", "act_pedit");
+    let (ns, conn) = clsact_dummy("rg-pedit")?;
+    let keys = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| l.contains("key #"))
+            .filter_map(|l| l.split_once(" at "))
+            .map(|(_, key)| key.trim().to_string())
+            .collect()
+    };
+    let lines: [&[&str]; 3] = [
+        &["munge", "offset", "8", "u8", "set", "5"],
+        &[
+            "munge",
+            "offset",
+            "0",
+            "u32",
+            "set",
+            "0x00b80000",
+            "retain",
+            "0x00fc0000",
+        ],
+        &["ex", "munge", "eth", "src", "set", "02:00:00:00:00:09"],
+    ];
+    for words in lines {
+        let line = words.join(" ");
+        let action = PeditAction::parse_params(words)?;
+        let (by_tc, added, by_nlink) =
+            action_by_tc_and_nlink(&ns, &conn, "pedit", words, action, keys).await?;
+        assert!(!by_tc.is_empty(), "tc lists the keys of `pedit {line}`");
+        known_bug!(
+            962,
+            added.is_ok() && by_nlink == by_tc,
+            "`pedit {line}` has tc's keys (tc {by_tc:?}; nlink {}, {by_nlink:?})",
+            said(&added)
+        );
+    }
+    Ok(())
+}
+
+/// #967: a dumped action's index is the one tc lists. The index was read
+/// from the first option attribute, which for ct is not the parms struct.
+#[tokio::test]
+async fn a_dumped_ct_action_has_the_index_tc_lists() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_matchall", "act_ct");
+    let (ns, conn) = clsact_dummy("rg-ctindex")?;
+    ns.exec(
+        "tc",
+        &[
+            "filter", "add", "dev", "d1", "ingress", "prio", "1", "matchall", "action", "ct",
+            "commit", "index", "7",
+        ],
+    )?;
+    let by_tc = word_after(&actions(&ns, "ct"), "index").and_then(|i| i.parse::<u32>().ok());
+    assert_eq!(
+        by_tc,
+        Some(7),
+        "tc lists the action at the index it was given"
+    );
+
+    let dumped = conn.dump_actions("ct").await?;
+
+    assert_eq!(dumped.len(), 1, "one ct action is dumped");
+    known_bug!(
+        967,
+        Some(dumped[0].index) == by_tc,
+        "the dumped ct action has tc's index (tc {by_tc:?}, nlink {})",
+        dumped[0].index
+    );
+    Ok(())
+}
+
+/// #964: `vlan push` or `modify` without an id is an error, not a panic.
+#[test]
+fn a_vlan_push_without_an_id_is_refused() {
+    let lines: [&[&str]; 3] = [
+        &["push"],
+        &["push", "priority", "3"],
+        &["modify", "protocol", "802.1ad"],
+    ];
+    let mut wrong = Vec::new();
+    for words in lines {
+        let parsed = std::panic::catch_unwind(|| VlanAction::parse_params(words).map(|_| ()));
+        match parsed {
+            Ok(Err(_)) => {}
+            Ok(Ok(())) => wrong.push(format!("`{}` was accepted", words.join(" "))),
+            Err(_) => wrong.push(format!("`{}` panicked", words.join(" "))),
+        }
+    }
+    known_bug!(
+        964,
+        wrong.is_empty(),
+        "every vlan line without an id is refused ({})",
+        wrong.join(", ")
+    );
+}
+
+/// #961: `flush_filters` removes the filters of every chain on its parent,
+/// and only of that parent. A delete with no `TCA_CHAIN` looks in chain 0,
+/// and the flush swallowed the "not found" for the others.
+#[tokio::test]
+async fn flush_filters_removes_the_filters_of_every_chain() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_matchall", "act_gact");
+    let (ns, conn) = one_dummy("rg-flushchain")?;
+    tc_all(
+        &ns,
+        &[
+            &["qdisc", "add", "dev", "d1", "clsact"],
+            &[
+                "filter", "add", "dev", "d1", "ingress", "chain", "5", "prio", "5", "matchall",
+                "action", "drop",
+            ],
+            &[
+                "filter", "add", "dev", "d1", "ingress", "prio", "6", "matchall", "action", "drop",
+            ],
+            &[
+                "filter", "add", "dev", "d1", "egress", "prio", "7", "matchall", "action", "drop",
+            ],
+        ],
+    )?;
+    assert_eq!(
+        filters(&ns, &["ingress"]).len(),
+        2,
+        "both ingress filters are seeded"
+    );
+
+    conn.flush_filters("d1", TcHandle::CLSACT_INGRESS).await?;
+
+    assert_eq!(
+        filters(&ns, &["egress"]).len(),
+        1,
+        "the egress filter is not what the flush named"
+    );
+    let left = filters(&ns, &["ingress"]);
+    known_bug!(
+        961,
+        left.is_empty(),
+        "no filter is left on ingress after the flush (left: {left:?})"
+    );
+    Ok(())
+}
+
+/// #963: a `replace_filter` that names no handle replaces the filter at its
+/// priority. With `tcm_handle` 0 the kernel found nothing to replace and
+/// took the request for a create.
+#[tokio::test]
+async fn a_replace_filter_without_a_handle_replaces_the_filter() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "cls_flower");
+    let (ns, conn) = one_dummy("rg-replacefilter")?;
+    tc_all(
+        &ns,
+        &[
+            &["qdisc", "add", "dev", "d1", "root", "handle", "1:", "htb"],
+            &[
+                "class", "add", "dev", "d1", "parent", "1:", "classid", "1:10", "htb", "rate",
+                "1mbit",
+            ],
+            &[
+                "class", "add", "dev", "d1", "parent", "1:", "classid", "1:20", "htb", "rate",
+                "1mbit",
+            ],
+        ],
+    )?;
+    let flower = |class: u16| {
+        FlowerFilter::new()
+            .priority(FilterPriority::new(200))
+            .protocol(EthProto::IP)
+            .classid(h(1, class))
+    };
+    conn.add_filter("d1", h(1, 0), flower(0x10)).await?;
+    let before = filters(&ns, &["parent", "1:"]);
+    assert!(
+        before.len() == 1 && before[0].contains("1:10"),
+        "one flower filter, to 1:10: {before:?}"
+    );
+
+    let replaced = conn.replace_filter("d1", h(1, 0), flower(0x20)).await;
+
+    let after = filters(&ns, &["parent", "1:"]);
+    known_bug!(
+        963,
+        replaced.is_ok() && after.len() == 1 && after[0].contains("1:20"),
+        "the replace leaves one filter, to 1:20 (got {}; filters: {after:?})",
+        said(&replaced)
+    );
+    Ok(())
+}
+
+/// #966: a filter on a classic `ingress` qdisc is listed once. The dump
+/// asks three hook parents, and sch_ingress answers its one block for each.
+#[tokio::test]
+async fn a_filter_on_an_ingress_qdisc_is_listed_once() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_matchall", "act_gact");
+    let (ns, conn) = one_dummy("rg-ingress3")?;
+    tc_all(
+        &ns,
+        &[
+            &["qdisc", "add", "dev", "d1", "ingress"],
+            &[
+                "filter", "add", "dev", "d1", "ingress", "prio", "1", "matchall", "action", "drop",
+            ],
+        ],
+    )?;
+    let by_tc = filters(&ns, &["ingress"]).len();
+    assert_eq!(by_tc, 1, "tc lists the one filter");
+    let d1 = conn
+        .get_link_by_name("d1")
+        .await?
+        .expect("d1 exists")
+        .ifindex();
+
+    let listed = conn.get_filters_by_index(d1).await?;
+
+    assert!(!listed.is_empty(), "the filter is listed");
+    known_bug!(
+        966,
+        listed.len() == by_tc,
+        "the device's one filter is listed once (nlink lists {})",
+        listed.len()
+    );
+    Ok(())
+}
