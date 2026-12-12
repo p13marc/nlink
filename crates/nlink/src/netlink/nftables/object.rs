@@ -167,14 +167,23 @@ impl CtHelperObject {
 /// The states left out take the namespace's timeouts
 /// (`net.netfilter.nf_conntrack_*_timeout*`) when the object is created, and
 /// the kernel reads back every state: the declarative diff only compares the
-/// declared ones. The kernel cannot change the object in place, so a changed
-/// policy recreates it, and deleting it puts the connections holding it back
-/// on the namespace's timeouts.
+/// declared ones. So a state that leaves a declaration keeps the value it
+/// had: the diff cannot tell it from one the namespace filled in (#921).
+/// Declare it with the namespace's value, or declare the object under
+/// another name, to change it.
 ///
-/// The kernel keeps a timeout in jiffies, in 32 bits, and does not check the
-/// multiplication: above `u32::MAX / HZ` seconds (49 days at `HZ=1000`) it
-/// wraps. The object then reads back with another value than the declared
-/// one, and every apply recreates it.
+/// The kernel cannot change the object in place, so a changed policy
+/// recreates it. Deleting the object, as a recreate does, puts every
+/// connection that holds it back on the namespace's timeouts from its next
+/// packet on: only the connections that start after the change get the new
+/// policy.
+///
+/// The kernel keeps a timeout in jiffies, in 32 bits, and checks neither the
+/// multiplication nor the sign. Above `i32::MAX / HZ` seconds a connection
+/// that takes the timeout has expired as soon as it is tracked, though the
+/// object reads back as declared; above `u32::MAX / HZ` the value wraps
+/// (17179870 s reads back as 0 at `HZ=250`). nlink refuses a timeout above
+/// [`MAX_SECS`](Self::MAX_SECS), which is safe at any `HZ` up to 1000.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +200,12 @@ pub struct CtTimeoutObject {
 }
 
 impl CtTimeoutObject {
+    /// The longest timeout nlink sends, in seconds: `i32::MAX / 1000`, 24
+    /// days. The kernel multiplies a timeout by its `HZ` into 32 bits and
+    /// compares the result as signed, so at `HZ=1000` a longer one expires
+    /// the connections that take it at once.
+    pub const MAX_SECS: u32 = i32::MAX as u32 / 1000;
+
     /// Timeouts of TCP connections, in seconds per state.
     pub fn tcp(timeouts: impl IntoIterator<Item = (TcpTimeout, u32)>) -> Self {
         Self::new(
@@ -243,18 +258,28 @@ impl CtTimeoutObject {
                 .all(|(state, secs)| current.timeouts.get(state) == Some(secs))
     }
 
-    /// Refuse a state the protocol does not have. The kernel would ignore
-    /// the attribute and create the object without it.
+    /// Refuse a state the protocol does not have, and a timeout above
+    /// [`MAX_SECS`](Self::MAX_SECS). The kernel would ignore the one and
+    /// create the object without it, so every apply would recreate it. It
+    /// would take the other, and expire every connection it is set on.
     pub(crate) fn check(&self) -> Result<()> {
         let last = match self.protocol {
             6 => TcpTimeout::Unack as u16,
             17 => UdpTimeout::Replied as u16,
             _ => u16::MAX,
         };
-        match self.timeouts.keys().find(|s| !(1..=last).contains(*s)) {
-            Some(state) => Err(Error::invalid_message(format!(
+        if let Some(state) = self.timeouts.keys().find(|s| !(1..=last).contains(*s)) {
+            return Err(Error::invalid_message(format!(
                 "ct timeout: protocol {} has no state {state}",
                 self.protocol
+            )));
+        }
+        match self.timeouts.iter().find(|(_, secs)| **secs > Self::MAX_SECS) {
+            Some((state, secs)) => Err(Error::invalid_message(format!(
+                "ct timeout: {secs} s for state {state} of protocol {} is above {} s, \
+                 the longest the kernel's 32-bit jiffies hold at any HZ",
+                self.protocol,
+                Self::MAX_SECS
             ))),
             None => Ok(()),
         }
@@ -667,7 +692,7 @@ mod tests {
             ))
         );
         assert_eq!(limit(7), None);
-        assert_eq!(parse_state(9, &[], Family::Inet), None); // synproxy
+        assert_eq!(parse_state(9, &[], Family::Inet), None); // ct expectation
     }
 
     /// A secmark's context reads back as written (#703).
@@ -774,6 +799,26 @@ mod tests {
                 refused.to_string(),
                 format!("invalid message: ct timeout: protocol {protocol} has no state {state}")
             );
+        }
+    }
+
+    /// The kernel multiplies a timeout by `HZ` into 32 bits and reads it as
+    /// signed: one that is negative at `HZ=1000` is refused, the longest
+    /// that is not is sent.
+    #[test]
+    fn a_ct_timeout_too_long_for_the_kernels_jiffies_is_refused() {
+        let max = CtTimeoutObject::MAX_SECS;
+        assert!(i64::from(max) * 1000 <= i64::from(i32::MAX));
+        assert!(i64::from(max + 1) * 1000 > i64::from(i32::MAX));
+        assert!(CtTimeoutObject::tcp([(TcpTimeout::Established, max)]).check().is_ok());
+        assert!(CtTimeoutObject::new(47, [(1, max)]).check().is_ok());
+        for timeout in [
+            CtTimeoutObject::udp([(UdpTimeout::Unreplied, 30), (UdpTimeout::Replied, max + 1)]),
+            CtTimeoutObject::new(132, [(3, u32::MAX)]),
+        ] {
+            let refused = timeout.check().unwrap_err().to_string();
+            assert!(refused.starts_with("invalid message: ct timeout: "), "{refused}");
+            assert!(refused.contains("is above 2147483 s"), "{refused}");
         }
     }
 

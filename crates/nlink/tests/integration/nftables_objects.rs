@@ -841,3 +841,127 @@ async fn a_ct_timeout_state_its_protocol_does_not_have_is_refused() -> nlink::Re
     assert!(conn.list_objects_in("t", Family::Ip).await?.is_empty());
     Ok(())
 }
+
+/// The kernel keeps a timeout in 32-bit jiffies and reads it as signed.
+/// Above `i32::MAX / HZ` seconds it stores the object and reads it back as
+/// declared, and a flow that takes it has expired by the time it is
+/// tracked. nlink refuses such a timeout before it is sent; the longest it
+/// sends reads back as declared and holds a flow.
+#[tokio::test]
+async fn a_ct_timeout_too_long_for_the_kernels_jiffies_is_refused() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!(
+        "nf_tables",
+        "nft_ct",
+        "nf_conntrack",
+        "nf_conntrack_netlink"
+    );
+
+    let ns = TestNamespace::new("nft-cttimeout-long")?;
+    lo_up(&ns).await?;
+    let conn = ns.connection_for::<Nftables>()?;
+    let max = CtTimeoutObject::MAX_SECS;
+
+    let too_long = udp_timeout(max + 1);
+    let refused = too_long
+        .diff(&conn)
+        .await?
+        .apply(&conn)
+        .await
+        .expect_err("a timeout the kernel's jiffies do not hold");
+    assert!(refused.to_string().contains("is above 2147483 s"), "{refused}");
+    assert!(conn.list_tables().await?.is_empty(), "nothing was committed");
+
+    let longest = udp_timeout(max);
+    longest.diff(&conn).await?.apply(&conn).await?;
+    let again = longest.diff(&conn).await?;
+    assert!(again.is_empty(), "the longest timeout converges: {again}");
+    send_udp(&ns, &[(Ipv4Addr::LOCALHOST, 40100)], 1);
+    let nf: Connection<Netfilter> = nlink::Connection::new_in(ns.name())?;
+    let flow = nf
+        .get_conntrack()
+        .await?
+        .iter()
+        .find(|e| e.proto == IpProtocol::Udp && e.orig.dst_port == Some(40100))
+        .and_then(|e| e.timeout);
+    assert!(
+        flow.is_some_and(|t| t + 5 >= max && t <= max),
+        "a flow under the longest timeout is tracked with it: {flow:?}"
+    );
+    Ok(())
+}
+
+/// A state that leaves the declaration keeps the value it had (#921). The
+/// kernel reads back every state, the ones it filled in from the namespace
+/// too, so the diff cannot tell a state that was declared before from one
+/// that never was, and a recreate would put every connection holding the
+/// object back on the namespace's timeouts. The same declaration on a new
+/// table gets the namespace's 120 s.
+#[tokio::test]
+async fn a_ct_timeout_state_that_leaves_the_declaration_keeps_its_value() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack");
+
+    let ns = TestNamespace::new("nft-cttimeout-left")?;
+    let conn = ns.connection_for::<Nftables>()?;
+    let policy = |states: &[(UdpTimeout, u32)]| {
+        let timeout = CtTimeoutObject::udp(states.iter().copied());
+        NftablesConfig::new().table("t", Family::Ip, move |t| {
+            t.object("udp", ObjectConfig::CtTimeout(timeout))
+        })
+    };
+    let replied = async || -> nlink::Result<Option<u32>> {
+        Ok(match object(&conn, "udp").await? {
+            ObjectState::CtTimeout(timeout) => {
+                timeout.timeouts.get(&(UdpTimeout::Replied as u16)).copied()
+            }
+            other => panic!("not a ct timeout: {other:?}"),
+        })
+    };
+
+    let both = policy(&[(UdpTimeout::Unreplied, 60), (UdpTimeout::Replied, 300)]);
+    both.diff(&conn).await?.apply(&conn).await?;
+    assert_eq!(replied().await?, Some(300));
+
+    let one = policy(&[(UdpTimeout::Unreplied, 60)]);
+    let diff = one.diff(&conn).await?;
+    assert!(diff.is_empty(), "a state that left is not a change: {diff}");
+    assert_eq!(replied().await?, Some(300), "and keeps its value");
+
+    conn.del_table("t", Family::Ip).await?;
+    one.diff(&conn).await?.apply(&conn).await?;
+    assert_eq!(replied().await?, Some(120), "the namespace's, on a new table");
+    Ok(())
+}
+
+/// A byte limit keeps a burst of 0, where a packet limit's reads back as 5:
+/// a declared burst of 5 over a kernel one of 0 is a change. The diff read
+/// both as 5 and left the kernel's 0 alone.
+#[tokio::test]
+async fn a_byte_limits_burst_of_zero_is_not_five() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_limit");
+
+    let ns = TestNamespace::new("nft-limit-burst")?;
+    let conn = ns.connection_for::<Nftables>()?;
+    let limit = |burst| {
+        let limit = LimitExpr::bytes(nlink::Bytes::new(1000), LimitUnit::Second).burst(burst);
+        NftablesConfig::new().table("t", Family::Ip, move |t| {
+            t.object("rate", ObjectConfig::Limit(limit))
+        })
+    };
+    let burst = async || -> nlink::Result<u32> {
+        Ok(match object(&conn, "rate").await? {
+            ObjectState::Limit(limit) => limit.burst,
+            other => panic!("not a limit: {other:?}"),
+        })
+    };
+    for declared in [0, 5, 0] {
+        let cfg = limit(declared);
+        cfg.diff(&conn).await?.apply(&conn).await?;
+        assert_eq!(burst().await?, declared, "a declared burst of {declared}");
+        let again = cfg.diff(&conn).await?;
+        assert!(again.is_empty(), "burst {declared} converges: {again}");
+    }
+    Ok(())
+}

@@ -17,7 +17,21 @@ All notable changes to this project will be documented in this file.
   one is recreated with the rules that use it. `ObjectConfig::is_met_by`
   checks any change's target against the kernel the same way. A state the
   protocol does not have is refused for TCP and UDP: the kernel ignores the
-  attribute, and the object it creates never matches the declaration.
+  attribute, and the object it creates never matches the declaration. Three
+  things to know before declaring one:
+  - **A changed policy reaches new connections only.** The kernel has no
+    update for this object type, and deleting the object, as a recreate
+    does, puts every connection that holds it back on the namespace's
+    timeouts from its next packet on. An established TCP connection under a
+    3600 s policy read 431999 s, the namespace's five days, after the policy
+    changed.
+  - **A timeout above `CtTimeoutObject::MAX_SECS` is refused** (2147483 s,
+    24 days). The kernel keeps it in 32-bit jiffies and reads them as signed:
+    it stores a longer one and reads it back as declared, and a connection
+    that takes it has expired by the time it is tracked.
+  - **A state that leaves a declaration keeps the value it had** (#921): the
+    diff cannot tell it from one the namespace filled in. Declare it with the
+    namespace's value to change it.
 - **An `l3proto` that names the table's own family converges.** `l3proto ip`
   in an `ip` table, as nft(8)'s own `ct timeout` example writes it, reads
   back as the table's family, which nlink reports as none. The diff compared
