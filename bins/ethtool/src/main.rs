@@ -374,7 +374,6 @@ fn mdix_str(m: nlink::netlink::genl::ethtool::MdiX) -> &'static str {
 fn ext_state_str(s: nlink::netlink::genl::ethtool::LinkExtState) -> &'static str {
     use nlink::netlink::genl::ethtool::LinkExtState;
     match s {
-        LinkExtState::Ok => "ok",
         LinkExtState::Autoneg => "autoneg",
         LinkExtState::LinkTrainingFailure => "link-training-failure",
         LinkExtState::LinkLogicalMismatch => "link-logical-mismatch",
@@ -443,9 +442,7 @@ async fn show_device(device: &str, json: bool) -> nlink::Result<()> {
         println!("\tLink detected: {}", if link { "yes" } else { "no" });
     }
     // Only meaningful when the link is down: why.
-    if let Some(ext) = state.ext_state
-        && ext != nlink::netlink::genl::ethtool::LinkExtState::Ok
-    {
+    if let Some(ext) = state.ext_state {
         print!("\tLink extended state: {}", ext_state_str(ext));
         if let Some(sub) = state.ext_substate {
             print!(" (substate {})", sub);
@@ -1323,7 +1320,9 @@ mod tests {
         assert_eq!(mdix_str(MdiX::MdiX), "MDI-X");
         assert_eq!(mdix_str(MdiX::Auto), "Auto");
         assert_eq!(ext_state_str(LinkExtState::NoCable), "no-cable");
-        assert_eq!(ext_state_str(LinkExtState::Ok), "ok");
+        assert_eq!(ext_state_str(LinkExtState::Autoneg), "autoneg");
+        assert_eq!(ext_state_str(LinkExtState::Unknown(200)), "unknown");
+        assert_eq!(mdix_str(MdiX::Unknown), "Unknown");
     }
 
     #[test]

@@ -125,9 +125,6 @@ crates/nlink/src/netlink/fdb.rs::del_fdb_by_index
 crates/nlink/src/netlink/fdb.rs::get_fdb_by_index
 crates/nlink/src/netlink/fdb.rs::get_fdb_for_port
 crates/nlink/src/netlink/fdb.rs::replace_fdb
-crates/nlink/src/netlink/fib_lookup.rs::lookup_in_table
-crates/nlink/src/netlink/fib_lookup.rs::lookup_with_mark
-crates/nlink/src/netlink/fib_lookup.rs::lookup_with_options
 crates/nlink/src/netlink/filter.rs::add_filter_by_index
 crates/nlink/src/netlink/filter.rs::attach_bpf
 crates/nlink/src/netlink/filter.rs::attach_bpf_by_index
@@ -181,7 +178,6 @@ crates/nlink/src/netlink/genl/ethtool/connection.rs::get_eth_stats_by_name
 crates/nlink/src/netlink/genl/ethtool/connection.rs::get_features_by_name
 crates/nlink/src/netlink/genl/ethtool/connection.rs::get_fec
 crates/nlink/src/netlink/genl/ethtool/connection.rs::get_fec_by_name
-crates/nlink/src/netlink/genl/ethtool/connection.rs::get_link_info
 crates/nlink/src/netlink/genl/ethtool/connection.rs::get_link_info_by_name
 crates/nlink/src/netlink/genl/ethtool/connection.rs::get_link_modes_by_name
 crates/nlink/src/netlink/genl/ethtool/connection.rs::get_link_state_by_name
@@ -205,7 +201,6 @@ crates/nlink/src/netlink/genl/ethtool/connection.rs::set_eee_by_name
 crates/nlink/src/netlink/genl/ethtool/connection.rs::set_features_by_name
 crates/nlink/src/netlink/genl/ethtool/connection.rs::set_fec
 crates/nlink/src/netlink/genl/ethtool/connection.rs::set_fec_by_name
-crates/nlink/src/netlink/genl/ethtool/connection.rs::set_link_modes
 crates/nlink/src/netlink/genl/ethtool/connection.rs::set_link_modes_by_name
 crates/nlink/src/netlink/genl/ethtool/connection.rs::set_pause
 crates/nlink/src/netlink/genl/ethtool/connection.rs::set_pause_by_name
@@ -387,7 +382,6 @@ crates/nlink/src/netlink/tc.rs::plug_release_one
 crates/nlink/src/netlink/tc.rs::plug_set_limit
 crates/nlink/src/netlink/tc.rs::replace_class_by_index
 crates/nlink/src/netlink/uevent.rs::recv_matching
-crates/nlink/src/netlink/xfrm.rs::del_sp
 crates/nlink/src/netlink/xfrm.rs::flush_sa_proto
 crates/nlink/src/netlink/xfrm.rs::stream_sas
 crates/nlink/src/netlink/xfrm.rs::stream_sps

@@ -251,9 +251,9 @@ async fn run_demo(ns_name: &str) -> nlink::Result<()> {
             e
         })?;
     }
-    let before_flush = nf.get_conntrack().await?.len();
+    let before_flush = nf.get_conntrack_v4().await?.len();
     nf.flush_conntrack().await?;
-    let after_flush = nf.get_conntrack().await?.len();
+    let after_flush = nf.get_conntrack_v4().await?.len();
     println!("    entries before flush: {before_flush}, after flush: {after_flush}");
     assert!(
         after_flush <= 1,
@@ -332,7 +332,7 @@ async fn show_table(nf: &Connection<Netfilter>) -> nlink::Result<()> {
                 TcpConntrackState::LastAck => "LAST_ACK",
                 TcpConntrackState::TimeWait => "TIME_WAIT",
                 TcpConntrackState::Close => "CLOSE",
-                TcpConntrackState::Listen => "LISTEN",
+                TcpConntrackState::SynSent2 => "SYN_SENT2",
                 _ => "-",
             })
             .unwrap_or("-");

@@ -41,9 +41,10 @@ Three operations:
    `del_conntrack` / `del_conntrack_entry` / `flush_conntrack`. The
    first three take the same builder shape; `del_conntrack_entry` takes
    an entry a dump returned, and flush takes nothing.
-3. **Verify** with `get_conntrack` (or `get_conntrack_v6`) and inspect
-   the returned `ConntrackEntry` list — same struct returned for both
-   organic kernel entries and ones you injected.
+3. **Verify** with `get_conntrack` (both families; `get_conntrack_v4`
+   and `get_conntrack_v6` list one) and inspect the returned
+   `ConntrackEntry` list — same struct returned for both organic kernel
+   entries and ones you injected.
 
 ```text
    ConntrackBuilder              kernel ctnetlink             ConntrackEntry

@@ -28,7 +28,7 @@ use nlink::netlink::{
     Connection, Xfrm,
     xfrm::{
         IpsecProtocol, PolicyAction, PolicyDirection, XfrmEvent, XfrmMode, XfrmSaBuilder,
-        XfrmSelector, XfrmSpBuilder, XfrmUserTmpl,
+        XfrmSaKey, XfrmSelector, XfrmSpBuilder, XfrmUserTmpl,
     },
 };
 use tokio_stream::StreamExt;
@@ -320,19 +320,17 @@ async fn run_apply() -> nlink::Result<()> {
 
         // 5. Fetch the rotated SA back via get_sa.
         println!("\n[5/6] Fetching rotated SA via get_sa...");
-        match conn
-            .get_sa(local, peer, SPI_OUT, IpsecProtocol::Esp)
-            .await?
-        {
+        let outbound = XfrmSaKey::new(local, peer, SPI_OUT, IpsecProtocol::Esp);
+        match conn.get_sa(outbound).await? {
             Some(sa) => print_sa_brief(&sa),
             None => println!("  (not found — kernel said ENOENT)"),
         }
 
         // 6. Tear down.
         println!("\n[6/6] Tearing down (del_sa x2 + flush_sp)...");
-        conn.del_sa(local, peer, SPI_OUT, IpsecProtocol::Esp)
+        conn.del_sa(outbound).await?;
+        conn.del_sa(XfrmSaKey::new(peer, local, SPI_IN, IpsecProtocol::Esp))
             .await?;
-        conn.del_sa(peer, local, SPI_IN, IpsecProtocol::Esp).await?;
         conn.flush_sp().await?;
         println!("  done — namespace will be deleted on Drop");
 

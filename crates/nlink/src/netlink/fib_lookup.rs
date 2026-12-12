@@ -19,6 +19,13 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! A lookup reads one routing table: the one the request names, or main.
+//! It does not walk the policy rules, so a firewall mark, a source address
+//! or an interface that a rule would send elsewhere changes nothing; name
+//! the table with [`lookup_in_table`](Connection::lookup_in_table). The
+//! tables are the connection's namespace's:
+//! `Connection::<FibLookup>::new_in("myns")`.
 
 use std::net::Ipv4Addr;
 
@@ -27,8 +34,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 use super::{
     connection::Connection,
     error::{Error, Result},
-    protocol::{FibLookup, ProtocolState},
-    socket::NetlinkSocket,
+    protocol::FibLookup,
 };
 
 // Netlink constants
@@ -47,7 +53,8 @@ const NLMSG_HDRLEN: usize = 16;
 pub struct FibResultNl {
     /// Address to look up (network byte order).
     pub fl_addr: u32,
-    /// Firewall mark.
+    /// Firewall mark. Carried in the request and not used: the lookup
+    /// reads one table and does not walk the rules that match a mark.
     pub fl_fwmark: u32,
     /// Type of Service.
     pub fl_tos: u8,
@@ -87,7 +94,10 @@ impl FibResultNl {
         }
     }
 
-    /// Create a new FIB lookup request with a firewall mark.
+    /// Create a new FIB lookup request with a firewall mark. The kernel
+    /// does not act on it: a FIB lookup reads the one table `tb_id_in`
+    /// names and never the policy rules, so the answer is
+    /// [`for_addr`](Self::for_addr)'s.
     pub fn for_addr_with_mark(addr: Ipv4Addr, mark: u32) -> Self {
         Self {
             fl_addr: u32::from_ne_bytes(addr.octets()),
@@ -274,23 +284,6 @@ impl FibLookupResult {
 
 #[nlink_macros::send_futures]
 impl Connection<FibLookup> {
-    /// Create a new FIB lookup connection.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// use nlink::netlink::{Connection, FibLookup};
-    ///
-    /// let conn = Connection::<FibLookup>::new()?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn new() -> Result<Self> {
-        let socket = NetlinkSocket::new(FibLookup::PROTOCOL)?;
-        Ok(Self::from_parts(socket, FibLookup))
-    }
-
     /// Look up a route for an IPv4 address.
     ///
     /// # Example
@@ -336,26 +329,28 @@ impl Connection<FibLookup> {
             .await
     }
 
-    /// Look up a route for an IPv4 address with a specific firewall mark.
+    /// Look up a route for an IPv4 address, sending a firewall mark with
+    /// the request. **The mark does not change the answer.**
     ///
-    /// Firewall marks can be used for policy routing decisions.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// use nlink::netlink::{Connection, FibLookup};
-    /// use std::net::Ipv4Addr;
-    ///
-    /// let conn = Connection::<FibLookup>::new()?;
-    /// let result = conn.lookup_with_mark(Ipv4Addr::new(8, 8, 8, 8), 0x100).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// `NETLINK_FIB_LOOKUP` reads one table, the one the request names or
+    /// main, and never walks the policy rules (`nl_fib_lookup` in
+    /// `net/ipv4/fib_frontend.c`). A rule `fwmark 0x100 lookup 100` sends
+    /// a marked packet to table 100, and this still answers from main,
+    /// exactly as [`lookup`](Self::lookup) does. To ask about the table a
+    /// rule selects, name it: [`lookup_in_table`](Self::lookup_in_table).
+    #[deprecated(
+        since = "0.34.0",
+        note = "the kernel ignores the mark: a FIB lookup reads one table and no rules. \
+                Use `lookup`, or `lookup_in_table` with the table the rule selects (#974)"
+    )]
     #[tracing::instrument(level = "debug", skip_all, fields(method = "lookup_with_mark"))]
     pub async fn lookup_with_mark(&self, addr: Ipv4Addr, mark: u32) -> Result<FibLookupResult> {
-        self.lookup_with_options(FibResultNl::for_addr_with_mark(addr, mark))
-            .await
+        self.lookup_with_options(FibResultNl {
+            fl_addr: u32::from_ne_bytes(addr.octets()),
+            fl_fwmark: mark,
+            ..Default::default()
+        })
+        .await
     }
 
     /// Look up a route with custom options.

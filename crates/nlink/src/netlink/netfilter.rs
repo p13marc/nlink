@@ -104,6 +104,12 @@ const CTA_PROTO_DST_PORT: u16 = 3;
 const CTA_PROTO_ICMP_ID: u16 = 4;
 const CTA_PROTO_ICMP_TYPE: u16 = 5;
 const CTA_PROTO_ICMP_CODE: u16 = 6;
+// An ICMPv6 tuple has attributes of its own. The ICMPv4 ones were used for
+// both, so the kernel refused an ICMPv6 entry (`EINVAL`) and one it
+// reported read back with no type, code or id (#972).
+const CTA_PROTO_ICMPV6_ID: u16 = 7;
+const CTA_PROTO_ICMPV6_TYPE: u16 = 8;
+const CTA_PROTO_ICMPV6_CODE: u16 = 9;
 
 // Protoinfo attributes
 const CTA_PROTOINFO_TCP: u16 = 1;
@@ -155,7 +161,36 @@ impl IpProtocol {
     }
 }
 
-/// TCP connection tracking state.
+// `enum tcp_conntrack` (`linux/netfilter/nf_conntrack_tcp.h`), named as
+// the header names them, so the UAPI audit checks them. The header
+// defines `TCP_CONNTRACK_SYN_SENT2` as `TCP_CONNTRACK_LISTEN`: one value,
+// the state has been SYN_SENT2 since 2.6.31.
+const TCP_CONNTRACK_NONE: u8 = 0;
+const TCP_CONNTRACK_SYN_SENT: u8 = 1;
+const TCP_CONNTRACK_SYN_RECV: u8 = 2;
+const TCP_CONNTRACK_ESTABLISHED: u8 = 3;
+const TCP_CONNTRACK_FIN_WAIT: u8 = 4;
+const TCP_CONNTRACK_CLOSE_WAIT: u8 = 5;
+const TCP_CONNTRACK_LAST_ACK: u8 = 6;
+const TCP_CONNTRACK_TIME_WAIT: u8 = 7;
+const TCP_CONNTRACK_CLOSE: u8 = 8;
+const TCP_CONNTRACK_LISTEN: u8 = 9;
+const TCP_CONNTRACK_MAX: u8 = 10;
+const TCP_CONNTRACK_IGNORE: u8 = 11;
+const TCP_CONNTRACK_RETRANS: u8 = 12;
+const TCP_CONNTRACK_UNACK: u8 = 13;
+
+/// TCP connection tracking state: `enum tcp_conntrack`
+/// (`linux/netfilter/nf_conntrack_tcp.h`), what `CTA_PROTOINFO_TCP_STATE`
+/// carries.
+///
+/// Until 0.34 the enum had both `Listen` and `SynSent2`, at 9 and 10, and
+/// everything after them one too high: the header defines
+/// `TCP_CONNTRACK_SYN_SENT2` *as* `TCP_CONNTRACK_LISTEN`, 9. So an entry
+/// created in `SynSent2` was refused (`ERANGE`), one the kernel reported
+/// in it read back as `Listen`, and `Ignore`, `Retrans` and `Unack` were
+/// each the next value (#973). `Listen` is gone: the kernel has had no
+/// such state since 2.6.31.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TcpConntrackState {
@@ -168,9 +203,13 @@ pub enum TcpConntrackState {
     LastAck,
     TimeWait,
     Close,
-    Listen,
+    /// A SYN seen in the reply direction of a connection still in
+    /// `SynSent`: a simultaneous open.
     SynSent2,
+    /// `TCP_CONNTRACK_MAX`: the number of states, not one of them.
     Max,
+    /// The three below index the kernel's timeout table; a connection is
+    /// never in one.
     Ignore,
     Retrans,
     Unack,
@@ -180,21 +219,20 @@ pub enum TcpConntrackState {
 impl TcpConntrackState {
     fn from_u8(val: u8) -> Self {
         match val {
-            0 => Self::None,
-            1 => Self::SynSent,
-            2 => Self::SynRecv,
-            3 => Self::Established,
-            4 => Self::FinWait,
-            5 => Self::CloseWait,
-            6 => Self::LastAck,
-            7 => Self::TimeWait,
-            8 => Self::Close,
-            9 => Self::Listen,
-            10 => Self::SynSent2,
-            11 => Self::Max,
-            12 => Self::Ignore,
-            13 => Self::Retrans,
-            14 => Self::Unack,
+            TCP_CONNTRACK_NONE => Self::None,
+            TCP_CONNTRACK_SYN_SENT => Self::SynSent,
+            TCP_CONNTRACK_SYN_RECV => Self::SynRecv,
+            TCP_CONNTRACK_ESTABLISHED => Self::Established,
+            TCP_CONNTRACK_FIN_WAIT => Self::FinWait,
+            TCP_CONNTRACK_CLOSE_WAIT => Self::CloseWait,
+            TCP_CONNTRACK_LAST_ACK => Self::LastAck,
+            TCP_CONNTRACK_TIME_WAIT => Self::TimeWait,
+            TCP_CONNTRACK_CLOSE => Self::Close,
+            TCP_CONNTRACK_LISTEN => Self::SynSent2,
+            TCP_CONNTRACK_MAX => Self::Max,
+            TCP_CONNTRACK_IGNORE => Self::Ignore,
+            TCP_CONNTRACK_RETRANS => Self::Retrans,
+            TCP_CONNTRACK_UNACK => Self::Unack,
             other => Self::Unknown(other),
         }
     }
@@ -255,6 +293,10 @@ impl ConntrackTuple {
 
     /// Return the mirrored tuple — src/dst swapped, ports swapped. Useful
     /// for synthesising the reply tuple of a NAT-less injection.
+    ///
+    /// It keeps an ICMP type as it is, since a tuple does not know its
+    /// protocol. For an ICMP or ICMPv6 flow use [`reply`](Self::reply):
+    /// the reply to an echo request has another type.
     pub fn mirror(&self) -> Self {
         Self {
             src_ip: self.dst_ip,
@@ -265,6 +307,49 @@ impl ConntrackTuple {
             icmp_type: self.icmp_type,
             icmp_code: self.icmp_code,
         }
+    }
+}
+
+impl ConntrackTuple {
+    /// The reply tuple the kernel tracks for this original one, with no
+    /// NAT: [`mirror`](Self::mirror), and for ICMP and ICMPv6 the type of
+    /// the reply. An echo request (8, or 128 for ICMPv6) is answered by an
+    /// echo reply (0, or 129), so that is the type a reply packet is
+    /// looked up by; the kernel's table has the same pairs for timestamp,
+    /// information and address-mask requests, and for ICMPv6 node
+    /// information queries. A type with no pair is kept.
+    ///
+    /// [`ConntrackBuilder`] uses this when an entry is added with no reply
+    /// tuple. Until 0.34 it mirrored the type as well, and the entry never
+    /// matched a reply.
+    pub fn reply(&self, proto: IpProtocol) -> Self {
+        let mut reply = self.mirror();
+        if let Some(kind) = reply.icmp_type {
+            reply.icmp_type = Some(icmp_reply_type(proto, kind));
+        }
+        reply
+    }
+}
+
+/// The ICMP type that answers `kind`, or `kind` when nothing does:
+/// `invmap` in `nf_conntrack_proto_icmp.c` and `nf_conntrack_proto_icmpv6.c`.
+fn icmp_reply_type(proto: IpProtocol, kind: u8) -> u8 {
+    match (proto, kind) {
+        // Echo, timestamp, information and address-mask: request, reply.
+        (IpProtocol::Icmp, 8) => 0,
+        (IpProtocol::Icmp, 0) => 8,
+        (IpProtocol::Icmp, 13) => 14,
+        (IpProtocol::Icmp, 14) => 13,
+        (IpProtocol::Icmp, 15) => 16,
+        (IpProtocol::Icmp, 16) => 15,
+        (IpProtocol::Icmp, 17) => 18,
+        (IpProtocol::Icmp, 18) => 17,
+        // Echo and node information.
+        (IpProtocol::Icmpv6, 128) => 129,
+        (IpProtocol::Icmpv6, 129) => 128,
+        (IpProtocol::Icmpv6, 139) => 140,
+        (IpProtocol::Icmpv6, 140) => 139,
+        (_, kind) => kind,
     }
 }
 
@@ -326,21 +411,20 @@ impl TcpConntrackState {
     /// `CTA_PROTOINFO_TCP_STATE`.
     fn to_u8(self) -> u8 {
         match self {
-            Self::None => 0,
-            Self::SynSent => 1,
-            Self::SynRecv => 2,
-            Self::Established => 3,
-            Self::FinWait => 4,
-            Self::CloseWait => 5,
-            Self::LastAck => 6,
-            Self::TimeWait => 7,
-            Self::Close => 8,
-            Self::Listen => 9,
-            Self::SynSent2 => 10,
-            Self::Max => 11,
-            Self::Ignore => 12,
-            Self::Retrans => 13,
-            Self::Unack => 14,
+            Self::None => TCP_CONNTRACK_NONE,
+            Self::SynSent => TCP_CONNTRACK_SYN_SENT,
+            Self::SynRecv => TCP_CONNTRACK_SYN_RECV,
+            Self::Established => TCP_CONNTRACK_ESTABLISHED,
+            Self::FinWait => TCP_CONNTRACK_FIN_WAIT,
+            Self::CloseWait => TCP_CONNTRACK_CLOSE_WAIT,
+            Self::LastAck => TCP_CONNTRACK_LAST_ACK,
+            Self::TimeWait => TCP_CONNTRACK_TIME_WAIT,
+            Self::Close => TCP_CONNTRACK_CLOSE,
+            Self::SynSent2 => TCP_CONNTRACK_LISTEN,
+            Self::Max => TCP_CONNTRACK_MAX,
+            Self::Ignore => TCP_CONNTRACK_IGNORE,
+            Self::Retrans => TCP_CONNTRACK_RETRANS,
+            Self::Unack => TCP_CONNTRACK_UNACK,
             Self::Unknown(v) => v,
         }
     }
@@ -654,7 +738,7 @@ impl ConntrackBuilder {
         let reply: Option<&ConntrackTuple> = match (&self.reply, mirror_reply) {
             (Some(r), _) => Some(r),
             (None, true) if !self.orig.is_empty() => {
-                mirrored = self.orig.mirror();
+                mirrored = self.orig.reply(self.proto);
                 Some(&mirrored)
             }
             _ => None,
@@ -1102,14 +1186,24 @@ fn append_tuple(b: &mut MessageBuilder, attr_type: u16, proto: IpProtocol, tuple
     if let Some(port) = tuple.dst_port {
         b.append_attr_u16_be(CTA_PROTO_DST_PORT, port);
     }
+    // The kernel reads the id, type and code of the tuple's own protocol
+    // (`icmp_nlattr_to_tuple`, `icmpv6_nlattr_to_tuple`).
+    let (id_attr, type_attr, code_attr) = match proto {
+        IpProtocol::Icmpv6 => (
+            CTA_PROTO_ICMPV6_ID,
+            CTA_PROTO_ICMPV6_TYPE,
+            CTA_PROTO_ICMPV6_CODE,
+        ),
+        _ => (CTA_PROTO_ICMP_ID, CTA_PROTO_ICMP_TYPE, CTA_PROTO_ICMP_CODE),
+    };
     if let Some(id) = tuple.icmp_id {
-        b.append_attr_u16_be(CTA_PROTO_ICMP_ID, id);
+        b.append_attr_u16_be(id_attr, id);
     }
     if let Some(t) = tuple.icmp_type {
-        b.append_attr_u8(CTA_PROTO_ICMP_TYPE, t);
+        b.append_attr_u8(type_attr, t);
     }
     if let Some(c) = tuple.icmp_code {
-        b.append_attr_u8(CTA_PROTO_ICMP_CODE, c);
+        b.append_attr_u8(code_attr, c);
     }
     b.nest_end(p);
 
@@ -1145,7 +1239,12 @@ impl NfGenMsg {
 
 #[nlink_macros::send_futures]
 impl Connection<Netfilter> {
-    /// Get all connection tracking entries.
+    /// Get all connection tracking entries, of both families: one dump
+    /// with `AF_UNSPEC`, as `conntrack -L -f unspec` sends.
+    ///
+    /// Until 0.34 this dumped `AF_INET` only, whatever its name said
+    /// (#974). [`get_conntrack_v4`](Self::get_conntrack_v4) and
+    /// [`get_conntrack_v6`](Self::get_conntrack_v6) list one family.
     ///
     /// # Example
     ///
@@ -1167,6 +1266,12 @@ impl Connection<Netfilter> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_conntrack"))]
     pub async fn get_conntrack(&self) -> Result<Vec<ConntrackEntry>> {
+        self.get_conntrack_family(libc::AF_UNSPEC as u8, None).await
+    }
+
+    /// Get connection tracking entries for IPv4.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_conntrack_v4"))]
+    pub async fn get_conntrack_v4(&self) -> Result<Vec<ConntrackEntry>> {
         self.get_conntrack_family(libc::AF_INET as u8, None).await
     }
 
@@ -1784,13 +1889,14 @@ fn parse_tuple_proto(data: &[u8], tuple: &mut ConntrackTuple) -> IpProtocol {
                 CTA_PROTO_DST_PORT if attr_data.len() >= 2 => {
                     tuple.dst_port = Some(u16::from_be_bytes([attr_data[0], attr_data[1]]));
                 }
-                CTA_PROTO_ICMP_ID if attr_data.len() >= 2 => {
+                // Either family's: a tuple carries the ones of its protocol.
+                CTA_PROTO_ICMP_ID | CTA_PROTO_ICMPV6_ID if attr_data.len() >= 2 => {
                     tuple.icmp_id = Some(u16::from_be_bytes([attr_data[0], attr_data[1]]));
                 }
-                CTA_PROTO_ICMP_TYPE if !attr_data.is_empty() => {
+                CTA_PROTO_ICMP_TYPE | CTA_PROTO_ICMPV6_TYPE if !attr_data.is_empty() => {
                     tuple.icmp_type = Some(attr_data[0]);
                 }
-                CTA_PROTO_ICMP_CODE if !attr_data.is_empty() => {
+                CTA_PROTO_ICMP_CODE | CTA_PROTO_ICMPV6_CODE if !attr_data.is_empty() => {
                     tuple.icmp_code = Some(attr_data[0]);
                 }
                 _ => {}
@@ -2439,6 +2545,111 @@ mod tests {
         );
         b.append_attr_u32_be(CTA_ID, 0xdead_beef);
         b.finish()
+    }
+
+    /// #972: an ICMPv6 tuple is written with `CTA_PROTO_ICMPV6_*` (7, 8,
+    /// 9) and an ICMPv4 one with `CTA_PROTO_ICMP_*` (4, 5, 6); both read
+    /// back with their type, code and id.
+    #[test]
+    fn an_icmp_tuple_uses_its_protocols_attributes() {
+        let v6 = ConntrackTuple::v6("fd00::1".parse().unwrap(), "fd00::2".parse().unwrap())
+            .icmp(128, 0, 7);
+        let v4 = ConntrackTuple::v4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2))
+            .icmp(8, 0, 7);
+        for (proto, tuple, family, ids) in [
+            (IpProtocol::Icmpv6, &v6, libc::AF_INET6, [7u16, 8, 9]),
+            (IpProtocol::Icmp, &v4, libc::AF_INET, [4, 5, 6]),
+        ] {
+            let mut b = MessageBuilder::new(ctnl_msg_type(IPCTNL_MSG_CT_NEW), 0);
+            append_nfgenmsg(&mut b, family as u8);
+            append_tuple(&mut b, CTA_TUPLE_ORIG, proto, tuple);
+            let frame = b.finish();
+
+            // nlmsghdr, nfgenmsg, then CTA_TUPLE_ORIG { CTA_TUPLE_IP,
+            // CTA_TUPLE_PROTO { NUM, then the three } }.
+            let mut outer = &frame[16 + 4..];
+            let (_, mut nested) = parse_nla(&mut outer).expect("CTA_TUPLE_ORIG");
+            let (_, _ip) = parse_nla(&mut nested).expect("CTA_TUPLE_IP");
+            let (_, mut l4) = parse_nla(&mut nested).expect("CTA_TUPLE_PROTO");
+            let mut sent = Vec::new();
+            while let Some((kind, _)) = parse_nla(&mut l4) {
+                sent.push(kind & 0x7fff);
+            }
+            assert_eq!(sent, [CTA_PROTO_NUM, ids[0], ids[1], ids[2]], "{proto:?}");
+
+            let events = <Netfilter as crate::netlink::stream::EventSource>::parse_events(&frame);
+            let ConntrackEvent::New(entry) = &events[0] else {
+                panic!("a new-entry event: {events:?}");
+            };
+            assert_eq!(entry.proto, proto);
+            assert_eq!(
+                (
+                    entry.orig.icmp_type,
+                    entry.orig.icmp_code,
+                    entry.orig.icmp_id
+                ),
+                (tuple.icmp_type, tuple.icmp_code, Some(7)),
+                "{proto:?}"
+            );
+        }
+    }
+
+    /// #973: a state goes out as the header's number and reads back as
+    /// itself; 9 is `SynSent2`, and nothing known is past 13.
+    #[test]
+    fn tcp_states_have_the_headers_numbers() {
+        use TcpConntrackState as S;
+        for (state, number) in [
+            (S::None, 0u8),
+            (S::Established, 3),
+            (S::Close, 8),
+            (S::SynSent2, 9),
+            (S::Max, 10),
+            (S::Ignore, 11),
+            (S::Retrans, 12),
+            (S::Unack, 13),
+        ] {
+            assert_eq!(state.to_u8(), number, "{state:?}");
+            assert_eq!(S::from_u8(number), state);
+        }
+        assert_eq!(S::from_u8(14), S::Unknown(14));
+    }
+
+    /// The reply to an ICMP query has the reply's type; ports and
+    /// addresses swap as in `mirror`, and other protocols are untouched.
+    #[test]
+    fn a_reply_tuple_has_the_type_that_answers_the_request() {
+        let v4 = ConntrackTuple::v4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        for (proto, request, reply) in [
+            (IpProtocol::Icmp, 8, 0),
+            (IpProtocol::Icmp, 13, 14),
+            (IpProtocol::Icmp, 17, 18),
+            (IpProtocol::Icmpv6, 128, 129),
+            (IpProtocol::Icmpv6, 139, 140),
+            // No pair: destination unreachable stays what it is.
+            (IpProtocol::Icmp, 3, 3),
+            (IpProtocol::Icmpv6, 1, 1),
+        ] {
+            let there = v4.clone().icmp(request, 0, 7).reply(proto);
+            assert_eq!(
+                (there.icmp_type, there.icmp_code, there.icmp_id),
+                (Some(reply), Some(0), Some(7))
+            );
+            assert_eq!(there.src_ip, v4.dst_ip);
+            // And back again.
+            assert_eq!(
+                there.reply(proto).icmp_type,
+                Some(request),
+                "{proto:?} {request}"
+            );
+        }
+        let udp = v4.clone().ports(1000, 2000).reply(IpProtocol::Udp);
+        assert_eq!(
+            (udp.src_port, udp.dst_port, udp.icmp_type),
+            (Some(2000), Some(1000), None)
+        );
+        // `mirror` does not know the protocol and keeps the type.
+        assert_eq!(v4.icmp(8, 0, 7).mirror().icmp_type, Some(8));
     }
 
     #[test]

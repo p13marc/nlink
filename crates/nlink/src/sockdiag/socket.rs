@@ -45,12 +45,14 @@ impl SocketInfo {
         }
     }
 
-    /// Get the socket UID.
+    /// Get the socket UID. `None` for a netlink socket: `netlink_diag`
+    /// reports no owner. (Until 0.34 this returned the socket's port id,
+    /// which is not a uid, #969.)
     pub fn uid(&self) -> Option<u32> {
         match self {
             SocketInfo::Inet(s) => Some(s.uid),
             SocketInfo::Unix(s) => s.uid,
-            SocketInfo::Netlink(s) => Some(s.portid),
+            SocketInfo::Netlink(_) => None,
             SocketInfo::Packet(s) => Some(s.uid),
         }
     }

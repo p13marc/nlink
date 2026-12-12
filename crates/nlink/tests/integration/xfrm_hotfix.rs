@@ -15,8 +15,8 @@ use std::net::IpAddr;
 
 use nlink::Result;
 use nlink::netlink::xfrm::{
-    IpsecProtocol, PolicyDirection, XfrmMode, XfrmSaBuilder, XfrmSelector, XfrmSpBuilder,
-    XfrmUserTmpl,
+    IpsecProtocol, PolicyDirection, XfrmMode, XfrmPolicyKey, XfrmSaBuilder, XfrmSaKey,
+    XfrmSelector, XfrmSpBuilder, XfrmUserTmpl,
 };
 use nlink::netlink::{Connection, Xfrm};
 
@@ -257,7 +257,8 @@ async fn del_sa_with_srcaddr_uses_correct_filter() -> Result<()> {
         // corrected attribute ID doesn't trip strict-checking
         // kernels (which validate xfrma_policy[XFRMA_LTIME_VAL].len
         // against the attached bytes) and returns Ok.
-        xfrm.del_sa(src_a, dst, spi_a, IpsecProtocol::Esp).await?;
+        xfrm.del_sa(XfrmSaKey::new(src_a, dst, spi_a, IpsecProtocol::Esp))
+            .await?;
 
         let remaining = xfrm.get_security_associations().await?;
         assert_eq!(
@@ -311,13 +312,14 @@ async fn sas_and_sps_delete_if_they_exist() -> Result<()> {
 
         xfrm.add_sa(make_test_sa(src, dst, 0x3333_3333, 3)).await?;
         let missing = xfrm
-            .del_sa(src, dst, 0x4444_4444, IpsecProtocol::Esp)
+            .del_sa(XfrmSaKey::new(src, dst, 0x4444_4444, IpsecProtocol::Esp))
             .await
             .unwrap_err();
         assert_eq!(missing.errno(), Some(libc::ESRCH), "{missing:?}");
         assert!(missing.is_not_found(), "{missing:?}");
-        assert!(xfrm.del_sa_if_exists(src, dst, 0x3333_3333, IpsecProtocol::Esp).await?);
-        assert!(!xfrm.del_sa_if_exists(src, dst, 0x3333_3333, IpsecProtocol::Esp).await?);
+        let installed = XfrmSaKey::new(src, dst, 0x3333_3333, IpsecProtocol::Esp);
+        assert!(xfrm.del_sa_if_exists(installed).await?);
+        assert!(!xfrm.del_sa_if_exists(installed).await?);
 
         xfrm.add_sp(make_test_sp(libc::AF_INET as u16, src, dst, PolicyDirection::Out))
             .await?;
@@ -325,8 +327,9 @@ async fn sas_and_sps_delete_if_they_exist() -> Result<()> {
             family: libc::AF_INET as u16,
             ..Default::default()
         };
-        assert!(xfrm.del_sp_if_exists(sel, PolicyDirection::Out).await?);
-        assert!(!xfrm.del_sp_if_exists(sel, PolicyDirection::Out).await?);
+        let outbound = XfrmPolicyKey::new(sel, PolicyDirection::Out);
+        assert!(xfrm.del_sp_if_exists(outbound).await?);
+        assert!(!xfrm.del_sp_if_exists(outbound).await?);
         Ok(())
     })
     .await

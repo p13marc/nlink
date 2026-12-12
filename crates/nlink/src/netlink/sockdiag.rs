@@ -36,7 +36,7 @@ pub use crate::sockdiag::{
     socket::{InetSocket, SocketInfo, UnixSocket, UnixType},
     types::{
         AddressFamily, BbrInfo, CcInfo, DctcpInfo, MemInfo, Protocol as InetProtocol, SocketState,
-        SocketSummary, TcpInfo, TcpState, Timer, VegasInfo,
+        SocketSummary, TcpFastopenClientFail, TcpInfo, TcpState, Timer, VegasInfo,
     },
 };
 
@@ -1495,7 +1495,17 @@ fn parse_tcp_info(data: &[u8]) -> TcpInfo {
     info.backoff = data[4];
     info.options = data[5];
     info.wscale = data[6];
-    info.delivery_rate_app_limited = data[7] != 0;
+    // `__u8 tcpi_delivery_rate_app_limited : 1, tcpi_fastopen_client_fail
+    // : 2`: declared first is the low bit on little-endian and the high
+    // bit on big-endian. "The byte is not 0" called every client whose
+    // fast open had failed app-limited (#974).
+    let (app_limited, fastopen_fail) = if cfg!(target_endian = "little") {
+        (data[7] & 0x01, data[7] >> 1)
+    } else {
+        (data[7] >> 7, data[7] >> 5)
+    };
+    info.delivery_rate_app_limited = app_limited != 0;
+    info.fastopen_client_fail = TcpFastopenClientFail::from_bits(fastopen_fail);
 
     info.rto = u32::from_ne_bytes([data[8], data[9], data[10], data[11]]);
     // ATO at 12-15 (skip)
@@ -1770,64 +1780,64 @@ fn parse_unix_msg(data: &[u8]) -> Option<UnixSocket> {
     Some(sock)
 }
 
+/// `struct netlink_diag_msg` (`linux/netlink_diag.h`): what a netlink
+/// socket's record starts with, 28 bytes. The four leading fields are one
+/// byte each. They were read as a 32-byte struct with a two-byte protocol
+/// and a four-byte state (#969), so a socket in no group, whose record is
+/// 16 + 28 bytes, was dropped as too short, and every field of the others
+/// was read four bytes late.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, zerocopy::FromBytes, zerocopy::Immutable, zerocopy::KnownLayout)]
+struct NetlinkDiagMsg {
+    ndiag_family: u8,
+    ndiag_type: u8,
+    ndiag_protocol: u8,
+    ndiag_state: u8,
+    ndiag_portid: u32,
+    ndiag_dst_portid: u32,
+    ndiag_dst_group: u32,
+    ndiag_ino: u32,
+    ndiag_cookie: [u32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<NetlinkDiagMsg>() == 28);
+
 fn parse_netlink_msg(
     data: &[u8],
     filter: &NetlinkFilter,
 ) -> Option<crate::sockdiag::socket::NetlinkSocket> {
-    // netlink_diag_msg: family(1) + type(1) + protocol(2) + state(4) +
-    //                   portid(4) + dst_portid(4) + dst_group(4) + ino(4) + cookie(8) = 32 bytes
-    if data.len() < 16 + 32 {
+    use zerocopy::FromBytes;
+
+    const HEADER: usize = std::mem::size_of::<NetlinkDiagMsg>();
+    let payload = data.get(16..)?;
+    let (msg, _) = NetlinkDiagMsg::read_from_prefix(payload).ok()?;
+    if msg.ndiag_family != libc::AF_NETLINK as u8 {
         return None;
     }
-
-    let payload = &data[16..];
-
-    let family = payload[0];
-    if family != libc::AF_NETLINK as u8 {
-        return None;
-    }
-
-    // payload[1] is ndiag_type (SOCK_RAW / SOCK_DGRAM)
-    let protocol = u16::from_ne_bytes([payload[2], payload[3]]) as u8;
 
     // Apply protocol filter
+    let protocol = msg.ndiag_protocol;
     if let Some(filter_proto) = filter.protocol
         && protocol != filter_proto
     {
         return None;
     }
 
-    // state at offset 4..8 (unused for display)
-    let portid = u32::from_ne_bytes([payload[8], payload[9], payload[10], payload[11]]);
-    let dst_portid = u32::from_ne_bytes([payload[12], payload[13], payload[14], payload[15]]);
-    let dst_group = u32::from_ne_bytes([payload[16], payload[17], payload[18], payload[19]]);
-    let inode = u32::from_ne_bytes([payload[20], payload[21], payload[22], payload[23]]);
-    let cookie = u64::from_ne_bytes([
-        payload[24],
-        payload[25],
-        payload[26],
-        payload[27],
-        payload[28],
-        payload[29],
-        payload[30],
-        payload[31],
-    ]);
-
     let mut sock = crate::sockdiag::socket::NetlinkSocket {
         protocol,
-        portid,
-        dst_portid,
-        dst_group,
+        portid: msg.ndiag_portid,
+        dst_portid: msg.ndiag_dst_portid,
+        dst_group: msg.ndiag_dst_group,
         groups: 0,
-        inode,
-        cookie,
+        inode: msg.ndiag_ino,
+        cookie: u64::from(msg.ndiag_cookie[0]) | (u64::from(msg.ndiag_cookie[1]) << 32),
         recv_q: None,
         send_q: None,
         mem_info: None,
     };
 
     // Parse attributes
-    let mut attr_offset = 16 + 32;
+    let mut attr_offset = 16 + HEADER;
     while attr_offset + 4 <= data.len() {
         let attr_len = u16::from_ne_bytes([data[attr_offset], data[attr_offset + 1]]) as usize;
         let attr_type = u16::from_ne_bytes([data[attr_offset + 2], data[attr_offset + 3]]);
@@ -1839,20 +1849,24 @@ fn parse_netlink_msg(
         let attr_data = &data[attr_offset + 4..attr_offset + attr_len];
 
         match attr_type {
-            NETLINK_DIAG_MEMINFO
-                if attr_data.len() >= 36 => {
-                    sock.mem_info = Some(parse_sk_meminfo(attr_data));
+            NETLINK_DIAG_MEMINFO if attr_data.len() >= 36 => {
+                sock.mem_info = Some(parse_sk_meminfo(attr_data));
+            }
+            // The socket's group bitmap, an array of `unsigned long`:
+            // groups 1 to 32 are the low half of the first word, wherever
+            // the byte order puts it.
+            NETLINK_DIAG_GROUPS => {
+                const WORD: usize = std::mem::size_of::<libc::c_ulong>();
+                if let Some(first) = attr_data.get(..WORD) {
+                    let mut word = [0u8; 8];
+                    if cfg!(target_endian = "big") {
+                        word[8 - WORD..].copy_from_slice(first);
+                    } else {
+                        word[..WORD].copy_from_slice(first);
+                    }
+                    sock.groups = u64::from_ne_bytes(word) as u32;
                 }
-            NETLINK_DIAG_GROUPS
-                // Groups bitmask - first 4 bytes give us the basic groups u32
-                if attr_data.len() >= 4 => {
-                    sock.groups = u32::from_ne_bytes([
-                        attr_data[0],
-                        attr_data[1],
-                        attr_data[2],
-                        attr_data[3],
-                    ]);
-                }
+            }
             _ => {}
         }
 
@@ -1860,6 +1874,66 @@ fn parse_netlink_msg(
     }
 
     Some(sock)
+}
+
+#[cfg(test)]
+mod netlink_tests {
+    use super::*;
+
+    /// A `netlink_diag_msg` record: a 16-byte nlmsghdr the parser skips,
+    /// the 28-byte struct, then `groups` as `NETLINK_DIAG_GROUPS`.
+    fn record(protocol: u8, portid: u32, groups: Option<libc::c_ulong>) -> Vec<u8> {
+        let mut msg = vec![0u8; 16];
+        msg.extend_from_slice(&[libc::AF_NETLINK as u8, libc::SOCK_RAW as u8, protocol, 0]);
+        for word in [portid, 7, 0x40, 4242, 0xaaaa_0001, 0xbbbb_0002] {
+            msg.extend_from_slice(&word.to_ne_bytes());
+        }
+        if let Some(groups) = groups {
+            let payload = groups.to_ne_bytes();
+            msg.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+            msg.extend_from_slice(&NETLINK_DIAG_GROUPS.to_ne_bytes());
+            msg.extend_from_slice(&payload);
+        }
+        msg
+    }
+
+    /// #969: a socket in no group sends 16 + 28 bytes and no attribute. It
+    /// was dropped as shorter than 16 + 32.
+    #[test]
+    fn a_netlink_socket_in_no_group_is_parsed() {
+        let msg = record(0, 2_574_227, None);
+        assert_eq!(msg.len(), 44);
+        let sock =
+            parse_netlink_msg(&msg, &NetlinkFilter::default()).expect("a 44-byte record parses");
+        assert_eq!(
+            (sock.protocol, sock.portid, sock.dst_portid),
+            (0, 2_574_227, 7)
+        );
+        assert_eq!((sock.dst_group, sock.inode, sock.groups), (0x40, 4242, 0));
+        assert_eq!(sock.cookie, 0xbbbb_0002_aaaa_0001);
+    }
+
+    /// #969: the fields are where the header puts them, and the groups
+    /// attribute follows the 28-byte struct.
+    #[test]
+    fn a_subscribed_netlink_socket_is_parsed_with_its_groups() {
+        let msg = record(16, 2_700_807_497, Some(0x0001_0005));
+        let sock = parse_netlink_msg(&msg, &NetlinkFilter::default()).expect("the record parses");
+        assert_eq!(
+            (sock.protocol, sock.portid, sock.groups),
+            (16, 2_700_807_497, 0x0001_0005)
+        );
+        assert_eq!(sock.protocol_name(), "generic");
+
+        // The protocol filter compares the one-byte protocol.
+        let only_route = NetlinkFilter {
+            protocol: Some(0),
+            ..NetlinkFilter::default()
+        };
+        assert!(parse_netlink_msg(&msg, &only_route).is_none());
+        // A record cut short of the struct is not one.
+        assert!(parse_netlink_msg(&msg[..16 + 27], &NetlinkFilter::default()).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -2037,6 +2111,53 @@ mod tcp_info_tests {
         buf[200..208].copy_from_slice(&12345u64.to_ne_bytes());
         let info = parse_tcp_info(&buf);
         assert_eq!(info.bytes_sent, 0, "partial 4.19 block must be ignored");
+    }
+
+    /// #974: bytes 6 and 7 of `tcp_info` are bitfields. On little-endian
+    /// the field declared first is in the low bits: byte 6 is
+    /// `rcv_wscale << 4 | snd_wscale`, byte 7 is `fastopen_client_fail <<
+    /// 1 | app_limited`. On big-endian both are the other way round.
+    #[test]
+    fn parse_tcp_info_reads_its_bitfields() {
+        let byte = |low: u8, low_bits: u32, high: u8, high_bits: u32| {
+            if cfg!(target_endian = "little") {
+                high << low_bits | low
+            } else {
+                low << (8 - low_bits) | high << (8 - low_bits - high_bits)
+            }
+        };
+        for (snd, rcv, limited, fail, want) in [
+            (0u8, 7u8, 0u8, 1u8, TcpFastopenClientFail::CookieUnavailable),
+            (9, 2, 1, 0, TcpFastopenClientFail::StatusUnspec),
+            (7, 7, 0, 2, TcpFastopenClientFail::DataNotAcked),
+            (3, 14, 1, 3, TcpFastopenClientFail::SynRetransmitted),
+        ] {
+            let mut buf = vec![0u8; 104];
+            buf[6] = byte(snd, 4, rcv, 4);
+            buf[7] = byte(limited, 1, fail, 2);
+            let info = parse_tcp_info(&buf);
+            assert_eq!((info.snd_wscale(), info.rcv_wscale()), (snd, rcv));
+            assert_eq!(
+                info.delivery_rate_app_limited,
+                limited == 1,
+                "byte 7 = {:#04x}",
+                buf[7]
+            );
+            assert_eq!(info.fastopen_client_fail, want, "byte 7 = {:#04x}", buf[7]);
+        }
+        // What a 6.12 kernel reported for the client in the integration
+        // test: scales 0 and 7, not app-limited, no cookie.
+        if cfg!(target_endian = "little") {
+            let mut buf = vec![0u8; 104];
+            (buf[6], buf[7]) = (0x70, 0x02);
+            let info = parse_tcp_info(&buf);
+            assert_eq!((info.snd_wscale(), info.rcv_wscale()), (0, 7));
+            assert!(!info.delivery_rate_app_limited);
+            assert_eq!(
+                info.fastopen_client_fail,
+                TcpFastopenClientFail::CookieUnavailable
+            );
+        }
     }
 }
 

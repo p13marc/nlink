@@ -173,16 +173,13 @@ another process) and you need to take it over:
 
 ```rust,no_run
 # async fn run(conn: &nlink::Connection<nlink::netlink::Xfrm>) -> nlink::Result<()> {
-# use nlink::netlink::xfrm::IpsecProtocol;
-# let src = std::net::IpAddr::from([192, 0, 2, 1]);
-# let dst = std::net::IpAddr::from([198, 51, 100, 1]);
-# let spi = 0x1000u32;
-# let proto = IpsecProtocol::Esp;
 # let new_sa: nlink::netlink::xfrm::XfrmSaBuilder = unimplemented!();
 // Tolerate "wasn't there" so the routine is idempotent — but only
 // that. `Err(_) => {}` would swallow EPERM and a broken socket too,
 // and the add below would then fail with a less useful error.
-match conn.del_sa(src, dst, spi, proto).await {
+// `key()` names the SA the builder describes: its addresses, SPI and
+// protocol, and its mark if it has one.
+match conn.del_sa(new_sa.key()).await {
     Ok(()) => {}
     Err(e) if e.is_not_found() => {}
     Err(e) => return Err(e),
