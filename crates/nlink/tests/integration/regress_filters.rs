@@ -454,12 +454,97 @@ async fn a_replace_filter_without_a_handle_replaces_the_filter() -> nlink::Resul
     let replaced = conn.replace_filter("d1", h(1, 0), flower(0x20)).await;
 
     let after = filters(&ns, &["parent", "1:"]);
-    known_bug!(
-        963,
+    assert!(
         replaced.is_ok() && after.len() == 1 && after[0].contains("1:20"),
         "the replace leaves one filter, to 1:20 (got {}; filters: {after:?})",
         said(&replaced)
     );
+
+    // A change without a handle finds the same filter, by index too.
+    conn.change_filter("d1", h(1, 0), EthProto::IP, FilterPriority::new(200), flower(0x10))
+        .await?;
+    let after = filters(&ns, &["parent", "1:"]);
+    assert!(after.len() == 1 && after[0].contains("1:10"), "the change leaves one filter, to 1:10: {after:?}");
+    let d1 = conn.get_link_by_name("d1").await?.expect("d1 exists").ifindex();
+    conn.replace_filter_by_index(d1, h(1, 0), flower(0x20)).await?;
+    conn.change_filter_by_index(d1, h(1, 0), EthProto::IP, FilterPriority::new(200), flower(0x10))
+        .await?;
+    let after = filters(&ns, &["parent", "1:"]);
+    assert!(after.len() == 1 && after[0].contains("1:10"), "and by index: {after:?}");
+
+    // With nothing at the priority a replace creates and a change fails.
+    let other = || flower(0x20).priority(FilterPriority::new(300));
+    let missing = conn
+        .change_filter("d1", h(1, 0), EthProto::IP, FilterPriority::new(300), other())
+        .await;
+    assert!(missing.as_ref().is_err_and(|e| e.is_not_found()), "a change of nothing is not found: {}", said(&missing));
+    conn.replace_filter("d1", h(1, 0), other()).await?;
+    assert_eq!(filters(&ns, &["parent", "1:"]).len(), 2, "the replace created the second filter");
+
+    // A filter in another chain at the same priority is another filter.
+    conn.add_filter("d1", h(1, 0), flower(0x20).chain(4)).await?;
+    conn.replace_filter("d1", h(1, 0), flower(0x20)).await?;
+    let after = filters(&ns, &["parent", "1:"]);
+    assert_eq!(after.len(), 3, "chain 0's filter is replaced, chain 4's stays: {after:?}");
+
+    // Two filters at one priority: which is meant cannot be told.
+    ns.exec(
+        "tc",
+        &[
+            "filter", "add", "dev", "d1", "parent", "1:", "prio", "200", "protocol", "ip", "flower",
+            "ip_proto", "udp", "classid", "1:10",
+        ],
+    )?;
+    let two = conn.replace_filter("d1", h(1, 0), flower(0x20)).await;
+    let message = two.as_ref().err().map(ToString::to_string).unwrap_or_default();
+    assert!(
+        message.contains("2 flower filters at priority 200") && message.contains("replace_filter_full"),
+        "a replace with two candidates is refused, naming the way out: {}",
+        said(&two)
+    );
+    assert_eq!(filters(&ns, &["parent", "1:"]).len(), 4, "and nothing changed");
+    Ok(())
+}
+
+/// #963 for u32: its hash table is dumped beside its filters and is not
+/// one of them, so a u32 at a priority is still "the one filter there".
+#[tokio::test]
+async fn a_replace_filter_without_a_handle_replaces_a_u32() -> nlink::Result<()> {
+    use nlink::netlink::filter::U32Filter;
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "cls_u32");
+    let (ns, conn) = one_dummy("rg-replaceu32")?;
+    tc_all(
+        &ns,
+        &[
+            &["qdisc", "add", "dev", "d1", "root", "handle", "1:", "htb"],
+            &["class", "add", "dev", "d1", "parent", "1:", "classid", "1:10", "htb", "rate", "1mbit"],
+            &["class", "add", "dev", "d1", "parent", "1:", "classid", "1:20", "htb", "rate", "1mbit"],
+        ],
+    )?;
+    let u32_to = |class: u16| {
+        U32Filter::new()
+            .priority(FilterPriority::new(100))
+            .protocol(EthProto::IP)
+            .match_dst_port(80)
+            .classid(h(1, class))
+    };
+    conn.add_filter("d1", h(1, 0), u32_to(0x10)).await?;
+    let flowids = |ns: &TestNamespace| -> Vec<String> {
+        let out = ns.exec("tc", &["filter", "show", "dev", "d1", "parent", "1:"]).expect("tc filter show");
+        out.lines().filter(|l| l.contains("flowid")).map(str::to_string).collect()
+    };
+    let before = flowids(&ns);
+    assert!(before.len() == 1 && before[0].contains("1:10"), "one u32 filter, to 1:10: {before:?}");
+
+    conn.replace_filter("d1", h(1, 0), u32_to(0x20)).await?;
+    let after = flowids(&ns);
+    assert!(after.len() == 1 && after[0].contains("1:20"), "the replace leaves one filter, to 1:20: {after:?}");
+
+    conn.change_filter("d1", h(1, 0), EthProto::IP, FilterPriority::new(100), u32_to(0x10))
+        .await?;
+    let after = flowids(&ns);
+    assert!(after.len() == 1 && after[0].contains("1:10"), "the change leaves one filter, to 1:10: {after:?}");
     Ok(())
 }
 

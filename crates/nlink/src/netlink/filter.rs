@@ -6491,6 +6491,62 @@ impl Connection<Route> {
             .map_err(|e| e.with_context("add_filter"))
     }
 
+    /// The handle of the one filter a replace or change that names none is
+    /// aimed at: the `kind` filter at this parent, chain, protocol and
+    /// priority. 0 when there is none there, or no priority to look at.
+    ///
+    /// With `tcm_handle` 0 the kernel finds no existing filter for flower,
+    /// u32, basic or bpf, so a handle-less `replace_filter` was a create
+    /// (`EEXIST` for a flower with the same match) and a handle-less
+    /// `change_filter` could only fail (#963). Several filters there is an
+    /// error: which one is meant cannot be told.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_of_the_filter_at(
+        &self,
+        ifindex: u32,
+        parent: TcHandle,
+        chain: u32,
+        protocol: EthProto,
+        priority: FilterPriority,
+        kind: &'static str,
+        method: &str,
+    ) -> Result<u32> {
+        if priority.as_u16() == 0 {
+            return Ok(0);
+        }
+        let there = match self.get_filters_by_parent_index(ifindex, parent).await {
+            Ok(filters) => filters,
+            // No such parent: the request itself says so better.
+            Err(e) if e.is_invalid_argument() || e.is_not_found() => return Ok(0),
+            Err(e) => return Err(e.with_context(method.to_string())),
+        };
+        let mut handles: Vec<u32> = there
+            .iter()
+            .filter(|f| {
+                f.kind() == Some(kind)
+                    && f.priority() == priority
+                    && f.protocol() == protocol
+                    && f.chain().unwrap_or(0) == chain
+            })
+            .map(|f| f.handle_raw())
+            // A u32 hash table is dumped beside its filters, with a handle
+            // whose node part is 0 (`800::`).
+            .filter(|h| kind != "u32" || h & 0xfff != 0)
+            .collect();
+        handles.sort_unstable();
+        handles.dedup();
+        match handles[..] {
+            [] => Ok(0),
+            [one] => Ok(one),
+            _ => Err(Error::invalid_message(format!(
+                "{method}: {} {kind} filters at priority {} of {parent}; name the one meant by its \
+                 handle with `{method}_full`",
+                handles.len(),
+                priority.as_u16()
+            ))),
+        }
+    }
+
     /// Replace a filter on an interface (create if not exists).
     ///
     /// This uses NLM_F_CREATE | NLM_F_REPLACE flags to atomically replace
@@ -6532,7 +6588,18 @@ impl Connection<Route> {
     /// **Not every classifier supports it.** `cls_matchall` holds
     /// exactly one filter per `tcf_proto`, and `mall_change` answers
     /// `EEXIST` when one is already there — there is no replace path.
-    /// Delete and re-add instead. `flower` and `u32` replace normally.
+    /// Delete and re-add instead. `flower`, `u32`, `basic` and `bpf`
+    /// replace normally.
+    ///
+    /// # Which filter is replaced
+    ///
+    /// The kernel replaces the filter with the handle the request names,
+    /// and with none it creates. So this looks the handle up first: the
+    /// one filter of this kind at the parent, chain, protocol and
+    /// priority. With none there the filter is created; with several, it
+    /// is an error, and [`replace_filter_full`](Self::replace_filter_full)
+    /// takes the handle. (Until 0.34 no handle was sent, and a "replace"
+    /// of a flower with the same match answered `EEXIST`, #963.)
     #[tracing::instrument(level = "debug", skip_all, fields(method = "replace_filter"))]
     pub async fn replace_filter(
         &self,
@@ -6594,7 +6661,14 @@ impl Connection<Route> {
         let names = self.ifindexes_of(&config.device_names()).await?;
         config.resolve_devices(&names)?;
         let parent_handle = parent.as_raw();
-        let filter_handle = handle.or_else(|| config.default_handle()).map_or(0, |h| h.as_raw());
+        let filter_handle = match handle.or_else(|| config.default_handle()) {
+            Some(h) => h.as_raw(),
+            None => {
+                let (chain, kind) = (config.chain().unwrap_or(0), config.kind());
+                self.handle_of_the_filter_at(ifindex, parent, chain, protocol, priority, kind, "replace_filter")
+                    .await?
+            }
+        };
 
         let tcmsg = TcMsg::new()
             .with_ifindex(ifindex as i32)
@@ -6625,6 +6699,10 @@ impl Connection<Route> {
     /// Change an existing filter's parameters.
     ///
     /// Unlike `replace_filter`, this fails if the filter doesn't exist.
+    /// The filter is the one of the config's kind at the parent, protocol,
+    /// priority and the config's chain, found as
+    /// [`replace_filter`](Self::replace_filter) finds it; with several
+    /// there, name one with [`change_filter_full`](Self::change_filter_full).
     ///
     /// # Example
     ///
@@ -6706,7 +6784,14 @@ impl Connection<Route> {
         let names = self.ifindexes_of(&config.device_names()).await?;
         config.resolve_devices(&names)?;
         let parent_handle = parent.as_raw();
-        let filter_handle = handle.or_else(|| config.default_handle()).map_or(0, |h| h.as_raw());
+        let filter_handle = match handle.or_else(|| config.default_handle()) {
+            Some(h) => h.as_raw(),
+            None => {
+                let (chain, kind) = (config.chain().unwrap_or(0), config.kind());
+                self.handle_of_the_filter_at(ifindex, parent, chain, protocol, priority, kind, "change_filter")
+                    .await?
+            }
+        };
 
         let tcmsg = TcMsg::new()
             .with_ifindex(ifindex as i32)
