@@ -207,8 +207,16 @@ fn changes_hold(
                         .and_then(NftObject::from_kernel)
                 };
                 (
-                    // A ct timeout reads back with the states it did not declare.
-                    c.to().map(|t| read(t).is_some_and(|k| t.config.is_met_by(&k.config))),
+                    c.to().map(|t| {
+                        read(t).is_some_and(|mut k| {
+                            // A ct timeout reads back with the states it did
+                            // not declare; everything else is compared whole.
+                            if t.config.is_met_by(&k.config) {
+                                k.config = t.config.clone();
+                            }
+                            k == *t
+                        })
+                    }),
                     matches!(c, Change::Remove(t) if read(t).is_some()),
                 )
             }

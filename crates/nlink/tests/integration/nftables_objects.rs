@@ -896,7 +896,7 @@ async fn a_ct_timeout_too_long_for_the_kernels_jiffies_is_refused() -> nlink::Re
 /// too, so the diff cannot tell a state that was declared before from one
 /// that never was, and a recreate would put every connection holding the
 /// object back on the namespace's timeouts. The same declaration on a new
-/// table gets the namespace's 120 s.
+/// table gets the namespace's timeout.
 #[tokio::test]
 async fn a_ct_timeout_state_that_leaves_the_declaration_keeps_its_value() -> nlink::Result<()> {
     require_root!();
@@ -930,7 +930,9 @@ async fn a_ct_timeout_state_that_leaves_the_declaration_keeps_its_value() -> nli
 
     conn.del_table("t", Family::Ip).await?;
     one.diff(&conn).await?.apply(&conn).await?;
-    assert_eq!(replied().await?, Some(120), "the namespace's, on a new table");
+    // The namespace's: 120 s, or 180 s before Linux 5.0.
+    let fresh = replied().await?;
+    assert!(fresh.is_some_and(|secs| secs != 300), "on a new table: {fresh:?}");
     Ok(())
 }
 

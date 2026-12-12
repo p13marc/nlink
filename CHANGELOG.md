@@ -32,6 +32,11 @@ All notable changes to this project will be documented in this file.
   - **A state that leaves a declaration keeps the value it had** (#921): the
     diff cannot tell it from one the namespace filled in. Declare it with the
     namespace's value to change it.
+
+  A `ct timeout` object is no longer an `ObjectState::Other`. One that a
+  declared table holds and the declaration does not have is deleted like any
+  other undeclared object (in a shared table, only if nlink created it),
+  where the diff reported it as `Blocked::UnmodelledObject`.
 - **An `l3proto` that names the table's own family converges.** `l3proto ip`
   in an `ip` table, as nft(8)'s own `ct timeout` example writes it, reads
   back as the table's family, which nlink reports as none. The diff compared
