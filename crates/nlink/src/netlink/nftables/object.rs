@@ -87,7 +87,9 @@ impl ObjectConfig {
 
     /// The configuration as the kernel keeps it in a `family` table and
     /// reads it back: a packet limit's burst of 0 is 5, and a helper's or
-    /// timeout's `l3proto` that names the table's own family is none.
+    /// timeout's `l3proto` that names the table's own family is none. So
+    /// is a helper's `inet` in a bridge or netdev table, where it is what
+    /// no `l3proto` means (#986).
     pub(crate) fn echoed(&self, family: Family) -> Self {
         let unless_the_tables = |l3: Option<u8>| l3.filter(|l3| *l3 != table_nfproto(family));
         match self.clone() {
@@ -98,7 +100,7 @@ impl ObjectConfig {
                 Self::Limit(limit)
             }
             Self::CtHelper(mut helper) => {
-                helper.family = unless_the_tables(helper.family);
+                helper.family = helper_l3proto(helper.family, family);
                 Self::CtHelper(helper)
             }
             Self::CtTimeout(mut timeout) => {
@@ -111,18 +113,31 @@ impl ObjectConfig {
 
     /// Is `current`, as the kernel reads it back, this configuration? Equal,
     /// but for conntrack timeouts, which [read back with every
-    /// state](CtTimeoutObject::is_met_by). This is how the declarative diff
-    /// compares objects, and how to check a change's target against the
-    /// kernel. `self` is in the kernel's terms, as a change's target is: a
-    /// declaration that names its table's own family as `l3proto`, or leaves
-    /// a packet limit's burst at 0, reads back without the one and with a
-    /// burst of 5.
+    /// state](CtTimeoutObject::is_met_by), and for conntrack helpers, whose
+    /// [family is compared only when one is
+    /// declared](CtHelperObject::is_met_by). This is how the declarative
+    /// diff compares objects, and how to check a change's target against
+    /// the kernel. `self` is in the kernel's terms, as a change's target
+    /// is: a declaration that names its table's own family as `l3proto`,
+    /// or leaves a packet limit's burst at 0, reads back without the one
+    /// and with a burst of 5.
     pub fn is_met_by(&self, current: &Self) -> bool {
         match (self, current) {
             (Self::CtTimeout(declared), Self::CtTimeout(current)) => declared.is_met_by(current),
+            (Self::CtHelper(declared), Self::CtHelper(current)) => declared.is_met_by(current),
             _ => self == current,
         }
     }
+}
+
+/// A helper's `l3proto` as it is kept for a `family` table: none when it
+/// names the table's own family, or `inet` in a bridge or netdev table.
+/// There the kernel takes the table's family for both, as it does `inet`,
+/// and dumps `inet` when it found the helper for both (#986). (On 6.12 a
+/// netdev table takes no ct helper at all: `EPROTO`.)
+fn helper_l3proto(l3: Option<u8>, family: Family) -> Option<u8> {
+    let both = matches!(family, Family::Bridge | Family::Netdev);
+    l3.filter(|l3| *l3 != table_nfproto(family) && !(both && *l3 == Family::Inet as u8))
 }
 
 /// A conntrack helper object (#703): `ct helper <name> { type "<helper>"
@@ -139,7 +154,9 @@ pub struct CtHelperObject {
     /// Its layer-4 protocol: 6 (TCP) or 17 (UDP).
     pub protocol: u8,
     /// Its layer-3 family, `NFPROTO_IPV4` or `NFPROTO_IPV6`; `None`, the
-    /// table's (both, in an inet table).
+    /// table's (both, in an inet or a bridge table). Read back, it is the
+    /// families the kernel found the helper for: `Some(2)` for an
+    /// IPv4-only helper declared with none in an inet table (#986).
     pub family: Option<u8>,
 }
 
@@ -157,6 +174,27 @@ impl CtHelperObject {
     pub fn family(mut self, nfproto: u8) -> Self {
         self.family = Some(nfproto);
         self
+    }
+
+    /// Is `current`, a helper as the kernel reads it back, this one? The
+    /// same helper and protocol, and the same family **when this declares
+    /// one**.
+    ///
+    /// The kernel does not echo a helper's family: it dumps the families
+    /// it found the helper module registered for. A helper declared with
+    /// no `l3proto` in an inet table reads back with none when the module
+    /// has it for IPv4 and IPv6 (ftp, tftp, sip), and with `l3proto ip`
+    /// when it is IPv4 only (pptp, irc, netbios-ns). Compared exactly, the
+    /// second kind was deleted and recreated, with the rules that assign
+    /// it, on every apply (#986).
+    ///
+    /// The cost: a declaration that drops its `l3proto` is met by the
+    /// one-family helper the kernel still holds. To widen a helper, delete
+    /// it or give it another name.
+    pub fn is_met_by(&self, current: &Self) -> bool {
+        self.helper == current.helper
+            && self.protocol == current.protocol
+            && (self.family.is_none() || self.family == current.family)
     }
 }
 
@@ -600,6 +638,9 @@ fn parse_state(object_type: u32, data: &[u8], family: Family) -> Option<ObjectSt
         let l3 = u8::try_from(get::u16_be(attr(id)?).ok()?).ok()?;
         Some((l3 != table_nfproto(family)).then_some(l3))
     };
+    // A helper's is the families the kernel found it for, and `inet` in a
+    // bridge or netdev table is what none declared reads as (#986).
+    let helper_l3proto = |id| Some(helper_l3proto(l3proto(id)?, family));
     match ObjectType::from_u32(object_type)? {
         ObjectType::Counter => Some(ObjectState::Counter {
             packets: u64_of(NFTA_COUNTER_PACKETS)?,
@@ -618,7 +659,7 @@ fn parse_state(object_type: u32, data: &[u8], family: Family) -> Option<ObjectSt
         ObjectType::CtHelper => Some(ObjectState::CtHelper(CtHelperObject {
             helper: get::string(attr(NFTA_CT_HELPER_NAME)?).ok()?.to_string(),
             protocol: *attr(NFTA_CT_HELPER_L4PROTO)?.first()?,
-            family: l3proto(NFTA_CT_HELPER_L3PROTO)?,
+            family: helper_l3proto(NFTA_CT_HELPER_L3PROTO)?,
         })),
         ObjectType::CtTimeout => Some(ObjectState::CtTimeout(CtTimeoutObject {
             protocol: *attr(NFTA_CT_TIMEOUT_L4PROTO)?.first()?,
@@ -771,6 +812,35 @@ mod tests {
                 assert_eq!(state.and_then(|s| s.config()), Some(echo));
             }
         }
+        // #986: in a bridge table a helper's `inet` is what none reads as:
+        // the kernel dumps it for a helper sent with the table's family.
+        // A timeout's is echoed as it was sent.
+        let helper = |l3: u8| ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6).family(l3));
+        let inet = Family::Inet as u8;
+        assert_eq!(l3proto(&helper(inet).echoed(Family::Bridge)), None);
+        assert_eq!(l3proto(&helper(2).echoed(Family::Bridge)), Some(2));
+        let dumped = parse_state(ObjectType::CtHelper as u32, &data_in(&helper(inet), Family::Bridge), Family::Bridge);
+        assert_eq!(dumped.and_then(|s| s.config()), Some(ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6))));
+        let timeout = ObjectConfig::CtTimeout(CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(inet));
+        assert_eq!(l3proto(&timeout.echoed(Family::Bridge)), Some(inet));
+    }
+
+    /// #986: a helper declared without a family is met by whatever
+    /// families the kernel found it for; one declared with a family, only
+    /// by that family.
+    #[test]
+    fn a_ct_helper_is_compared_by_family_only_when_one_is_declared() {
+        let pptp = || CtHelperObject::new("pptp", 6);
+        // An IPv4-only helper in an inet table dumps `l3proto ip`.
+        let read_back = ObjectConfig::CtHelper(pptp().family(2));
+        assert!(ObjectConfig::CtHelper(pptp()).is_met_by(&read_back));
+        assert!(ObjectConfig::CtHelper(pptp().family(2)).is_met_by(&read_back));
+        assert!(!ObjectConfig::CtHelper(pptp().family(10)).is_met_by(&read_back));
+        // A declared family is not met by a helper for both.
+        assert!(!ObjectConfig::CtHelper(pptp().family(2)).is_met_by(&ObjectConfig::CtHelper(pptp())));
+        // Another helper or protocol is another helper.
+        assert!(!ObjectConfig::CtHelper(CtHelperObject::new("irc", 6)).is_met_by(&read_back));
+        assert!(!ObjectConfig::CtHelper(CtHelperObject::new("pptp", 17)).is_met_by(&read_back));
         // A byte limit keeps its burst of 0, a packet limit's is 5.
         let packets = LimitExpr::packets(10, LimitUnit::Second);
         let bytes = LimitExpr::bytes(crate::Bytes::new(1000), LimitUnit::Second);

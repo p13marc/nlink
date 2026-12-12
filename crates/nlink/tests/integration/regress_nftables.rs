@@ -768,3 +768,42 @@ async fn a_chain_recreate_says_what_holds_the_chain() -> nlink::Result<()> {
     assert!(listed.contains("comment \"two\""), "nothing was changed:\n{listed}");
     Ok(())
 }
+
+/// #986: a ct helper declared without an `l3proto` converges in every
+/// kind of table that takes one. The kernel dumps the families it found
+/// the helper for, not what it was sent: in a bridge table that is `inet`
+/// (sent as the table's own family), which read back as an `l3proto`
+/// nobody declared, so the helper was recreated on every apply. (A netdev
+/// table takes no ct helper on 6.12: `EPROTO`, for nft too.)
+#[tokio::test]
+async fn a_ct_helper_without_an_l3proto_converges_in_every_table() -> nlink::Result<()> {
+    use nlink::netlink::nftables::config::NftablesConfig;
+    use nlink::netlink::nftables::object::{CtHelperObject, ObjectConfig, ObjectState};
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack_ftp");
+    let ns = TestNamespace::new("rg-ncthelperl3")?;
+    let nft: Connection<Nftables> = Connection::new_in(ns.name())?;
+
+    let helper = || ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6));
+    let mut failures = Vec::new();
+    for family in [Family::Inet, Family::Ip, Family::Ip6, Family::Bridge] {
+        let config = NftablesConfig::new().table("h", family, |t| t.object("ftp-std", helper()));
+        let outcome = crate::common::converge::converges(&nft, &config, false).await;
+        if let Err(why) = outcome {
+            failures.push(format!("{family}: {why}"));
+        }
+        // And it reads back as it was declared, with no family.
+        let read = nft.list_objects_in("h", family).await?;
+        let state = read.first().map(|o| o.state.clone());
+        let want = ObjectState::CtHelper(CtHelperObject::new("ftp", 6));
+        if state.as_ref() != Some(&want) {
+            failures.push(format!("{family}: reads back as {state:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // nft lists them alike: an `l3proto` only where one was declared.
+    let listed = ns.exec("nft", &["list", "ruleset"])?;
+    assert_eq!(listed.matches("type \"ftp\" protocol tcp").count(), 4, "{listed}");
+    Ok(())
+}
