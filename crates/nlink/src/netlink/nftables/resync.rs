@@ -84,6 +84,13 @@ use crate::{Connection, Result};
 /// [`Error::dump_interrupted()`](crate::Error::dump_interrupted()), which the
 /// resync wrapper retries.
 ///
+/// A walk that fails because something it listed a moment earlier is gone
+/// (`ENOENT` for a table's sets, or a set's elements) is such a commit in
+/// between, and is taken again like any other. It used to be returned,
+/// which ended a resync stream whenever a table or an anonymous set was
+/// deleted during the walk (#982). "Not found" with the generation
+/// unmoved is still an error.
+///
 /// Used internally by the resync wrapper; exposed here so
 /// callers building bespoke ENOBUFS handling can reuse it.
 #[nlink_macros::send_futures]
@@ -91,9 +98,15 @@ pub async fn nftables_snapshot(conn: &Connection<Nftables>) -> Result<Vec<Nftabl
     const ATTEMPTS: usize = 5;
     for _ in 0..ATTEMPTS {
         let before = conn.generation().await?;
-        let out = walk_ruleset(conn).await?;
-        if conn.generation().await? == before {
-            return Ok(out);
+        let walked = walk_ruleset(conn).await;
+        let moved = conn.generation().await? != before;
+        match walked {
+            Ok(out) if !moved => return Ok(out),
+            // A snapshot of two rulesets, or a walk that asked the second
+            // for something only the first had.
+            Ok(_) => {}
+            Err(e) if moved && e.is_not_found() => {}
+            Err(e) => return Err(e),
         }
     }
     Err(crate::Error::dump_interrupted())

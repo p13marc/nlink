@@ -540,3 +540,63 @@ async fn a_log_expr_whose_options_do_not_go_together_is_refused() -> nlink::Resu
     );
     Ok(())
 }
+
+/// #982: a snapshot taken while another process creates and deletes tables
+/// does not fail on what disappeared under it. The walk lists a table's
+/// sets, then asks for each set's elements by name; a table or set deleted
+/// in between answered `ENOENT`, which the snapshot returned, and which
+/// ended a resync stream in the very situation resync is for. Only "the
+/// dump was interrupted", after several tries, is an answer here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_survives_tables_deleted_under_it() -> nlink::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let (ns, nft) = ruleset(
+        "rg-nftsnaprace",
+        "table ip keep {\n set s { type ipv4_addr; elements = { 10.0.0.1 } }\n}\n",
+    )?;
+
+    // Another connection churns: a table with a set and an anonymous set
+    // behind a rule, created and deleted, over and over.
+    let churn: Connection<Nftables> = Connection::new_in(ns.name())?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let churning = tokio::spawn(async move {
+        let set = Set::new("churn", "s").family(Family::Ip).key_type(SetKeyType::Ipv4Addr);
+        let mut rounds = 0u32;
+        while !stopped.load(Ordering::Relaxed) {
+            churn.add_table("churn", Family::Ip).await?;
+            churn.add_set(set.clone()).await?;
+            churn
+                .add_set_elements(&set, &[SetElement::ipv4(Ipv4Addr::new(10, 0, 0, 2))])
+                .await?;
+            churn.del_table("churn", Family::Ip).await?;
+            rounds += 1;
+        }
+        Ok::<u32, nlink::Error>(rounds)
+    });
+
+    let mut failures = Vec::new();
+    let mut interrupted = 0;
+    for _ in 0..400 {
+        match nlink::netlink::nftables::nftables_snapshot(&nft).await {
+            Ok(events) => assert!(!events.is_empty(), "the table that stays is in every snapshot"),
+            Err(e) if e.is_dump_interrupted() => interrupted += 1,
+            Err(e) => failures.push(e.to_string()),
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let rounds = churning.await.expect("the churn task ran")?;
+
+    assert!(rounds > 50, "the ruleset was churned under the snapshots ({rounds} rounds)");
+    failures.dedup();
+    assert!(
+        failures.is_empty(),
+        "a snapshot fails only as an interrupted dump ({interrupted} were): {} failed, like {:?}",
+        failures.len(),
+        failures.first()
+    );
+    Ok(())
+}
