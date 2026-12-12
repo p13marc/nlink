@@ -465,8 +465,11 @@ impl DynsetOp {
 /// @flood { ip saddr limit rate over 10/second }` continues only for an
 /// address over its own rate (#703). They must be stateful — counter,
 /// limit, quota, connlimit — and the set dynamic. A set that declares its
-/// own element statements gives them to every element instead; then give
-/// the dynset none, or the same ones, which the kernel does not echo.
+/// own element statements gives them to every element the dynset adds
+/// when the dynset names none. A dynset may name its own as well, of the
+/// same kinds in the same order (anything else is `EOPNOTSUPP`): its
+/// elements get those, and the kernel reads them back with the rule, so a
+/// declared one converges and a changed value is applied (#987).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DynsetExpr {

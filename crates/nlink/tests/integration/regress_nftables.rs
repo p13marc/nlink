@@ -807,3 +807,96 @@ async fn a_ct_helper_without_an_l3proto_converges_in_every_table() -> nlink::Res
     assert_eq!(listed.matches("type \"ftp\" protocol tcp").count(), 4, "{listed}");
     Ok(())
 }
+
+/// A table whose `out` chain adds every destination to `seen`. `set` are
+/// the statements the set gives each element, `rule` those the dynset
+/// names; `keyed` whether the rule is declared with a key.
+fn seen_table(
+    set: &[nlink::netlink::nftables::ElementStatement],
+    rule: &[nlink::netlink::nftables::ElementStatement],
+    keyed: bool,
+) -> nlink::netlink::nftables::config::NftablesConfig {
+    use nlink::netlink::nftables::config::NftablesConfig;
+    use nlink::netlink::nftables::types::PacketField;
+    use nlink::netlink::nftables::{DynsetExpr, DynsetOp, FilterHook, Register};
+    let (set, rule) = (set.to_vec(), rule.to_vec());
+    NftablesConfig::new().table("t", Family::Inet, move |t| {
+        let dynset = rule
+            .iter()
+            .cloned()
+            .fold(DynsetExpr::new(DynsetOp::Add, "seen", Register::R0), DynsetExpr::statement);
+        let t = t
+            .chain("out", |c| c.base(BaseChain::filter(FilterHook::Output, Priority::Filter)))
+            .set("seen", move |s| {
+                let s = s.key_type(SetKeyType::Ipv4Addr).dynamic().size(1024);
+                set.iter().cloned().fold(s, |s, statement| s.statement(statement))
+            });
+        if keyed {
+            t.rule_keyed("out", "seen", move |r| r.dynset(PacketField::Ip4Daddr, dynset))
+        } else {
+            t.rule("out", move |r| r.dynset(PacketField::Ip4Daddr, dynset))
+        }
+    })
+}
+
+/// #987 said a dynset that names the statements its set already gives
+/// every element never converges, because the kernel would not dump them.
+/// Read, not run: on 6.12 the kernel dumps a dynset's own statements
+/// whatever its set declares, and this holds. It is the test the issue
+/// asked for, on the shape no test had: a set with statements of its own
+/// and a dynset with some too, the same and then with another rate.
+#[tokio::test]
+async fn a_dynset_repeating_its_sets_statements_converges() -> nlink::Result<()> {
+    use nlink::netlink::nftables::{ElementStatement, LimitExpr, LimitUnit};
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_limit");
+    let counter = [ElementStatement::Counter];
+    let limit = |rate| [ElementStatement::Limit(LimitExpr::packets(rate, LimitUnit::Second))];
+    let mut failures = Vec::new();
+    for keyed in [true, false] {
+        let ns = TestNamespace::new("rg-nftdynsame")?;
+        crate::common::traffic::lo_up(&ns).await?;
+        let nft: Connection<Nftables> = Connection::new_in(ns.name())?;
+        // The set's alone, the same on both, and back.
+        let steps = [
+            seen_table(&counter, &[], keyed),
+            seen_table(&counter, &counter, keyed),
+            seen_table(&counter, &[], keyed),
+            seen_table(&counter, &counter, keyed),
+        ];
+        let wanted = ["add @seen { ip daddr }", "add @seen { ip daddr counter }"];
+        for (i, step) in steps.iter().enumerate() {
+            if let Err(why) = crate::common::converge::converges(&nft, step, false).await {
+                failures.push(format!("keyed={keyed} step {i}: {why}"));
+            }
+            let listed = ns.exec("nft", &["list", "chain", "inet", "t", "out"])?;
+            let want = wanted[i % 2];
+            if !listed.lines().any(|l| l.trim() == want || l.trim().starts_with(&format!("{want} comment"))) {
+                failures.push(format!("keyed={keyed} step {i}: nft lists\n{listed}"));
+            }
+        }
+        // The elements the rule adds count, once.
+        crate::common::traffic::send_udp(&ns, &["127.0.0.1:9"], 3);
+        let listed = ns.exec("nft", &["list", "set", "inet", "t", "seen"])?;
+        if !listed.contains("127.0.0.1 counter packets") || listed.contains("packets 0") {
+            failures.push(format!("keyed={keyed}: the element does not count:\n{listed}"));
+        }
+    }
+
+    // Statements of the set's kind with another value: the dynset's are
+    // read back as declared, so a changed rate is seen and applied.
+    let ns = TestNamespace::new("rg-nftdynrate")?;
+    let nft: Connection<Nftables> = Connection::new_in(ns.name())?;
+    for (i, rate) in [20, 30].into_iter().enumerate() {
+        let step = seen_table(&limit(10), &limit(rate), true);
+        if let Err(why) = crate::common::converge::converges(&nft, &step, false).await {
+            failures.push(format!("rate step {i}: {why}"));
+        }
+        let listed = ns.exec("nft", &["list", "chain", "inet", "t", "out"])?;
+        if !listed.contains(&format!("limit rate {rate}/second")) {
+            failures.push(format!("rate step {i}: nft lists\n{listed}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
