@@ -118,6 +118,11 @@ const XFRM_POLICY_FWD: u8 = 2;
 const XFRM_POLICY_ALLOW: u8 = 0;
 const XFRM_POLICY_BLOCK: u8 = 1;
 
+/// ESP in UDP, RFC 3948 (`linux/udp.h`). The other value,
+/// `UDP_ENCAP_ESPINUDP_NON_IKE` (1), is the pre-RFC draft's framing: the
+/// header marks it unused and the kernel refuses it for an SA.
+const UDP_ENCAP_ESPINUDP: u16 = 2;
+
 // Policy types (`XFRMA_POLICY_TYPE`, `struct xfrm_userpolicy_type`)
 const XFRM_POLICY_TYPE_MAIN: u8 = 0;
 const XFRM_POLICY_TYPE_SUB: u8 = 1;
@@ -1140,15 +1145,16 @@ impl XfrmSaBuilder {
         self.aead("rfc4106(gcm(aes))", key, icv_truncbits)
     }
 
-    /// Configure NAT-T UDP encapsulation. Picks the encap type
-    /// based on `dport` (4500 → IKE-compatible variant, anything
-    /// else → non-IKE).
+    /// Configure NAT-T UDP encapsulation (RFC 3948, `espinudp`): ESP in
+    /// UDP from `sport` to `dport`. Behind a NAT the peer's port is
+    /// whatever the NAT mapped it to, so `dport` is rarely 4500.
+    ///
+    /// Until 0.34 a `dport` other than 4500 chose the "non-IKE"
+    /// encapsulation of an early draft, which the kernel refuses
+    /// (`EINVAL`), so only an SA towards port 4500 installed (#971).
     pub fn nat_t_udp_encap(mut self, sport: u16, dport: u16) -> Self {
-        // UDP_ENCAP_ESPINUDP_NON_IKE = 1, UDP_ENCAP_ESPINUDP = 2
-        // (from include/uapi/linux/udp.h)
-        let encap_type: u16 = if dport == 4500 { 2 } else { 1 };
         self.encap = Some(XfrmEncapTmpl {
-            encap_type,
+            encap_type: UDP_ENCAP_ESPINUDP,
             encap_sport: sport.to_be(),
             encap_dport: dport.to_be(),
             _pad: 0,
@@ -3039,7 +3045,7 @@ mod tests {
             0x1000,
             IpsecProtocol::Esp,
         )
-        .nat_t_udp_encap(4500, 4500) // both 4500 → IKE-compatible
+        .nat_t_udp_encap(4500, 4500)
         .auth_hmac_sha256(&[0u8; 32])
         .encr_aes_cbc(&[0u8; 16]);
 
@@ -3052,7 +3058,25 @@ mod tests {
         // parser doesn't byte-swap them. Compare the wire form.
         assert_eq!(encap.encap_sport, 4500u16.to_be());
         assert_eq!(encap.encap_dport, 4500u16.to_be());
-        assert_eq!(encap.encap_type, 2, "dport=4500 → ESPINUDP (IKE)");
+        assert_eq!(encap.encap_type, UDP_ENCAP_ESPINUDP);
+    }
+
+    /// #971: the encapsulation is `espinudp` whatever the peer's port. A
+    /// port other than 4500 chose type 1, which the kernel refuses.
+    #[test]
+    fn nat_t_is_espinudp_to_any_peer_port() {
+        for dport in [4500, 54321, 1] {
+            let sa = XfrmSaBuilder::new(
+                "10.0.0.1".parse().unwrap(),
+                "10.0.0.2".parse().unwrap(),
+                0x1000,
+                IpsecProtocol::Esp,
+            )
+            .nat_t_udp_encap(4500, dport);
+            let frame = build_add_sa_frame(sa);
+            let encap = Connection::<Xfrm>::parse_sa_msg(&frame).and_then(|sa| sa.encap).expect("an encap");
+            assert_eq!((encap.encap_type, encap.encap_dport), (2, dport.to_be()), "dport {dport}");
+        }
     }
 
     /// A per-CPU SA's CPU goes out as XFRMA_SA_PCPU (35) and reads back

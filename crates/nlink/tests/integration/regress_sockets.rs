@@ -296,11 +296,21 @@ async fn nat_t_encapsulation_to_a_peer_port_other_than_4500_installs() -> nlink:
     let added = xfrm.add_sa(sa(0x300).nat_t_udp_encap(4500, 54321)).await;
 
     let states = ns.exec("ip", &["xfrm", "state"])?;
-    known_bug!(
-        971,
+    assert!(
         added.is_ok() && states.contains("encap type espinudp sport 4500 dport 54321"),
         "an SA with NAT-T towards port 54321 installs as espinudp (got {})",
         said(&added)
+    );
+    assert!(
+        states.contains("encap type espinudp sport 4500 dport 4500"),
+        "and the one towards port 4500 is unchanged: {states}"
+    );
+    // nlink reads the ports back as it sent them.
+    let key = sa(0x300).key();
+    let encap = xfrm.get_sa(key).await?.and_then(|sa| sa.encap).expect("the SA has an encap");
+    assert_eq!(
+        (u16::from_be(encap.encap_sport), u16::from_be(encap.encap_dport)),
+        (4500, 54321)
     );
     Ok(())
 }

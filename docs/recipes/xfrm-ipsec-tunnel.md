@@ -228,8 +228,9 @@ PMTUD; both are deployment decisions outside this recipe.
 
 If either peer is behind NAT, ESP-in-UDP encap is required.
 Configure via `XfrmSaBuilder::nat_t_udp_encap(sport, dport)`
-on both SAs. The builder picks the right encap_type based on
-`dport` (4500 → IKE-compatible, anything else → non-IKE).
+on both SAs. The encapsulation is `espinudp` (RFC 3948) whatever
+the ports: behind a NAT the peer's port is the one the NAT mapped
+it to, not 4500.
 
 ### Same-namespace dual install
 
