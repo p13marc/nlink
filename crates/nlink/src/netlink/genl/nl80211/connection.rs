@@ -400,7 +400,14 @@ impl Connection<Nl80211> {
     // Regulatory
     // =========================================================================
 
-    /// Get the current regulatory domain.
+    /// Get the current regulatory domain: the global one, as `iw reg get`
+    /// prints under `global`.
+    ///
+    /// A `doit`, answered with one message. It used to read on for an
+    /// `NLMSG_DONE` that only a dump ends with, so it returned a timeout
+    /// after 30 seconds on every call (#977). A dump is not what this
+    /// wants: it also lists each self-managed wiphy's own domain, and
+    /// their rules would have been merged into one.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_regulatory"))]
     pub async fn get_regulatory(&self) -> Result<RegulatoryDomain> {
         let family_id = self.state().family_id;
@@ -409,28 +416,13 @@ impl Connection<Nl80211> {
         let genl_hdr = GenlMsgHdr::new(NL80211_CMD_GET_REG, NL80211_GENL_VERSION);
         builder.append(&genl_hdr);
 
-        let seq = self.socket().next_seq();
-
-        let mut session = self.recv_session(seq).await?;
-        builder.set_seq(seq);
-        builder.set_pid(self.socket().pid());
-
-        let msg = builder.finish();
-        self.socket().send(&msg).await?;
-
-        let responses = self.collect_dump_responses(&mut session, seq).await?;
+        let reply = self.nl80211_get_one(builder).await?;
 
         let mut domain = RegulatoryDomain {
             country: String::new(),
             rules: Vec::new(),
         };
-
-        for payload in &responses {
-            if payload.len() < GENL_HDRLEN {
-                continue;
-            }
-            parse_regulatory(&payload[GENL_HDRLEN..], &mut domain);
-        }
+        parse_regulatory(reply.get(GENL_HDRLEN..).unwrap_or(&[]), &mut domain);
 
         Ok(domain)
     }
@@ -607,6 +599,10 @@ impl Connection<Nl80211> {
     }
 
     /// Get power save mode.
+    ///
+    /// A `doit`, answered with one message; the kernel has no dump for it.
+    /// Like [`get_regulatory`](Self::get_regulatory), this used to wait
+    /// for an `NLMSG_DONE` and time out (#977).
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_power_save"))]
     pub async fn get_power_save(&self, iface: &str) -> Result<PowerSaveState> {
         let ifindex = self.resolve_ifindex(iface).await?;
@@ -617,26 +613,12 @@ impl Connection<Nl80211> {
         builder.append(&genl_hdr);
         builder.append_attr_u32(NL80211_ATTR_IFINDEX, ifindex);
 
-        let seq = self.socket().next_seq();
+        let reply = self.nl80211_get_one(builder).await?;
 
-        let mut session = self.recv_session(seq).await?;
-        builder.set_seq(seq);
-        builder.set_pid(self.socket().pid());
-
-        let msg = builder.finish();
-        self.socket().send(&msg).await?;
-
-        let responses = self.collect_dump_responses(&mut session, seq).await?;
-
-        for payload in &responses {
-            if payload.len() < GENL_HDRLEN {
-                continue;
-            }
-            for (attr_type, attr_payload) in AttrIter::new(&payload[GENL_HDRLEN..]) {
-                if attr_type == NL80211_ATTR_PS_STATE && attr_payload.len() >= 4 {
-                    let val = u32::from_ne_bytes(attr_payload[..4].try_into().unwrap());
-                    return PowerSaveState::try_from(val);
-                }
+        for (attr_type, attr_payload) in AttrIter::new(reply.get(GENL_HDRLEN..).unwrap_or(&[])) {
+            if attr_type == NL80211_ATTR_PS_STATE && attr_payload.len() >= 4 {
+                let val = u32::from_ne_bytes(attr_payload[..4].try_into().unwrap());
+                return PowerSaveState::try_from(val);
             }
         }
 
@@ -833,6 +815,45 @@ impl Connection<Nl80211> {
     // =========================================================================
     // Internal helpers
     // =========================================================================
+
+    /// Send a `doit` that the kernel answers with one message, and return
+    /// that message's payload (the genl header and the attributes).
+    ///
+    /// The request carries `NLM_F_REQUEST` alone, so a success is the
+    /// reply and nothing after it: no ACK, and no `NLMSG_DONE`, which
+    /// ends a dump and never follows a `doit` (#977). A refusal is an
+    /// error message at the same sequence number.
+    async fn nl80211_get_one(&self, mut builder: MessageBuilder) -> Result<Vec<u8>> {
+        let seq = self.socket().next_seq();
+        let mut session = self.recv_session(seq).await?;
+        builder.set_seq(seq);
+        builder.set_pid(self.socket().pid());
+        self.socket().send(&builder.finish()).await?;
+
+        self.with_timeout(async {
+            loop {
+                let data: Vec<u8> = session.recv_with_timeout(self).await?;
+                for message in MessageIter::new(&data) {
+                    let (header, payload) = message?;
+                    if header.nlmsg_seq != seq {
+                        continue;
+                    }
+                    if header.is_error() {
+                        let err = NlMsgError::from_bytes(payload)?;
+                        if err.is_ack() {
+                            continue;
+                        }
+                        return Err(err.to_error(header.nlmsg_flags, payload));
+                    }
+                    if header.is_done() {
+                        return Err(Error::invalid_message("nl80211: the kernel ended the reply without a message"));
+                    }
+                    return Ok(payload.to_vec());
+                }
+            }
+        })
+        .await
+    }
 
     /// Send a GENL dump request (no filter).
     async fn nl80211_dump(&self, cmd: u8) -> Result<Vec<Vec<u8>>> {
@@ -2217,5 +2238,116 @@ mod tests {
             attrs(WiphyNetns::Pid(4242)),
             [(NL80211_ATTR_WIPHY, 3), (NL80211_ATTR_PID, 4242)]
         );
+    }
+}
+
+/// #977, without a radio: the two getters against a kernel's side of the
+/// exchange written by hand. Neither `mac80211_hwsim` nor a wireless
+/// device is available where the tests run.
+#[cfg(all(test, feature = "replay"))]
+mod single_reply_tests {
+    use super::*;
+    use crate::netlink::protocol::ProtocolState;
+    use crate::replay::{Fixture, Frame, Hook};
+
+    /// nl80211's family id in these recordings.
+    const FAMILY: u16 = 0x1c;
+
+    fn nla(ty: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+        out.extend_from_slice(&ty.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+
+    /// A netlink message: header, genl header (`cmd`, version 1), attributes.
+    fn message(kind: u16, flags: u16, seq: u32, cmd: u8, attrs: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&((16 + 4 + attrs.len()) as u32).to_ne_bytes());
+        out.extend_from_slice(&kind.to_ne_bytes());
+        out.extend_from_slice(&flags.to_ne_bytes());
+        out.extend_from_slice(&seq.to_ne_bytes());
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(&[cmd, 1, 0, 0]);
+        out.extend_from_slice(attrs);
+        out
+    }
+
+    fn connection(frames: Vec<Frame>) -> Connection<Nl80211> {
+        let socket = NetlinkSocket::new(Nl80211::PROTOCOL)
+            .expect("a netlink socket")
+            .with_hook(Hook::replay(&Fixture::new(frames)));
+        let state = Nl80211 {
+            family_id: FAMILY,
+            ..Default::default()
+        };
+        Connection::from_parts(socket, state).timeout(std::time::Duration::from_secs(2))
+    }
+
+    /// `NL80211_CMD_GET_REG` (31) goes out as a plain request
+    /// (`NLM_F_REQUEST`, 0x1) and its one reply is the domain: alpha2 in
+    /// attribute 33, the rules nested in 34, each rule's fields 1..=6.
+    #[tokio::test]
+    async fn get_regulatory_reads_the_one_reply_a_doit_gets() {
+        let u = |ty: u16, v: u32| nla(ty, &v.to_ne_bytes());
+        let rule = [u(1, 0), u(2, 2_402_000), u(3, 2_472_000), u(4, 40_000), u(5, 0), u(6, 2_000)].concat();
+        let reply = [nla(33, b"DE\0"), nla(34 | 0x8000, &nla(0x8000, &rule))].concat();
+        let conn = connection(vec![
+            Frame::Sent(message(FAMILY, 0x1, 1, 31, &[])),
+            Frame::Received(message(FAMILY, 0, 1, 31, &reply)),
+        ]);
+        let domain = conn.get_regulatory().await.expect("the reply is the answer; nothing follows it");
+        assert_eq!(domain.country, "DE");
+        assert_eq!(domain.rules.len(), 1);
+        let rule = &domain.rules[0];
+        assert_eq!(
+            (rule.start_freq_khz, rule.end_freq_khz, rule.max_bandwidth_khz, rule.max_eirp_mbm),
+            (2_402_000, 2_472_000, 40_000, 2_000)
+        );
+    }
+
+    /// `NL80211_CMD_GET_POWER_SAVE` (62), with the interface's index in
+    /// attribute 3, is answered by one message with `PS_STATE` (93). The
+    /// name is resolved first, by the `GET_INTERFACE` (5) dump.
+    #[tokio::test]
+    async fn get_power_save_reads_the_one_reply_a_doit_gets() {
+        let u = |ty: u16, v: u32| nla(ty, &v.to_ne_bytes());
+        let interface = [u(3, 4), nla(4, b"wlan0\0")].concat();
+        // NLMSG_DONE (3), multipart (0x2), with its 4-byte result.
+        let mut done = Vec::new();
+        done.extend_from_slice(&20u32.to_ne_bytes());
+        done.extend_from_slice(&3u16.to_ne_bytes());
+        done.extend_from_slice(&2u16.to_ne_bytes());
+        done.extend_from_slice(&1u32.to_ne_bytes());
+        done.extend_from_slice(&[0u8; 8]);
+        let conn = connection(vec![
+            // NLM_F_REQUEST | NLM_F_DUMP (0x301).
+            Frame::Sent(message(FAMILY, 0x301, 1, 5, &[])),
+            Frame::Received([message(FAMILY, 0x2, 1, 7, &interface), done].concat()),
+            Frame::Sent(message(FAMILY, 0x1, 2, 62, &u(3, 4))),
+            Frame::Received(message(FAMILY, 0, 2, 62, &u(93, 1))),
+        ]);
+        let state = conn.get_power_save("wlan0").await.expect("the reply is the answer; nothing follows it");
+        assert_eq!(state, PowerSaveState::Enabled);
+    }
+
+    /// A refusal is the error the kernel sent, not a timeout.
+    #[tokio::test]
+    async fn a_refused_get_is_the_kernels_error() {
+        // NLMSG_ERROR (2): errno -19, then the request's header.
+        let request = message(FAMILY, 0x1, 1, 31, &[]);
+        let mut error = Vec::new();
+        error.extend_from_slice(&((16 + 4 + 16) as u32).to_ne_bytes());
+        error.extend_from_slice(&2u16.to_ne_bytes());
+        error.extend_from_slice(&0u16.to_ne_bytes());
+        error.extend_from_slice(&1u32.to_ne_bytes());
+        error.extend_from_slice(&0u32.to_ne_bytes());
+        error.extend_from_slice(&(-19i32).to_ne_bytes());
+        error.extend_from_slice(&request[..16]);
+        let conn = connection(vec![Frame::Sent(request), Frame::Received(error)]);
+        let err = conn.get_regulatory().await.expect_err("the kernel refused");
+        assert!(err.is_no_device(), "{err}");
     }
 }

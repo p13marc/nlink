@@ -265,6 +265,12 @@ impl Connection<Devlink> {
     // =========================================================================
 
     /// Trigger recovery on a health reporter.
+    ///
+    /// The reporter is named by `DEVLINK_ATTR_HEALTH_REPORTER_NAME` beside
+    /// the device's handle. This used to put the name in a
+    /// `DEVLINK_ATTR_HEALTH_REPORTER` nest, which is the shape of a reply:
+    /// the kernel looks for the name at the top level, and found none
+    /// (#979).
     #[tracing::instrument(level = "debug", skip_all, fields(method = "health_reporter_recover"))]
     pub async fn health_reporter_recover(
         &self,
@@ -274,13 +280,14 @@ impl Connection<Devlink> {
     ) -> Result<()> {
         let mut builder =
             self.devlink_cmd_builder(DEVLINK_CMD_HEALTH_REPORTER_RECOVER, bus, device);
-        let nested = builder.nest_start(DEVLINK_ATTR_HEALTH_REPORTER | 0x8000);
         builder.append_attr_str(DEVLINK_ATTR_HEALTH_REPORTER_NAME, reporter);
-        builder.nest_end(nested);
         self.devlink_send_ack(builder).await
     }
 
     /// Configure a health reporter's settings.
+    ///
+    /// The name and the settings are attributes of the request itself,
+    /// not of a `DEVLINK_ATTR_HEALTH_REPORTER` nest (#979).
     #[tracing::instrument(level = "debug", skip_all, fields(method = "set_health_reporter"))]
     pub async fn set_health_reporter(
         &self,
@@ -292,7 +299,6 @@ impl Connection<Devlink> {
         graceful_period_ms: Option<u64>,
     ) -> Result<()> {
         let mut builder = self.devlink_cmd_builder(DEVLINK_CMD_HEALTH_REPORTER_SET, bus, device);
-        let nested = builder.nest_start(DEVLINK_ATTR_HEALTH_REPORTER | 0x8000);
         builder.append_attr_str(DEVLINK_ATTR_HEALTH_REPORTER_NAME, reporter);
         if let Some(v) = auto_recover {
             builder.append_attr(DEVLINK_ATTR_HEALTH_REPORTER_AUTO_RECOVER, &[u8::from(v)]);
@@ -306,7 +312,6 @@ impl Connection<Devlink> {
                 &ms.to_ne_bytes(),
             );
         }
-        builder.nest_end(nested);
         self.devlink_send_ack(builder).await
     }
 
@@ -461,6 +466,17 @@ impl Connection<Devlink> {
     // =========================================================================
 
     /// Set a device parameter.
+    ///
+    /// The request carries the name, the type, the configuration mode and
+    /// the value as four attributes beside the device's handle. A bool is
+    /// a flag: `DEVLINK_ATTR_PARAM_VALUE_DATA` with no payload for `true`,
+    /// and no such attribute for `false`.
+    ///
+    /// This used to put the mode and the value in a
+    /// `PARAM_VALUES_LIST` / `PARAM_VALUE` nest, the shape of a reply, and
+    /// a bool as one byte. The kernel reads the mode at the top level and
+    /// refuses a bool that has a payload, so no parameter could be set
+    /// (#979).
     #[tracing::instrument(level = "debug", skip_all, fields(method = "set_param"))]
     pub async fn set_param(
         &self,
@@ -473,14 +489,10 @@ impl Connection<Devlink> {
         let mut builder = self.devlink_cmd_builder(DEVLINK_CMD_PARAM_SET, bus, device);
         builder.append_attr_str(DEVLINK_ATTR_PARAM_NAME, name);
         builder.append_attr(DEVLINK_ATTR_PARAM_TYPE, &[data.type_id()]);
-
-        // Nested: PARAM_VALUE_CMODE + PARAM_VALUE_DATA
-        let value_list = builder.nest_start(DEVLINK_ATTR_PARAM_VALUES_LIST | 0x8000);
-        let value_entry = builder.nest_start(DEVLINK_ATTR_PARAM_VALUE | 0x8000);
         builder.append_attr(DEVLINK_ATTR_PARAM_VALUE_CMODE, &[cmode as u8]);
-        builder.append_attr(DEVLINK_ATTR_PARAM_VALUE_DATA, &data.to_bytes());
-        builder.nest_end(value_entry);
-        builder.nest_end(value_list);
+        if let Some(value) = data.to_bytes() {
+            builder.append_attr(DEVLINK_ATTR_PARAM_VALUE_DATA, &value);
+        }
 
         self.devlink_send_ack(builder).await
     }
@@ -1498,5 +1510,116 @@ mod read_parse_tests {
         assert_eq!(out[1].name, "kvd/linear");
         assert_eq!(out[1].size, 500);
         assert_eq!(out[1].occ, Some(123));
+    }
+}
+
+/// #979, without a device: the three requests against a replayed socket
+/// whose recording is written by hand, attribute numbers from
+/// `devlink.h`. There is no `netdevsim` where the tests run.
+#[cfg(all(test, feature = "replay"))]
+mod request_shape_tests {
+    use super::*;
+    use crate::netlink::protocol::ProtocolState;
+    use crate::replay::{Fixture, Frame, Hook};
+
+    /// devlink's family id in these recordings.
+    const FAMILY: u16 = 0x18;
+
+    fn nla(ty: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+        out.extend_from_slice(&ty.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+
+    /// A request for `netdevsim/netdevsim1`: `NLM_F_REQUEST | NLM_F_ACK`
+    /// (0x5), the genl header (`cmd`, version 1), the handle
+    /// (`BUS_NAME` 1, `DEV_NAME` 2), then `attrs`.
+    fn request(cmd: u8, attrs: &[Vec<u8>]) -> Vec<u8> {
+        let body = [vec![cmd, 1, 0, 0], nla(1, b"netdevsim\0"), nla(2, b"netdevsim1\0"), attrs.concat()].concat();
+        let mut out = Vec::new();
+        out.extend_from_slice(&((16 + body.len()) as u32).to_ne_bytes());
+        out.extend_from_slice(&FAMILY.to_ne_bytes());
+        out.extend_from_slice(&0x5u16.to_ne_bytes());
+        out.extend_from_slice(&1u32.to_ne_bytes());
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// The kernel's acknowledgement of `request`: `NLMSG_ERROR` (2) with
+    /// error 0 and the request's header.
+    fn ack(request: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&36u32.to_ne_bytes());
+        out.extend_from_slice(&2u16.to_ne_bytes());
+        out.extend_from_slice(&0u16.to_ne_bytes());
+        out.extend_from_slice(&1u32.to_ne_bytes());
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(&0i32.to_ne_bytes());
+        out.extend_from_slice(&request[..16]);
+        out
+    }
+
+    /// A connection that expects exactly `request` and acknowledges it.
+    fn expecting(request: Vec<u8>) -> Connection<Devlink> {
+        let frames = vec![Frame::Sent(request.clone()), Frame::Received(ack(&request))];
+        let socket = NetlinkSocket::new(Devlink::PROTOCOL)
+            .expect("a netlink socket")
+            .with_hook(Hook::replay(&Fixture::new(frames)));
+        let state = Devlink {
+            family_id: FAMILY,
+            ..Default::default()
+        };
+        Connection::from_parts(socket, state).timeout(std::time::Duration::from_secs(2))
+    }
+
+    /// `PARAM_SET` (39): name (81), type (83), cmode (87) and data (86),
+    /// all beside the handle.
+    #[tokio::test]
+    async fn set_param_sends_the_value_flat() {
+        let conn = expecting(request(
+            39,
+            &[nla(81, b"max_macs\0"), nla(83, &[3]), nla(87, &[1]), nla(86, &64u32.to_ne_bytes())],
+        ));
+        conn.set_param("netdevsim", "netdevsim1", "max_macs", ConfigMode::Driverinit, ParamData::U32(64))
+            .await
+            .expect("the request is the one the kernel reads");
+    }
+
+    /// A bool is a flag: the data attribute with no payload for `true`,
+    /// no data attribute for `false`. Its type is 6 (`NLA_FLAG`).
+    #[tokio::test]
+    async fn set_param_sends_a_bool_as_a_flag() {
+        let name = || nla(81, b"test1\0");
+        let on = expecting(request(39, &[name(), nla(83, &[6]), nla(87, &[0]), nla(86, &[])]));
+        on.set_param("netdevsim", "netdevsim1", "test1", ConfigMode::Runtime, ParamData::Bool(true))
+            .await
+            .expect("true is the flag, present and empty");
+        let off = expecting(request(39, &[name(), nla(83, &[6]), nla(87, &[0])]));
+        off.set_param("netdevsim", "netdevsim1", "test1", ConfigMode::Runtime, ParamData::Bool(false))
+            .await
+            .expect("false is the flag left out");
+    }
+
+    /// `HEALTH_REPORTER_RECOVER` (54) and `_SET` (53): the reporter's name
+    /// (115) and its settings (auto-recover 121, auto-dump 141, graceful
+    /// period 120) beside the handle.
+    #[tokio::test]
+    async fn health_reporter_requests_name_the_reporter_flat() {
+        let conn = expecting(request(54, &[nla(115, b"dummy\0")]));
+        conn.health_reporter_recover("netdevsim", "netdevsim1", "dummy")
+            .await
+            .expect("the request is the one the kernel reads");
+
+        let conn = expecting(request(
+            53,
+            &[nla(115, b"dummy\0"), nla(121, &[1]), nla(141, &[0]), nla(120, &5000u64.to_ne_bytes())],
+        ));
+        conn.set_health_reporter("netdevsim", "netdevsim1", "dummy", Some(true), Some(false), Some(5000))
+            .await
+            .expect("the request is the one the kernel reads");
     }
 }

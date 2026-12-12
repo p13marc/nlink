@@ -46,5 +46,6 @@ wireguard_echo::a_prefix_on_two_peers_is_refused	host root
 wireguard_echo::a_sub_second_keepalive_is_one_second	host root
 wireguard_echo::an_allowed_ip_edit_probes_for_per_prefix_removal	host root
 wireguard_echo::an_initial_only_endpoint_lets_a_peer_roam	host root
+wireguard_echo::an_ipv6_endpoint_with_flow_info_converges	host root
 wireguard_echo::every_wireguard_shape_converges	host root
 wireguard_echo::wg_quick_profile_converges	host root

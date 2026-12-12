@@ -31,6 +31,19 @@ use crate::{
     },
 };
 
+// The kernel→user message ids of the notifications that have an event
+// (`include/uapi/linux/ethtool_netlink.h`, `ETHTOOL_MSG_KERNEL_*`). Not
+// `EthtoolCmd`: that is the user→kernel enum, and the two number their
+// messages differently (#976). Named as the header names them, so the
+// UAPI audit reads them.
+const ETHTOOL_MSG_LINKINFO_NTF: u8 = 3;
+const ETHTOOL_MSG_LINKMODES_NTF: u8 = 5;
+const ETHTOOL_MSG_FEATURES_NTF: u8 = 13;
+const ETHTOOL_MSG_RINGS_NTF: u8 = 17;
+const ETHTOOL_MSG_CHANNELS_NTF: u8 = 19;
+const ETHTOOL_MSG_COALESCE_NTF: u8 = 21;
+const ETHTOOL_MSG_PAUSE_NTF: u8 = 23;
+
 impl AsyncProtocolInit for Ethtool {
     async fn resolve_async(socket: &NetlinkSocket) -> Result<Self> {
         let (family_id, mcast_groups) =
@@ -132,15 +145,15 @@ impl Connection<Ethtool> {
             return Ok(state);
         }
 
-        self.parse_link_state(&response[GENL_HDRLEN..], &mut state)?;
+        Self::parse_link_state(&response[GENL_HDRLEN..], &mut state)?;
         Ok(state)
     }
 
-    fn parse_link_state(&self, data: &[u8], state: &mut LinkState) -> Result<()> {
+    pub(crate) fn parse_link_state(data: &[u8], state: &mut LinkState) -> Result<()> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolLinkstateAttr::Header as u16 => {
-                    self.parse_header(payload, &mut state.ifname, &mut state.ifindex)?;
+                    Self::parse_header(payload, &mut state.ifname, &mut state.ifindex)?;
                 }
                 t if t == EthtoolLinkstateAttr::Link as u16 && !payload.is_empty() => {
                     state.link = Some(payload[0] != 0);
@@ -207,15 +220,15 @@ impl Connection<Ethtool> {
             return Ok(info);
         }
 
-        self.parse_link_info(&response[GENL_HDRLEN..], &mut info)?;
+        Self::parse_link_info(&response[GENL_HDRLEN..], &mut info)?;
         Ok(info)
     }
 
-    fn parse_link_info(&self, data: &[u8], info: &mut LinkInfo) -> Result<()> {
+    pub(crate) fn parse_link_info(data: &[u8], info: &mut LinkInfo) -> Result<()> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolLinkinfoAttr::Header as u16 => {
-                    self.parse_header(payload, &mut info.ifname, &mut info.ifindex)?;
+                    Self::parse_header(payload, &mut info.ifname, &mut info.ifindex)?;
                 }
                 t if t == EthtoolLinkinfoAttr::Port as u16 && !payload.is_empty() => {
                     info.port = Some(Port::from_u8(payload[0]));
@@ -284,7 +297,7 @@ impl Connection<Ethtool> {
             return Ok(modes);
         }
 
-        self.parse_link_modes(&response[GENL_HDRLEN..], &mut modes)?;
+        Self::parse_link_modes(&response[GENL_HDRLEN..], &mut modes)?;
         Ok(modes)
     }
 
@@ -338,11 +351,11 @@ impl Connection<Ethtool> {
         self.apply_link_modes(ifname, &builder).await
     }
 
-    fn parse_link_modes(&self, data: &[u8], modes: &mut LinkModes) -> Result<()> {
+    pub(crate) fn parse_link_modes(data: &[u8], modes: &mut LinkModes) -> Result<()> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolLinkmodesAttr::Header as u16 => {
-                    self.parse_header(payload, &mut modes.ifname, &mut modes.ifindex)?;
+                    Self::parse_header(payload, &mut modes.ifname, &mut modes.ifindex)?;
                 }
                 t if t == EthtoolLinkmodesAttr::Autoneg as u16 && !payload.is_empty() => {
                     modes.autoneg = payload[0] != 0;
@@ -478,7 +491,7 @@ impl Connection<Ethtool> {
             return Ok(features);
         }
 
-        self.parse_features(&response[GENL_HDRLEN..], &mut features)?;
+        Self::parse_features(&response[GENL_HDRLEN..], &mut features)?;
         Ok(features)
     }
 
@@ -637,11 +650,11 @@ impl Connection<Ethtool> {
         self.apply_features(ifname, &builder).await
     }
 
-    fn parse_features(&self, data: &[u8], features: &mut Features) -> Result<()> {
+    pub(crate) fn parse_features(data: &[u8], features: &mut Features) -> Result<()> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolFeaturesAttr::Header as u16 => {
-                    self.parse_header(payload, &mut features.ifname, &mut features.ifindex)?;
+                    Self::parse_header(payload, &mut features.ifname, &mut features.ifindex)?;
                 }
                 t if t == EthtoolFeaturesAttr::Hw as u16 => {
                     features.hw = EthtoolBitset::parse(payload)?;
@@ -727,7 +740,7 @@ impl Connection<Ethtool> {
             return Ok(rings);
         }
 
-        self.parse_rings(&response[GENL_HDRLEN..], &mut rings)?;
+        Self::parse_rings(&response[GENL_HDRLEN..], &mut rings)?;
         Ok(rings)
     }
 
@@ -790,7 +803,7 @@ impl Connection<Ethtool> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolTsinfoAttr::Header as u16 => {
-                    self.parse_header(payload, &mut info.ifname, &mut info.ifindex)?;
+                    Self::parse_header(payload, &mut info.ifname, &mut info.ifindex)?;
                 }
                 t if t == EthtoolTsinfoAttr::Timestamping as u16 => {
                     info.timestamping = EthtoolBitset::parse(payload)?;
@@ -870,11 +883,11 @@ impl Connection<Ethtool> {
         .await
     }
 
-    fn parse_rings(&self, data: &[u8], rings: &mut Rings) -> Result<()> {
+    pub(crate) fn parse_rings(data: &[u8], rings: &mut Rings) -> Result<()> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolRingsAttr::Header as u16 => {
-                    self.parse_header(payload, &mut rings.ifname, &mut rings.ifindex)?;
+                    Self::parse_header(payload, &mut rings.ifname, &mut rings.ifindex)?;
                 }
                 t if t == EthtoolRingsAttr::RxMax as u16 && payload.len() >= 4 => {
                     rings.rx_max = Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
@@ -981,7 +994,7 @@ impl Connection<Ethtool> {
             return Ok(channels);
         }
 
-        self.parse_channels(&response[GENL_HDRLEN..], &mut channels)?;
+        Self::parse_channels(&response[GENL_HDRLEN..], &mut channels)?;
         Ok(channels)
     }
 
@@ -1030,11 +1043,11 @@ impl Connection<Ethtool> {
         self.apply_channels(ifname, &builder).await
     }
 
-    fn parse_channels(&self, data: &[u8], channels: &mut Channels) -> Result<()> {
+    pub(crate) fn parse_channels(data: &[u8], channels: &mut Channels) -> Result<()> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolChannelsAttr::Header as u16 => {
-                    self.parse_header(payload, &mut channels.ifname, &mut channels.ifindex)?;
+                    Self::parse_header(payload, &mut channels.ifname, &mut channels.ifindex)?;
                 }
                 t if t == EthtoolChannelsAttr::RxMax as u16 && payload.len() >= 4 => {
                     channels.rx_max = Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
@@ -1132,7 +1145,7 @@ impl Connection<Ethtool> {
             return Ok(coalesce);
         }
 
-        self.parse_coalesce(&response[GENL_HDRLEN..], &mut coalesce)?;
+        Self::parse_coalesce(&response[GENL_HDRLEN..], &mut coalesce)?;
         Ok(coalesce)
     }
 
@@ -1183,11 +1196,11 @@ impl Connection<Ethtool> {
         self.apply_coalesce(ifname, &builder).await
     }
 
-    fn parse_coalesce(&self, data: &[u8], coalesce: &mut Coalesce) -> Result<()> {
+    pub(crate) fn parse_coalesce(data: &[u8], coalesce: &mut Coalesce) -> Result<()> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolCoalesceAttr::Header as u16 => {
-                    self.parse_header(payload, &mut coalesce.ifname, &mut coalesce.ifindex)?;
+                    Self::parse_header(payload, &mut coalesce.ifname, &mut coalesce.ifindex)?;
                 }
                 t if t == EthtoolCoalesceAttr::RxUsecs as u16 && payload.len() >= 4 => {
                     coalesce.rx_usecs = Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
@@ -1316,7 +1329,7 @@ impl Connection<Ethtool> {
             return Ok(pause);
         }
 
-        self.parse_pause(&response[GENL_HDRLEN..], &mut pause)?;
+        Self::parse_pause(&response[GENL_HDRLEN..], &mut pause)?;
         Ok(pause)
     }
 
@@ -1367,11 +1380,11 @@ impl Connection<Ethtool> {
         self.apply_pause(ifname, &builder).await
     }
 
-    fn parse_pause(&self, data: &[u8], pause: &mut Pause) -> Result<()> {
+    pub(crate) fn parse_pause(data: &[u8], pause: &mut Pause) -> Result<()> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolPauseAttr::Header as u16 => {
-                    self.parse_header(payload, &mut pause.ifname, &mut pause.ifindex)?;
+                    Self::parse_header(payload, &mut pause.ifname, &mut pause.ifindex)?;
                 }
                 t if t == EthtoolPauseAttr::Autoneg as u16 && !payload.is_empty() => {
                     pause.autoneg = Some(payload[0] != 0);
@@ -1509,7 +1522,7 @@ impl Connection<Ethtool> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolWolAttr::Header as u16 => {
-                    self.parse_header(payload, &mut wol.ifname, &mut wol.ifindex)?;
+                    Self::parse_header(payload, &mut wol.ifname, &mut wol.ifindex)?;
                 }
                 t if t == EthtoolWolAttr::Modes as u16 => {
                     let bitset = EthtoolBitset::parse(payload)?;
@@ -1608,7 +1621,7 @@ impl Connection<Ethtool> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolEeeAttr::Header as u16 => {
-                    self.parse_header(payload, &mut eee.ifname, &mut eee.ifindex)?;
+                    Self::parse_header(payload, &mut eee.ifname, &mut eee.ifindex)?;
                 }
                 t if t == EthtoolEeeAttr::ModesOurs as u16 => {
                     let bs = EthtoolBitset::parse(payload)?;
@@ -1669,7 +1682,7 @@ impl Connection<Ethtool> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolFecAttr::Header as u16 => {
-                    self.parse_header(payload, &mut fec.ifname, &mut fec.ifindex)?;
+                    Self::parse_header(payload, &mut fec.ifname, &mut fec.ifindex)?;
                 }
                 t if t == EthtoolFecAttr::Modes as u16 => {
                     let bs = EthtoolBitset::parse(payload)?;
@@ -1796,7 +1809,7 @@ impl Connection<Ethtool> {
         for (attr_type, payload) in AttrIter::new(&response[GENL_HDRLEN..]) {
             match attr_type {
                 t if t == EthtoolModuleEepromAttr::Header as u16 => {
-                    self.parse_header(payload, &mut out.ifname, &mut out.ifindex)?;
+                    Self::parse_header(payload, &mut out.ifname, &mut out.ifindex)?;
                 }
                 t if t == EthtoolModuleEepromAttr::Data as u16 => {
                     out.data = payload.to_vec();
@@ -1843,7 +1856,7 @@ impl Connection<Ethtool> {
         for (attr_type, payload) in AttrIter::new(&response[GENL_HDRLEN..]) {
             match attr_type {
                 t if t == EthtoolRssAttr::Header as u16 => {
-                    self.parse_header(payload, &mut rss.ifname, &mut rss.ifindex)?;
+                    Self::parse_header(payload, &mut rss.ifname, &mut rss.ifindex)?;
                 }
                 t if t == EthtoolRssAttr::Context as u16 && payload.len() >= 4 => {
                     rss.context = Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
@@ -1934,7 +1947,7 @@ impl Connection<Ethtool> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolStatsAttr::Header as u16 => {
-                    self.parse_header(payload, &mut stats.ifname, &mut stats.ifindex)?;
+                    Self::parse_header(payload, &mut stats.ifname, &mut stats.ifindex)?;
                 }
                 t if t == EthtoolStatsAttr::Grp as u16 => {
                     if let Some((group_id, group)) = parse_stats_group(payload) {
@@ -1957,9 +1970,91 @@ impl Connection<Ethtool> {
     // Helper Methods
     // =========================================================================
 
+    /// A notification from the `monitor` group, as an event.
+    ///
+    /// `cmd` is the kernel→user message id, `ETHTOOL_MSG_*_NTF`. These
+    /// were matched against [`EthtoolCmd`]'s `*Get` values, which are the
+    /// user→kernel ids of another enum: a features change (`FEATURES_NTF`,
+    /// 13) arrived as `Unknown { cmd: 13 }`, a link-info change (3, which
+    /// is also `LINKINFO_SET`) as nothing recognised, and a link-modes
+    /// change (5) likewise (#976).
+    ///
+    /// A notification carries what the matching GET reply carries, so each
+    /// is read by the parser of that reply: a `FeaturesChanged` has the
+    /// four bit sets, where it used to have the device's name alone.
+    /// `None` for one that does not parse; an id with no event of its own
+    /// is `Unknown`.
+    pub(crate) fn parse_notification(cmd: u8, attrs: &[u8]) -> Option<EthtoolEvent> {
+        // A body that does not parse is skipped, as for any event; said
+        // at debug level, so a drop can be seen.
+        fn skipped(cmd: u8, parsed: Result<()>) -> Option<()> {
+            parsed
+                .inspect_err(|e| tracing::debug!(cmd, error = %e, "ethtool: a notification that does not parse is skipped"))
+                .ok()
+        }
+        Some(match cmd {
+            ETHTOOL_MSG_LINKINFO_NTF => {
+                let mut info = LinkInfo::default();
+                skipped(cmd, Self::parse_link_info(attrs, &mut info))?;
+                EthtoolEvent::LinkInfoChanged {
+                    ifname: info.ifname.clone(),
+                    info,
+                }
+            }
+            ETHTOOL_MSG_LINKMODES_NTF => {
+                let mut modes = LinkModes::default();
+                skipped(cmd, Self::parse_link_modes(attrs, &mut modes))?;
+                EthtoolEvent::LinkModesChanged {
+                    ifname: modes.ifname.clone(),
+                    modes,
+                }
+            }
+            ETHTOOL_MSG_FEATURES_NTF => {
+                let mut features = Features::default();
+                skipped(cmd, Self::parse_features(attrs, &mut features))?;
+                EthtoolEvent::FeaturesChanged {
+                    ifname: features.ifname.clone(),
+                    features,
+                }
+            }
+            ETHTOOL_MSG_RINGS_NTF => {
+                let mut rings = Rings::default();
+                skipped(cmd, Self::parse_rings(attrs, &mut rings))?;
+                EthtoolEvent::RingsChanged {
+                    ifname: rings.ifname.clone(),
+                    rings,
+                }
+            }
+            ETHTOOL_MSG_CHANNELS_NTF => {
+                let mut channels = Channels::default();
+                skipped(cmd, Self::parse_channels(attrs, &mut channels))?;
+                EthtoolEvent::ChannelsChanged {
+                    ifname: channels.ifname.clone(),
+                    channels,
+                }
+            }
+            ETHTOOL_MSG_COALESCE_NTF => {
+                let mut coalesce = Coalesce::default();
+                skipped(cmd, Self::parse_coalesce(attrs, &mut coalesce))?;
+                EthtoolEvent::CoalesceChanged {
+                    ifname: coalesce.ifname.clone(),
+                    coalesce,
+                }
+            }
+            ETHTOOL_MSG_PAUSE_NTF => {
+                let mut pause = Pause::default();
+                skipped(cmd, Self::parse_pause(attrs, &mut pause))?;
+                EthtoolEvent::PauseChanged {
+                    ifname: pause.ifname.clone(),
+                    pause,
+                }
+            }
+            cmd => EthtoolEvent::Unknown { cmd },
+        })
+    }
+
     /// Parse the common header (interface name and index).
-    fn parse_header(
-        &self,
+    pub(crate) fn parse_header(
         data: &[u8],
         ifname: &mut Option<String>,
         ifindex: &mut Option<u32>,

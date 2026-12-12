@@ -304,9 +304,14 @@ impl From<std::net::SocketAddr> for MptcpAddress {
     }
 }
 
-/// Builder for subflow creation.
+/// Builder for subflow creation and destruction.
 ///
-/// Creates a new subflow on an existing MPTCP connection.
+/// Names a subflow of an existing MPTCP connection whose path manager is
+/// user space (`net.mptcp.pm_type = 1`). The kernel takes both addresses:
+/// a create needs the local address, with the id it is to have, and the
+/// remote address with its port; a destroy needs both addresses with both
+/// ports. `backup()` and `ifindex()` belong to the local address and are
+/// sent with a create only.
 ///
 /// # Example
 ///
@@ -415,7 +420,10 @@ impl MptcpSubflowBuilder {
 
 /// Builder for address announcement on a specific connection.
 ///
-/// Announces a local address to the peer on a specific MPTCP connection.
+/// Announces a local address to the peer on a specific MPTCP connection
+/// whose path manager is user space. The kernel takes the address only
+/// with an id other than 0; it is sent with the `signal` flag, which the
+/// kernel also requires.
 ///
 /// # Example
 ///

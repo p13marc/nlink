@@ -1125,6 +1125,24 @@ pub struct DeclaredWgPeer {
     pub endpoint_policy: EndpointPolicy,
 }
 
+/// Whether the kernel takes two endpoints for the same one: family,
+/// address, port, and for IPv6 the scope (`endpoint_eq` in the driver).
+///
+/// An IPv6 endpoint's flow info is not part of that. The kernel stores
+/// the one a peer was first given, dumps it back, never uses it, and does
+/// not replace an endpoint by one that differs in it alone. Comparing it
+/// made a declaration with a flow info differ from the read-back on every
+/// diff, when the read-back dropped it, and would make one unsettleable
+/// now that it is read (#1018).
+fn same_endpoint(a: &SocketAddr, b: &SocketAddr) -> bool {
+    match (a, b) {
+        (SocketAddr::V6(a), SocketAddr::V6(b)) => {
+            (a.ip(), a.port(), a.scope_id()) == (b.ip(), b.port(), b.scope_id())
+        }
+        _ => a == b,
+    }
+}
+
 /// How a declared peer's endpoint is kept to (#529).
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -1180,7 +1198,7 @@ impl DeclaredWgPeer {
         // A peer that may roam keeps the endpoint it moved to (#529).
         if let Some(ep) = self.endpoint
             && self.endpoint_policy == EndpointPolicy::Enforce
-            && current.endpoint != Some(ep)
+            && !current.endpoint.is_some_and(|now| same_endpoint(&now, &ep))
         {
             changes.endpoint_set = true;
         }

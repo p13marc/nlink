@@ -252,7 +252,7 @@ pub(crate) enum Hook {
 }
 
 impl Hook {
-    fn replay(fixture: &Fixture) -> Self {
+    pub(crate) fn replay(fixture: &Fixture) -> Self {
         Self::Replay(Replay {
             state: Mutex::new(ReplayState {
                 frames: fixture.frames.iter().cloned().collect(),

@@ -40,6 +40,11 @@ pub const DEVLINK_GENL_VERSION: u8 = 1;
 
 // Commands
 pub const DEVLINK_CMD_GET: u8 = 1;
+/// A device appeared, or changed: the notification's command. Never a
+/// request.
+pub const DEVLINK_CMD_NEW: u8 = 3;
+/// A device went away: the notification's command.
+pub const DEVLINK_CMD_DEL: u8 = 4;
 pub const DEVLINK_CMD_PORT_GET: u8 = 5;
 /// Set port attributes, including the `DEVLINK_ATTR_PORT_FUNCTION` nest.
 pub const DEVLINK_CMD_PORT_SET: u8 = 6;

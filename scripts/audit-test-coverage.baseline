@@ -227,10 +227,7 @@ crates/nlink/src/netlink/genl/macsec/connection.rs::update_rx_sa
 crates/nlink/src/netlink/genl/macsec/connection.rs::update_rx_sa_by_index
 crates/nlink/src/netlink/genl/macsec/connection.rs::update_tx_sa
 crates/nlink/src/netlink/genl/macsec/connection.rs::update_tx_sa_by_index
-crates/nlink/src/netlink/genl/mptcp/connection.rs::announce_addr
-crates/nlink/src/netlink/genl/mptcp/connection.rs::create_subflow
 crates/nlink/src/netlink/genl/mptcp/connection.rs::del_endpoint
-crates/nlink/src/netlink/genl/mptcp/connection.rs::destroy_subflow
 crates/nlink/src/netlink/genl/mptcp/connection.rs::flush_endpoints
 crates/nlink/src/netlink/genl/mptcp/connection.rs::get_limits
 crates/nlink/src/netlink/genl/mptcp/connection.rs::set_endpoint_flags

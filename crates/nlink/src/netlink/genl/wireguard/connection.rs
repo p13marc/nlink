@@ -697,7 +697,12 @@ fn parse_sockaddr(data: &[u8]) -> Option<SocketAddr> {
             } else {
                 0
             };
-            Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope_id)))
+            // The kernel keeps the `sockaddr_in6` it was given and dumps
+            // it whole, `sin6_flowinfo` included. This read it as 0, so a
+            // declared endpoint that had one never matched (#1018). Same
+            // byte order as the request writes it in.
+            let flowinfo = u32::from_ne_bytes([data[4], data[5], data[6], data[7]]);
+            Some(SocketAddr::V6(SocketAddrV6::new(ip, port, flowinfo, scope_id)))
         }
         _ => None,
     }
@@ -810,6 +815,23 @@ mod tests {
         let buf = make_attr(WgDeviceAttr::PrivateKey as u16, &payload);
         let device = parse_buf(&buf);
         assert_eq!(device.private_key, Some(key));
+    }
+
+    /// #1018: a `sockaddr_in6` as the kernel dumps it, written by hand:
+    /// family 10, port (big-endian), `sin6_flowinfo`, the address,
+    /// `sin6_scope_id`. The flow info was read as 0.
+    #[test]
+    fn an_ipv6_endpoint_is_read_with_its_flow_info_and_scope() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&10u16.to_ne_bytes());
+        raw.extend_from_slice(&51820u16.to_be_bytes());
+        raw.extend_from_slice(&0x0001_2345u32.to_ne_bytes());
+        raw.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
+        raw.extend_from_slice(&3u32.to_ne_bytes());
+        let want = SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7), 51820, 0x0001_2345, 3);
+        assert_eq!(parse_sockaddr(&raw), Some(SocketAddr::V6(want)));
+        // And the request writes the same bytes.
+        assert_eq!(sockaddr_to_bytes(&SocketAddr::V6(want)), raw);
     }
 
     #[test]

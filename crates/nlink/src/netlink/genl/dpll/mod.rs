@@ -76,7 +76,8 @@ pub mod types;
 pub use events::DpllEvent;
 pub use messages::{
     DpllDeviceGetRequest, DpllDeviceReply, DpllDeviceSetRequest, DpllPinGetRequest,
-    DpllPinParentDevice, DpllPinParentPin, DpllPinReply, DpllPinSetRequest,
+    DpllFrequencyRange, DpllPinParent, DpllPinParentDevice, DpllPinParentPin, DpllPinReply,
+    DpllPinSetRequest,
 };
 pub use types::{
     DpllAttr, DpllClockQualityLevel, DpllCmd, DpllFeatureState, DpllLockStatus,

@@ -443,3 +443,58 @@ async fn an_initial_only_endpoint_lets_a_peer_roam() -> nlink::Result<()> {
     assert!(changes.endpoint_set, "{enforce}");
     Ok(())
 }
+
+/// #1018: an IPv6 endpoint's flow info. The kernel keeps the whole
+/// `sockaddr_in6` a peer is first given and dumps it back. The read-back
+/// dropped the flow info and the diff compared it, so a declaration that
+/// had one differed from the kernel on every diff, and its peer was
+/// rewritten on every apply.
+#[tokio::test]
+async fn an_ipv6_endpoint_with_flow_info_converges() -> nlink::Result<()> {
+    use std::net::SocketAddrV6;
+
+    use nlink::netlink::Wireguard;
+    require_root!();
+    nlink::require_host_root!();
+    nlink::require_modules!("wireguard");
+
+    let endpoint = SocketAddr::V6(SocketAddrV6::new("2001:db8::7".parse().unwrap(), 51820, 0x0001_2345, 0));
+    let ns = TestNamespace::new("wg-flow")?;
+    let (route, wg) = (ns.connection()?, ns.connection_for_async::<Wireguard>().await?);
+    let config = WireguardConfig::new().device("wg0", |d| {
+        d.listen_port(51833).peer(peer_key(0xe3), |p| p.endpoint(endpoint))
+    });
+    config.ensure_devices(&route).await?;
+    let _ = config.apply(&wg).await?;
+
+    let again = config.diff(&wg).await?;
+    assert!(again.is_empty(), "nothing is left to change: {again}");
+    // What the kernel holds is what was declared, flow info included.
+    let device = wg.get_device_by_name("wg0").await?;
+    assert_eq!(device.peers[0].endpoint, Some(endpoint), "the endpoint as the kernel dumps it");
+
+    // The kernel takes two endpoints that differ in flow info alone for
+    // the same one (`endpoint_eq`) and keeps the one it has: sent the
+    // other, it changes nothing. So there is nothing to declare either.
+    let at = |flowinfo: u32, port: u16| {
+        let endpoint = SocketAddr::V6(SocketAddrV6::new("2001:db8::7".parse().unwrap(), port, flowinfo, 0));
+        WireguardConfig::new().device("wg0", move |d| {
+            d.listen_port(51833).peer(peer_key(0xe3), move |p| p.endpoint(endpoint))
+        })
+    };
+    wg.set_peer_by_name("wg0", peer_key(0xe3), |p: nlink::netlink::genl::wireguard::WgPeerBuilder| {
+        p.endpoint(SocketAddr::V6(SocketAddrV6::new("2001:db8::7".parse().unwrap(), 51820, 0, 0)))
+    })
+    .await?;
+    let kept = wg.get_device_by_name("wg0").await?.peers[0].endpoint;
+    assert_eq!(kept, Some(endpoint), "the kernel keeps the flow info it had");
+    assert!(at(0, 51820).diff(&wg).await?.is_empty(), "a flow info alone is not a change");
+
+    // A port is, and the new endpoint comes with the flow info it was sent with.
+    let moved = at(7, 51821);
+    assert!(!moved.diff(&wg).await?.is_empty(), "another port is another endpoint");
+    let _ = moved.apply(&wg).await?;
+    let again = moved.diff(&wg).await?;
+    assert!(again.is_empty(), "nothing is left to change: {again}");
+    Ok(())
+}

@@ -144,12 +144,14 @@ async fn run_show() -> nlink::Result<()> {
             Err(e) if e.is_permission_denied() => break,
             Err(e) => return Err(e),
         };
-        let parent_id = pin
-            .parent_device
-            .as_ref()
-            .map(|p| p.parent_id)
-            .unwrap_or(u32::MAX);
-        by_device.entry(parent_id).or_default().push(pin);
+        // A pin is listed under every device it is attached to.
+        if pin.parent_device.is_empty() {
+            by_device.entry(u32::MAX).or_default().push(pin);
+        } else {
+            for parent in &pin.parent_device {
+                by_device.entry(parent.parent_id).or_default().push(pin.clone());
+            }
+        }
     }
     if by_device.is_empty() {
         println!("  (no DPLL pins on this host)");
@@ -167,14 +169,21 @@ async fn run_show() -> nlink::Result<()> {
                 .or(pin.panel_label.as_deref())
                 .or(pin.package_label.as_deref())
                 .unwrap_or("?");
+            // Direction, state, priority and phase offset are per device.
+            let here = pin.on_device(parent_id);
             println!(
                 "    pin id={} label={:?} type={:?} direction={:?} state={:?} prio={:?}",
-                pin.id, label, pin.kind, pin.direction, pin.state, pin.prio,
+                pin.id,
+                label,
+                pin.kind,
+                here.and_then(|p| p.direction),
+                here.and_then(|p| p.state),
+                here.and_then(|p| p.prio),
             );
             if let Some(hz) = pin.frequency {
                 println!("      frequency:           {hz} Hz");
             }
-            if let Some(ns) = pin.phase_offset_ns() {
+            if let Some(ns) = here.and_then(|p| p.phase_offset_ns()) {
                 println!("      phase offset:        {ns} ns");
             }
             if let Some(hz) = pin.measured_frequency_hz() {

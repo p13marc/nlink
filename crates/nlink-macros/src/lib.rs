@@ -214,10 +214,13 @@ pub fn derive_genl_enum(input: TokenStream) -> TokenStream {
 ///   `None`, present-when-`Some`, `Some(parsed)` if the kernel
 ///   returns it.
 ///
-/// Unsupported types (`i32`, nested groups, `IpAddr`, `bool`)
-/// produce a compile-time error that points at the field.
-/// Nested-group support via `#[derive(NetlinkAttrs)]` ships in a
-/// later phase.
+/// - `Option<T>` with `nested`, `T: NetlinkAttrs` — one nested group.
+/// - `Vec<T>` with `nested`, `T: NetlinkAttrs` — the same nest once per
+///   element (a YNL `multi-attr` nest): parse pushes each occurrence,
+///   emit writes one nest per element.
+///
+/// Unsupported types (`IpAddr`, `bool`) produce a compile-time error
+/// that points at the field.
 ///
 /// # `from_bytes` semantics
 ///
