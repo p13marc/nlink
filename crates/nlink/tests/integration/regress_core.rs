@@ -327,3 +327,47 @@ fn a_time_too_large_to_hold_is_refused() {
         }
     );
 }
+
+/// #943: NFLOG delivers packets by unicast, with sequence number 0, to the
+/// socket that bound the group. A dispatcher connection hands them to its
+/// event stream as a plain one does.
+#[tokio::test]
+async fn nflog_delivers_on_a_dispatcher_connection() -> nlink::Result<()> {
+    use nlink::netlink::nftables::LogExpr;
+    use nlink::netlink::nftables::config::NftablesConfig;
+    use nlink::netlink::nftables::types::{BaseChain, Family, FilterHook, Priority};
+    use nlink::netlink::{Nflog, Nftables};
+    use std::net::SocketAddr;
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_log", "nfnetlink_log", "veth");
+
+    let pair = crate::common::topo::NsPair::new("rg-nflog", 97).await?;
+    let b = NftablesConfig::new().table("f", Family::Inet, |t| {
+        t.chain("in", |c| c.base(BaseChain::filter(FilterHook::Input, Priority::Filter)))
+            .rule_keyed("in", "log", |r| {
+                r.match_udp_dport(7991).expr(LogExpr::new().group(6).prefix("core: "))
+            })
+    });
+    let nft = pair.b.connection_for::<Nftables>()?;
+    b.diff(&nft).await?.apply(&nft).await?;
+
+    let nflog = pair.b.connection_for::<Nflog>()?.with_dispatcher();
+    nflog.bind_group(6, 0xffff).await?;
+    let mut packets = nflog.events().await;
+    let delivered =
+        crate::common::traffic::deliver_udp(&pair.a, &pair.b, SocketAddr::from((pair.b_addr, 7991)), 1);
+    assert_eq!(delivered, 1);
+
+    let packet = crate::common::events::expect_event(
+        &mut packets,
+        Duration::from_secs(5),
+        "the logged datagram, on a dispatcher connection",
+        |p: &nlink::netlink::nflog::NflogPacket| p.prefix.as_deref() == Some("core: "),
+    )
+    .await?;
+    assert_eq!(packet.group, 6);
+    // Requests still answer while the stream is open: what a dispatcher is
+    // for.
+    nflog.bind_group(7, 0xffff).await?;
+    Ok(())
+}

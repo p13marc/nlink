@@ -346,6 +346,8 @@ impl Dispatcher {
     ///   preserving the "see-everything-then-filter" `events()` semantics);
     /// - unicast with a registered seq → forward the whole buffer to that
     ///   request's channel;
+    /// - unicast with seq 0, which no request has → the event listeners
+    ///   (#943);
     /// - otherwise (unknown / late / post-cancel seq) → drop.
     pub(crate) fn route_buffer(&self, buf: Arc<Vec<u8>>, multicast: bool) {
         let Some((header, _)) = MessageIter::new(&buf).flatten().next() else {
@@ -367,6 +369,13 @@ impl Dispatcher {
             // between the driver's lookup and now (cancellation race);
             // the guard's Drop will clean up the map entry.
             let _ = tx.send(buf);
+        } else if seq == 0 {
+            // Unicast that answers no request: no request has seq 0. It
+            // is how the kernel delivers what a socket asked to be sent
+            // rather than subscribed to, an NFLOG group's packets for one,
+            // and it belongs to the event stream (#943).
+            drop(pending);
+            self.fan_out_events(buf);
         } else {
             tracing::trace!(seq, "dispatcher: dropping frame for unregistered seq");
         }
@@ -839,6 +848,29 @@ impl std::fmt::Debug for Dispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    /// #943: a unicast frame no request waits for goes to the event
+    /// listeners when it carries sequence number 0, which no request has:
+    /// that is how NFLOG delivers a packet. A late reply (any other seq)
+    /// is still dropped.
+    #[tokio::test]
+    async fn a_unicast_frame_with_seq_zero_reaches_the_event_listeners() {
+        let frame = |seq: u32| {
+            let mut header = crate::netlink::message::NlMsgHdr::new(0x0400, 0);
+            header.nlmsg_seq = seq;
+            Arc::new(zerocopy::IntoBytes::as_bytes(&header).to_vec())
+        };
+        let d = Dispatcher::new();
+        let mut events = d.subscribe_events();
+        d.route_buffer(frame(7), false);
+        assert!(events.rx.try_recv().is_err(), "a late reply is not an event");
+        d.route_buffer(frame(0), false);
+        assert!(
+            matches!(events.rx.try_recv(), Ok(EventFrame::Data(_))),
+            "a unicast frame with seq 0 is delivered"
+        );
+    }
 
     #[tokio::test]
     async fn dispatcher_starts_empty() {
