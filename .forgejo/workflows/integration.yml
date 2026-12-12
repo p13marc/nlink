@@ -141,7 +141,8 @@ jobs:
       # test that hangs is killed and named. A prebuilt binary.
       - uses: https://github.com/taiki-e/install-action@v2.87.7
         with:
-          tool: nextest@0.9
+          # Exact: its JUnit report feeds the skip ledger.
+          tool: nextest@0.9.143
       - name: Build with lab feature
         shell: bash
         run: cargo build -p nlink --features lab,sockdiag,namespace_watcher,process,serde,replay --tests
@@ -207,6 +208,6 @@ jobs:
       - name: Every skip is on record
         shell: bash
         run: python3 scripts/integration_report.py target/nextest/ci/junit.xml
-      - name: Library tests
-        shell: bash
-        run: cargo test -p nlink --lib
+      # No separate "Library tests" step: the nextest run above includes the
+      # library's unit tests, as root, with this lane's features, and the
+      # `test` job runs them with none.

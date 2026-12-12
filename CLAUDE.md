@@ -131,8 +131,11 @@ reports every failure where `cargo test` stopped at the first failing
 binary, and kills and names a test that hangs. There are **no retries**: a
 test that fails one run in three has been a race in the library every time
 (#771, #797, #870, #1023). A test must not depend on another test's
-process: no shared statics, no fixed namespace or file name (use
-`TestNamespace::new`, which adds the pid and a counter).
+process, or on being alone on the host: no shared statics, no fixed
+namespace or file name (`TestNamespace::new`, the tests' name for
+`LabNamespace`, adds the pid and a counter), and a test that watches
+`/run/netns` or lists namespaces looks for its own names and lets the
+rest pass, as `namespace_watcher.rs` does.
 
 For new tests that need root, gate with `nlink::require_root!()`
 (early-returns `Ok(())` when `euid != 0`). For the few operations the

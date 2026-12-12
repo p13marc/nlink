@@ -57,10 +57,14 @@ def reason(message):
 def read_junit(path):
     """(skips, known bugs, tests seen, totals) from nextest's JUnit report."""
     skips, known, seen = {}, [], set()
-    passed = failed = 0
+    passed = failed = ignored = 0
     for suite in ET.parse(path).getroot().iter("testsuite"):
         for case in suite.iter("testcase"):
             name = case.get("name")
+            if case.find("skipped") is not None:
+                # `#[ignore]`: it did not run, so it is neither.
+                ignored += 1
+                continue
             seen.add(name)
             if case.find("failure") is not None or case.find("error") is not None:
                 failed += 1
@@ -74,7 +78,7 @@ def read_junit(path):
                 bug = KNOWN.search(line)
                 if bug:
                     known.append((int(bug.group(1)), name, bug.group(2).strip()))
-    return skips, known, seen, (passed, failed, 0)
+    return skips, known, seen, (passed, failed, ignored)
 
 
 def read_report(path):
