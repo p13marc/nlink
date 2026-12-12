@@ -1363,16 +1363,18 @@ impl VlanAction {
             }
         }
 
+        // The id is its own optional word (`id <vid>`), so an operation
+        // can arrive here without one: tc and the kernel refuse that, and
+        // this used to panic (#964).
+        let need_id = |word: &str| {
+            vlan_id.ok_or_else(|| {
+                Error::invalid_message(format!("vlan: {word} requires `id <vid>`"))
+            })
+        };
         let mut act = match op {
             Some("pop") => Self::pop(),
-            Some("push") => {
-                let id = vlan_id.expect("push always sets vlan_id");
-                Self::push(id)
-            }
-            Some("modify") => {
-                let id = vlan_id.expect("modify always sets vlan_id");
-                Self::modify(id)
-            }
+            Some("push") => Self::push(need_id("push")?),
+            Some("modify") => Self::modify(need_id("modify")?),
             _ => {
                 return Err(Error::invalid_message(
                     "vlan: missing operation (pop, push <id>, or modify <id>)".to_string(),
@@ -7720,6 +7722,21 @@ mod tests {
     fn vlan_parse_params_id_out_of_range_errors() {
         let err = VlanAction::parse_params(&["push", "5000"]).unwrap_err();
         assert!(err.to_string().contains("out of range"));
+    }
+
+    /// #964: these three panicked at an `expect`.
+    #[test]
+    fn vlan_parse_params_push_or_modify_without_an_id_errors() {
+        for (line, word) in [
+            (&["push"][..], "push"),
+            (&["push", "priority", "3"], "push"),
+            (&["modify", "protocol", "802.1ad"], "modify"),
+        ] {
+            let err = VlanAction::parse_params(line).unwrap_err().to_string();
+            assert!(err.contains(&format!("vlan: {word} requires `id <vid>`")), "{line:?}: {err}");
+        }
+        // The id may come anywhere, as tc takes it.
+        VlanAction::parse_params(&["push", "priority", "3", "id", "100"]).unwrap();
     }
 
     #[test]

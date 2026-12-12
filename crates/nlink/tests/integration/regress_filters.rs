@@ -309,12 +309,13 @@ fn a_vlan_push_without_an_id_is_refused() {
             Err(_) => wrong.push(format!("`{}` panicked", words.join(" "))),
         }
     }
-    known_bug!(
-        964,
+    assert!(
         wrong.is_empty(),
         "every vlan line without an id is refused ({})",
         wrong.join(", ")
     );
+    let err = VlanAction::parse_params(&["push", "priority", "3"]).unwrap_err();
+    assert!(err.to_string().contains("vlan: push requires `id <vid>`"), "{err}");
 }
 
 /// #961: `flush_filters` removes the filters of every chain on its parent,
