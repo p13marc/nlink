@@ -1047,7 +1047,24 @@ impl<P: ProtocolState> Connection<P> {
             self.dispatcher.settle().await;
         } else {
             let mut read = 0u32;
-            while let Ok(Some(data)) = self.socket.try_recv_unicast() {
+            let mut overruns = 0u32;
+            loop {
+                let data = match self.socket.try_recv_unicast() {
+                    Ok(Some(data)) => data,
+                    Ok(None) => break,
+                    // A subscribed socket that fell behind says so once;
+                    // the dump's frames are still queued behind that.
+                    Err(e) if e.is_no_buffer_space() && overruns < 16 => {
+                        overruns += 1;
+                        continue;
+                    }
+                    // Not read out: the mark stays, and the next dump
+                    // tries again before it sends.
+                    Err(e) => {
+                        tracing::warn!(seq, error = %e, "could not read out an unfinished dump");
+                        return;
+                    }
+                };
                 if MessageIter::new(&data)
                     .flatten()
                     .any(|(header, _)| ends_dump(header, seq))

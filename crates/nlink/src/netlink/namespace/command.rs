@@ -299,8 +299,14 @@ impl NetnsCommand {
                             libc::dup2(devnull_raw, 1);
                             libc::dup2(devnull_raw, 2);
                             if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0 {
-                                // Before Linux 5.9: one by one.
-                                for fd in 3..4096 {
+                                // Before Linux 5.9: one by one, up to
+                                // the limit on open descriptors.
+                                let mut limit: libc::rlimit = std::mem::zeroed();
+                                let top = match libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) {
+                                    0 => limit.rlim_cur.min(1 << 20) as libc::c_int,
+                                    _ => 4096,
+                                };
+                                for fd in 3..top {
                                     libc::close(fd);
                                 }
                             }

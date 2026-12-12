@@ -657,7 +657,10 @@ impl Dispatcher {
         if driver.as_ref().is_none_or(|task| task.is_finished()) {
             if driver.is_some() {
                 tracing::debug!("dispatcher driver: ended, starting another");
-                // The new driver records its own, if it meets one.
+                // The new driver records its own, if it meets one. A
+                // request the old driver failed, which has not read the
+                // error yet, gets the generic one: keeping the old error
+                // would hand it to whoever fails next, for another reason.
                 *self.inner.fatal.lock().unwrap_or_else(|p| p.into_inner()) = None;
             }
             let dispatcher = self.clone();

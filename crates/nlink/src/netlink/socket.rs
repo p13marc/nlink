@@ -1692,7 +1692,14 @@ impl NetlinkSocket {
         if carry.frames.is_empty() {
             return None;
         }
-        Some(Ok(std::mem::take(&mut carry.frames)))
+        let frames = std::mem::take(&mut carry.frames);
+        drop(carry);
+        // Returned now, so recorded now: the call that read them recorded
+        // only what it returned.
+        for frame in &frames {
+            self.received(frame, false);
+        }
+        Some(Ok(frames))
     }
 
     /// The datagrams of one batched receive that can be returned now. One

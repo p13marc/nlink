@@ -177,6 +177,13 @@ async fn a_dump_issued_while_a_stream_is_alive_answers() -> nlink::Result<()> {
     }
     assert!(listed >= 300, "the stream lists every link ({listed})");
     assert!(!conn.get_addresses().await?.is_empty(), "lo has an address");
+    // The ended stream no longer holds the connection, so it must not read
+    // the socket either: polled again, beside a dump of the same type, it
+    // stays ended and takes none of that dump's links.
+    let (again, all) = tokio::join!(links.next(), conn.get_links());
+    assert!(again.is_none(), "a stream polled after its end stays ended");
+    assert!(all?.len() >= 300, "the dump beside it gets every link");
+    assert!(links.next().await.is_none());
 
     // With a dispatcher a dump still waits for the stream (the kernel runs
     // one per socket), and answers the same way; a request does not wait.
