@@ -1054,9 +1054,50 @@ impl Lowering {
                 Ok(())
             }
             Item::Expr(e) => {
+                self.raw_loads(e);
                 self.out.push(e.clone());
                 Ok(())
             }
+        }
+    }
+
+    /// The immediates a raw `redir` or `nat` expression's own values need
+    /// (#983). The expression names a register and carries the value
+    /// beside it, for the encoder's benefit only: pushed with
+    /// [`Rule::expr`](super::Rule::expr) and nothing ahead of it, it
+    /// redirected to whatever the rule's last match had left in the
+    /// register. A register the caller loaded just ahead is left alone.
+    fn raw_loads(&mut self, expr: &Expr) {
+        let loaded = |out: &[Expr], reg: Register| {
+            out.iter()
+                .rev()
+                .take_while(|e| matches!(e, Expr::Immediate { .. }))
+                .any(|e| matches!(e, Expr::Immediate { dreg, .. } if *dreg == reg))
+        };
+        // `redir` reads its port from the first register; `nat` reads its
+        // address there and its port from the second.
+        let port_bytes = |p: u16| p.to_be_bytes().to_vec();
+        let (first, second) = match expr {
+            Expr::Redirect(RedirExpr { port }) => (port.map(port_bytes), None),
+            Expr::Nat(nat) => {
+                let addr = match nat.addr {
+                    NatAddr::V4(a) => Some(a.octets().to_vec()),
+                    _ => None,
+                };
+                (addr, nat.port.map(port_bytes))
+            }
+            _ => return,
+        };
+        let had = (loaded(&self.out, Register::R0), loaded(&self.out, Register::R1));
+        if let Some(data) = first
+            && !had.0
+        {
+            self.immediate(Register::R0, data);
+        }
+        if let Some(data) = second
+            && !had.1
+        {
+            self.immediate(Register::R1, data);
         }
     }
 

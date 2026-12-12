@@ -8,7 +8,8 @@
 use std::net::Ipv4Addr;
 
 use nlink::netlink::nftables::{
-    Family, LogExpr, LogLevel, RedirExpr, Rule, Set, SetElement, SetKeyType,
+    BaseChain, Chain, Family, LogExpr, LogLevel, NatHook, Priority, RedirExpr, Rule, Set,
+    SetElement, SetKeyType,
 };
 use nlink::netlink::{Connection, Nftables};
 
@@ -102,14 +103,13 @@ async fn a_redirect_port_given_to_redir_expr_reaches_the_kernel() -> nlink::Resu
         "table ip t {\n chain pre { type nat hook prerouting priority -100; }\n}\n",
     )?;
 
-    let added = nft
-        .add_rule(
-            Rule::new("t", "pre")
-                .family(Family::Ip)
-                .match_tcp_dport(80)
-                .expr(RedirExpr::new().port(3128)),
-        )
-        .await;
+    nft.add_rule(
+        Rule::new("t", "pre")
+            .family(Family::Ip)
+            .match_tcp_dport(80)
+            .expr(RedirExpr::new().port(3128)),
+    )
+    .await?;
 
     let chain = ns.exec("nft", &["list", "chain", "ip", "t", "pre"])?;
     let rule = chain
@@ -117,11 +117,119 @@ async fn a_redirect_port_given_to_redir_expr_reaches_the_kernel() -> nlink::Resu
         .find(|l| l.contains("redirect"))
         .unwrap_or_default()
         .trim();
-    known_bug!(
-        983,
-        added.is_err() || rule.contains("redirect to :3128"),
-        "the rule redirects to port 3128, or is refused (add: {}; nft lists `{rule}`)",
-        said(&added)
+    assert!(
+        rule.contains("redirect to :3128"),
+        "the rule redirects to port 3128 (nft lists `{rule}`)"
+    );
+    Ok(())
+}
+
+/// #983, by traffic: with listeners on 80 and on 3128, a connection to
+/// port 80 reaches the one on 3128. A listing cannot show a redirect to
+/// "the register"; the rule above went to port 80 with no error.
+#[tokio::test]
+async fn a_raw_redirect_sends_the_connection_to_its_port() -> nlink::Result<()> {
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_chain_nat", "nft_redir", "veth");
+    let pair = crate::common::topo::NsPair::new("rg-nftredirtcp", 83).await?;
+    let nft: Connection<Nftables> = Connection::new_in(pair.b.name())?;
+    nft.add_table("t", Family::Ip).await?;
+    nft.add_chain(
+        Chain::new("t", "pre")?
+            .family(Family::Ip)
+            .base(BaseChain::nat(NatHook::Prerouting, Priority::DstNat)),
+    )
+    .await?;
+    nft.add_rule(
+        Rule::new("t", "pre")
+            .family(Family::Ip)
+            .match_tcp_dport(80)
+            .expr(RedirExpr::new().port(3128)),
+    )
+    .await?;
+
+    // Both listeners in `b`, then one connection from `a` to port 80.
+    let b_name = pair.b.name().to_string();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let accepted = std::thread::spawn(move || {
+        let _ns = nlink::netlink::namespace::enter(&b_name).expect("enter the receiving netns");
+        let listeners: Vec<(u16, TcpListener)> = [80u16, 3128]
+            .into_iter()
+            .map(|port| {
+                let l = TcpListener::bind(("0.0.0.0", port)).expect("bind a listener");
+                l.set_nonblocking(true).expect("a non-blocking listener");
+                (port, l)
+            })
+            .collect();
+        ready_tx.send(()).expect("signal the listeners are bound");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            for (port, l) in &listeners {
+                if l.accept().is_ok() {
+                    return Some(*port);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    });
+    ready_rx.recv().expect("the listener thread bound its sockets");
+    let target = SocketAddr::from((pair.b_addr, 80));
+    let connected = crate::common::traffic::in_ns(&pair.a, move || {
+        TcpStream::connect_timeout(&target, Duration::from_secs(3)).is_ok()
+    });
+    let port = accepted.join().expect("the listener thread panicked");
+
+    assert!(connected, "the connection to port 80 is accepted somewhere");
+    assert_eq!(port, Some(3128), "the listener on 3128 gets the connection to port 80");
+    Ok(())
+}
+
+/// #983: a raw `NatExpr`'s address and port reach the kernel, and a caller
+/// that loaded the registers itself is not loaded over.
+#[tokio::test]
+async fn a_raw_nat_expr_carries_its_address_and_port() -> nlink::Result<()> {
+    use nlink::netlink::nftables::{Expr, NatExpr, Register};
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_chain_nat", "nft_nat");
+    let (ns, nft) = ruleset(
+        "rg-nftrawnat",
+        "table ip t {\n chain pre { type nat hook prerouting priority -100; }\n}\n",
+    )?;
+    let dnat = || NatExpr::dnat(Family::Ip).addr(Ipv4Addr::new(10, 0, 0, 9)).port(8080);
+
+    nft.add_rule(
+        Rule::new("t", "pre")
+            .family(Family::Ip)
+            .match_tcp_dport(80)
+            .expr(Expr::Nat(dnat())),
+    )
+    .await?;
+    // The caller's own loads, of another address and port, stand.
+    nft.add_rule(
+        Rule::new("t", "pre")
+            .family(Family::Ip)
+            .match_tcp_dport(81)
+            .expr(Expr::Immediate {
+                dreg: Register::R0,
+                data: vec![10, 0, 0, 7],
+            })
+            .expr(Expr::Immediate {
+                dreg: Register::R1,
+                data: 9090u16.to_be_bytes().to_vec(),
+            })
+            .expr(Expr::Nat(dnat())),
+    )
+    .await?;
+
+    let chain = ns.exec("nft", &["list", "chain", "ip", "t", "pre"])?;
+    let rules: Vec<&str> = chain.lines().map(str::trim).filter(|l| l.contains("dnat")).collect();
+    assert_eq!(
+        rules,
+        ["tcp dport 80 dnat to 10.0.0.9:8080", "tcp dport 81 dnat to 10.0.0.7:9090"],
+        "{chain}"
     );
     Ok(())
 }

@@ -2004,11 +2004,13 @@ pub enum NatType {
 /// use)` state unrepresentable — a v6 NAT loads its 16-byte address into `R0`
 /// but has no `Ipv4Addr` to carry, which [`Reg`](Self::Reg) expresses directly.
 ///
-/// Invariant: any variant other than `None` means an [`Expr::Immediate`]
-/// loading the address into `R0` **must** precede this expr in the rule.
-/// Constructing this without the matching load makes the encoder reference an
-/// empty register (`EINVAL` from the kernel). The `Rule::{snat,dnat,snat_v6,
-/// dnat_v6}` builders maintain this for you.
+/// Any variant other than `None` means an [`Expr::Immediate`] loading the
+/// address into `R0` precedes this expr in the rule. For [`V4`](Self::V4)
+/// the rule writes that load itself when it is lowered, and one for the
+/// port into `R1`, unless the caller pushed its own just ahead (#983). For
+/// [`Reg`](Self::Reg) the load is the caller's: without it the expression
+/// reads whatever the register held. The `Rule::{snat,dnat,snat_v6,
+/// dnat_v6}` builders load both.
 ///
 /// [`Expr::Immediate`]: super::expr::Expr::Immediate
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

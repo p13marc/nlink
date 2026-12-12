@@ -1106,9 +1106,14 @@ impl From<MasqExpr> for Expr {
     }
 }
 
-/// `redirect`, optionally to a port. The port is loaded into `R0` by an
-/// `Immediate` that [`Rule::redirect`](super::types::Rule::redirect) pushes
-/// ahead of this expression.
+/// `redirect`, optionally to a port.
+///
+/// The expression reads its port from `R0`. A rule loads it there: an
+/// `Immediate` goes ahead of this expression when the rule is lowered,
+/// unless the caller pushed one for `R0` just before it. Until 0.34 a
+/// `RedirExpr` given to [`Rule::expr`](super::types::Rule::expr) was sent
+/// with no load at all, and redirected to whatever the last match had left
+/// in the register (#983).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RedirExpr {
@@ -1473,10 +1478,10 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
         }
         Expr::NatRegs(nat) => write_nat_regs(builder, nat),
         Expr::Nat(nat) => {
-            // NAT needs to load address/port into registers first via Immediate,
-            // then reference those registers in the nat expression.
-            // The caller should prepend Immediate expressions to load values.
-            // Here we write the nat expression itself.
+            // The address and port are loaded into R0 and R1 by Immediates
+            // ahead of this expression: the rule's lowering writes them
+            // (`Lowering::raw_loads` for a raw `NatExpr`, #983). Here we
+            // write the nat expression itself.
             builder.append_attr_str(NFTA_EXPR_NAME, "nat");
             let data = builder.nest_start(NFTA_EXPR_DATA | 0x8000);
             builder.append_attr_u32_be(NFTA_NAT_TYPE, nat.nat_type as u32);
@@ -1512,8 +1517,8 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
             builder.append_attr_str(NFTA_EXPR_NAME, "redir");
             if port.is_some() {
                 // The port value itself is loaded into R0 by an Immediate that
-                // `Rule::redirect` pushes ahead of this expression — same shape
-                // as the Nat arm above. All we do here is point at that
+                // the rule's lowering writes ahead of this expression — same
+                // shape as the Nat arm above. All we do here is point at that
                 // register.
                 //
                 // This used to emit NFTA_NAT_REG_PROTO_MIN (= 5), an attribute
