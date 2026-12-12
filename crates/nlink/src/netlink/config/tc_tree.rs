@@ -1474,8 +1474,11 @@ pub(crate) async fn read_live(
             Err(e) => return Err(e),
         }
     }
-    filters.sort_by_key(|f| (f.parent(), f.priority(), f.protocol(), f.handle()));
-    filters.dedup_by_key(|f| (f.parent(), f.priority(), f.protocol(), f.handle()));
+    // The chain is part of a filter's name: a flower's first handle is 1
+    // in every chain, and without the chain here one of two such filters
+    // was dropped as the other's duplicate (#959).
+    filters.sort_by_key(|f| (f.parent(), f.priority(), f.protocol(), f.chain(), f.handle()));
+    filters.dedup_by_key(|f| (f.parent(), f.priority(), f.protocol(), f.chain(), f.handle()));
     Ok(TcLive { classes, filters })
 }
 

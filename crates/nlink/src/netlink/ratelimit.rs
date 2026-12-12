@@ -74,7 +74,7 @@ use super::{
     tc_recipe_internals::{
         DEFAULT_CLASS_MINOR, DEFAULT_LEAF_MAJOR, LiveTree, dump_live_tree, flower_classid,
         flower_matches, fq_codel_target_matches, htb_class_matches, htb_class_rates_match,
-        recipe_owns_root, root_conflict,
+        other_recipes_leaves, recipe_owns_root, root_conflict,
     },
 };
 
@@ -673,23 +673,27 @@ impl RateLimiter {
         if let Some(link) = conn.get_link_by_name(&self.dev).await? {
             let ifindex = link.ifindex();
             if let Some(hook) = live_ingress_hook(&conn.get_qdiscs_by_index(ifindex).await?) {
-                if let Some(ifb) = &ifb {
-                    for (protocol, priority) in
-                        redirects_to(conn, ifindex, hook, ifb.ifindex()).await?
-                    {
-                        gone_is_ok(
-                            conn.del_filter_by_index(ifindex, hook, protocol, priority)
-                                .await,
-                        )?;
-                    }
+                // The redirects to this limiter's IFB, and one left behind
+                // by an IFB that was deleted outside nlink.
+                let redirects =
+                    redirects_to(conn, ifindex, hook, ifb.as_ref().map(|l| l.ifindex())).await?;
+                for (protocol, priority) in &redirects {
+                    gone_is_ok(
+                        conn.del_filter_by_index(ifindex, hook, *protocol, *priority)
+                            .await,
+                    )?;
                 }
                 let empty = conn
                     .get_filters_by_parent_index(ifindex, hook)
                     .await?
                     .is_empty();
+                // The `ingress` qdisc goes only if this limiter used it: a
+                // limiter that shaped egress alone made none, and deleted
+                // any empty one it found (#959).
+                let used = ifb.is_some() || !redirects.is_empty();
                 // `del_ingress`: the kernel itself refuses if a clsact
                 // took the slot since the dump (#515).
-                if hook == TcHandle::INGRESS && empty {
+                if hook == TcHandle::INGRESS && empty && used {
                     gone_is_ok(conn.del_ingress_by_index(ifindex).await)?;
                 }
             }
@@ -855,7 +859,7 @@ impl RateLimiter {
                 TcHandle::INGRESS
             }
         };
-        for (protocol, priority) in redirects_to(conn, ifindex, hook, ifb).await? {
+        for (protocol, priority) in redirects_to(conn, ifindex, hook, Some(ifb)).await? {
             conn.del_filter_by_index(ifindex, hook, protocol, priority)
                 .await?;
         }
@@ -981,19 +985,44 @@ fn gone_is_ok(result: Result<()>) -> Result<()> {
     }
 }
 
+/// Whether `filter` is a limiter's redirect whose IFB is gone: the
+/// matchall at the redirect's priority, sending to no device. Deleting the
+/// IFB outside nlink leaves it there, and a new redirect at its priority
+/// is then `EEXIST` (#959).
+fn dead_redirect(filter: &TcMessage) -> bool {
+    use super::types::tc::action::mirred::TCA_EGRESS_REDIR;
+    filter.kind() == Some("matchall")
+        && filter.priority() == INGRESS_REDIRECT_PRIORITY.as_u16()
+        && mirred_targets(filter) == [(TCA_EGRESS_REDIR, 0)]
+}
+
+/// `filter` with the address key `with_key` adds, unless the prefix is 0.
+/// A `/0` matches every address, and the kernel does not dump a flower key
+/// whose mask is all zero, so a filter that carried one never compared
+/// equal to itself and was replaced on every reconcile (#959).
+fn any_or(
+    filter: super::filter::FlowerFilter,
+    prefix: u8,
+    with_key: impl FnOnce(super::filter::FlowerFilter) -> super::filter::FlowerFilter,
+) -> super::filter::FlowerFilter {
+    if prefix == 0 { filter } else { with_key(filter) }
+}
+
 /// The `(protocol, priority)` of every filter at `hook` on `ifindex` that
-/// redirects to `ifb_ifindex`, whatever its shape.
+/// redirects to `ifb_ifindex`, whatever its shape, and of a limiter's
+/// redirect to a device that is gone.
 async fn redirects_to(
     conn: &Connection<Route>,
     ifindex: u32,
     hook: TcHandle,
-    ifb_ifindex: u32,
+    ifb_ifindex: Option<u32>,
 ) -> Result<Vec<(EthProto, FilterPriority)>> {
     let mut out: Vec<(EthProto, FilterPriority)> = Vec::new();
     for f in conn.get_filters_by_parent_index(ifindex, hook).await? {
-        let to_ifb = mirred_targets(&f)
-            .iter()
-            .any(|(_, target)| *target == ifb_ifindex);
+        let to_ifb = dead_redirect(&f)
+            || ifb_ifindex.is_some_and(|ifb| {
+                mirred_targets(&f).iter().any(|(_, target)| *target == ifb)
+            });
         if to_ifb && !out.contains(&(f.protocol(), f.priority())) {
             out.push((f.protocol(), f.priority()));
         }
@@ -1056,6 +1085,13 @@ async fn ifb_redirect_state(
     let mut correct = false;
     for f in &filters {
         let targets = mirred_targets(f);
+        if dead_redirect(f) {
+            // In the way of the new one, and no use to anyone.
+            if !wrong.contains(&(f.protocol(), f.priority())) {
+                wrong.push((f.protocol(), f.priority()));
+            }
+            continue;
+        }
         if !targets.iter().any(|(_, target)| *target == ifb_ifindex) {
             continue;
         }
@@ -1545,8 +1581,11 @@ impl PerHostLimiter {
             }
             Some(q) => {
                 // Another root, or another default class: HTB cannot
-                // change either in place (#491).
-                if let Some(conflict) = root_conflict(q, &tree, root_handle, default_minor) {
+                // change either in place (#491). Or a `PerPeerImpairer`'s
+                // tree, which has this root and netem leaves (#959).
+                let conflict = root_conflict(q, &tree, root_handle, default_minor)
+                    .or_else(|| other_recipes_leaves(&tree, root_handle, "netem"));
+                if let Some(conflict) = conflict {
                     if opts.fallback_to_apply {
                         if opts.dry_run {
                             report.changes_made += 1;
@@ -2168,12 +2207,12 @@ fn rule_filters(
                 IpAddr::V4(addr) => vec![(
                     ETH_P_IP,
                     priority,
-                    base().priority(priority).dst_ipv4(*addr, prefix).build(),
+                    any_or(base().priority(priority), prefix, |f| f.dst_ipv4(*addr, prefix)).build(),
                 )],
                 IpAddr::V6(addr) => vec![(
                     ETH_P_IPV6,
                     priority,
-                    base().priority(priority).dst_ipv6(*addr, prefix).build(),
+                    any_or(base().priority(priority), prefix, |f| f.dst_ipv6(*addr, prefix)).build(),
                 )],
             }
         }
@@ -2187,12 +2226,12 @@ fn rule_filters(
                 IpAddr::V4(addr) => vec![(
                     ETH_P_IP,
                     priority,
-                    base().priority(priority).src_ipv4(*addr, prefix).build(),
+                    any_or(base().priority(priority), prefix, |f| f.src_ipv4(*addr, prefix)).build(),
                 )],
                 IpAddr::V6(addr) => vec![(
                     ETH_P_IPV6,
                     priority,
-                    base().priority(priority).src_ipv6(*addr, prefix).build(),
+                    any_or(base().priority(priority), prefix, |f| f.src_ipv6(*addr, prefix)).build(),
                 )],
             }
         }

@@ -354,17 +354,55 @@ pub(crate) fn tbf_bucket_round_trip_framed(rate_bytes_per_sec: u64, bytes: u32, 
 /// [`tbf_bucket_round_trip_framed`] (#806). Framing makes the dumped bytes
 /// the framed size, so the overhead comes off and ATM cells go back to
 /// their payload; the largest such byte count is taken, near the estimate.
+///
+/// Without framing the dumped bytes are not their own answer either: they
+/// are a tick count's worth, rounded down, and sent again they round down
+/// to the tick before. The undo of a TBF shrank its burst by a tick each
+/// time (#959). The byte count nearest above the dump is taken.
 pub(crate) fn tbf_bucket_declared(rate_bytes_per_sec: u64, dumped: u32, framing: Framing) -> u32 {
-    if framing == UNFRAMED || rate_bytes_per_sec == 0 {
+    if rate_bytes_per_sec == 0 {
         return dumped;
+    }
+    let reads_as_dumped =
+        |b: &u32| tbf_bucket_round_trip_framed(rate_bytes_per_sec, *b, framing) == dumped;
+    let window = tick_window(rate_bytes_per_sec);
+    if framing == UNFRAMED {
+        return (dumped..=dumped.saturating_add(window))
+            .find(reads_as_dumped)
+            .unwrap_or(dumped);
     }
     let (overhead, _, linklayer) = framing;
     let payload = if linklayer == LinkLayer::Atm { dumped / 53 * 48 } else { dumped };
     let estimate = payload.saturating_sub(u32::from(overhead));
-    (estimate.saturating_sub(256)..=estimate.saturating_add(256))
+    (estimate.saturating_sub(window)..=estimate.saturating_add(window))
         .rev()
-        .find(|b| tbf_bucket_round_trip_framed(rate_bytes_per_sec, *b, framing) == dumped)
+        .find(reads_as_dumped)
         .unwrap_or(estimate)
+}
+
+/// The mtu to send for one a TBF with no peak rate dumps as `dumped`, so
+/// that it reads as `dumped` again (#959). Without a peak rate the kernel
+/// keeps the tick count sent in `qopt.mtu`, and the dump is that count's
+/// bytes, rounded down: the same shrinking round trip as a bucket's, in
+/// iproute2's arithmetic and not the kernel's.
+pub(crate) fn tbf_mtu_declared(rate_bytes_per_sec: u64, dumped: u32) -> u32 {
+    if rate_bytes_per_sec == 0 {
+        return dumped;
+    }
+    (dumped..=dumped.saturating_add(tick_window(rate_bytes_per_sec)))
+        .find(|b| {
+            tc_calc_xmitsize(rate_bytes_per_sec, tc_calc_xmittime(rate_bytes_per_sec, *b)) == dumped
+        })
+        .unwrap_or(dumped)
+}
+
+/// How far from a dumped byte count the count that was sent can be: two
+/// psched ticks' bytes at this rate, and no less than the 256 the framed
+/// search always used. Capped, so a rate no device has cannot make the
+/// search long.
+fn tick_window(rate_bytes_per_sec: u64) -> u32 {
+    let per_tick = (rate_bytes_per_sec >> (30 - PSCHED_SHIFT)).min(1 << 15) as u32;
+    (2 * per_tick + 2).max(256)
 }
 
 /// [`Psched::calc_rtable`] against the running kernel's clock.

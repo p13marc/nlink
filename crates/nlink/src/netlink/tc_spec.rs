@@ -174,7 +174,11 @@ impl QdiscSpec {
         if live.handle().as_raw() == 0 {
             return Some(Self::KernelDefault);
         }
-        let us = |v: u32| Duration::from_micros(u64::from(v));
+        // A codel time is echoed rounded down to its ticks: what to send
+        // for it is the time that rounds to the same (#959).
+        let us = |v: u32| {
+            Duration::from_micros(u64::from(crate::netlink::tc_recipe_internals::codel_declared_us(v)))
+        };
         Some(match (live.kind()?, live.options()) {
             ("ingress", _) => Self::Ingress,
             ("clsact", _) => Self::Clsact,
@@ -205,7 +209,11 @@ impl QdiscSpec {
                 let framing @ (overhead, mpu, linklayer) = tbf_framing(live)?;
                 // The dumped buckets are framed sizes; what to send for them
                 // is not, unless there is no framing (#806).
-                let mtu = if o.peakrate != 0 { psched::tbf_bucket_declared(o.peakrate, o.mtu, framing) } else { o.mtu };
+                let mtu = if o.peakrate != 0 {
+                    psched::tbf_bucket_declared(o.peakrate, o.mtu, framing)
+                } else {
+                    psched::tbf_mtu_declared(o.rate, o.mtu)
+                };
                 Self::Tbf(TbfConfig {
                     rate: Rate::bytes_per_sec(o.rate),
                     peakrate: (o.peakrate != 0).then(|| Rate::bytes_per_sec(o.peakrate)),
@@ -324,10 +332,13 @@ impl QdiscSpec {
                 // A limit, quantum, divisor, flow count or depth of 0
                 // leaves the kernel its default, so is not compared; the
                 // perturbation period and head drop always are, 0 and off
-                // being the kernel's. As `sfq_change()` has it, the depth is
-                // capped at 127, the limit at `maxdepth * maxflows`, and a
-                // limit caps the flows in turn (#806).
+                // being the kernel's. As `sfq_change()` has it, the flows
+                // are capped at the divisor, the depth at 127, the limit at
+                // `maxdepth * maxflows`, and a limit caps the flows in turn
+                // (#806).
                 let flows = if cfg.flows == 0 { SFQ_DEFAULT_FLOWS } else { cfg.flows.min(SFQ_MAX_FLOWS) };
+                // A divisor caps the flows as well (#959).
+                let flows = if cfg.divisor == 0 { flows } else { flows.min(cfg.divisor) };
                 let depth = if cfg.depth == 0 { SFQ_MAX_DEPTH } else { cfg.depth.min(SFQ_MAX_DEPTH) };
                 let limit = cfg.limit.as_u32().min(depth * flows);
                 let live_flows = if cfg.limit == crate::util::Packets::ZERO { flows } else { flows.min(limit) };
@@ -688,5 +699,79 @@ mod tests {
         assert!(QdiscSpec::KernelDefault.validate().is_ok());
         let mut b = MessageBuilder::new(0, 0);
         assert!(QdiscSpec::KernelDefault.write_options(&mut b).is_err());
+    }
+
+    /// #959: a netem's distribution table is part of its JSON. It was left
+    /// out with no error, so a declaration that went through a file came
+    /// back with the jitter drawn uniformly.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_netem_distribution_table_survives_json() {
+        use crate::netlink::tc::NetemDistribution;
+        let table = NetemDistribution::from_table(vec![-3, -1, 0, 1, 3]).unwrap();
+        let spec = QdiscSpec::from(
+            NetemConfig::new()
+                .delay(Duration::from_millis(10))
+                .jitter(Duration::from_millis(2))
+                .distribution(table.clone()),
+        );
+
+        let json = serde_json::to_string(&spec).unwrap();
+        let back: QdiscSpec = serde_json::from_str(&json).unwrap();
+
+        let QdiscSpec::Netem(netem) = back else { panic!("a netem: {json}") };
+        assert_eq!(netem.distribution, Some(table), "{json}");
+        // One the kernel would refuse is refused here.
+        let empty = r#"{"netem":{"delay":"10ms","jitter":"2ms","distribution":[]}}"#;
+        assert!(serde_json::from_str::<QdiscSpec>(empty).is_err());
+    }
+
+    /// #959: the spec read back from a live qdisc matches that qdisc, as
+    /// `from_live` says. An fq_codel's times and a TBF's buckets come back
+    /// rounded down to the kernel's ticks, and the rounded value sent again
+    /// rounds down once more: every undo shrank them by a tick.
+    #[test]
+    fn a_spec_read_back_matches_the_qdisc_it_came_from() {
+        use crate::netlink::types::tc::qdisc::fq_codel::{
+            TCA_FQ_CODEL_CE_THRESHOLD, TCA_FQ_CODEL_INTERVAL, TCA_FQ_CODEL_TARGET,
+        };
+        let at_1 = |kind: &str, options: Vec<u8>| {
+            let mut m = live(kind, Some(options));
+            m.header.tcm_handle = TcHandle::major_only(1).as_raw();
+            m
+        };
+        use crate::netlink::tc_recipe_internals::codel_round_trip_us;
+        use crate::netlink::types::tc::qdisc::fq_codel::{
+            TCA_FQ_CODEL_ECN, TCA_FQ_CODEL_FLOWS, TCA_FQ_CODEL_LIMIT, TCA_FQ_CODEL_QUANTUM,
+        };
+        let mut wrong: Vec<String> = Vec::new();
+        // Times as codel echoes them: 20 ms comes back as 19999 µs.
+        for us in [20_000, 100_000, 3_000, 5_000, 1, 1_000_000, 123_457] {
+            let echoed = codel_round_trip_us(us);
+            let mut opts = attr_u32(TCA_FQ_CODEL_TARGET, echoed);
+            opts.extend(attr_u32(TCA_FQ_CODEL_INTERVAL, echoed));
+            opts.extend(attr_u32(TCA_FQ_CODEL_CE_THRESHOLD, echoed));
+            opts.extend(attr_u32(TCA_FQ_CODEL_LIMIT, 10_240));
+            opts.extend(attr_u32(TCA_FQ_CODEL_FLOWS, 1_024));
+            opts.extend(attr_u32(TCA_FQ_CODEL_QUANTUM, 1_514));
+            opts.extend(attr_u32(TCA_FQ_CODEL_ECN, 1));
+            let echo = at_1("fq_codel", opts);
+            let spec = QdiscSpec::from_live(&echo).expect("an fq_codel");
+            if !spec.matches(&echo) {
+                wrong.push(format!("fq_codel {echoed} µs read back as {spec:?}"));
+            }
+        }
+        // Rates where a tick is not a whole number of bytes: 300 mbit,
+        // 10 gbit, 1 mbit, 30 gbit.
+        for rate in [37_500_000, 1_250_000_000, 125_000, 3_750_000_000u32] {
+            for (buffer, mtu) in [(409, 18), (26, 26), (1_000_003, 7), (5, 3)] {
+                let echo = at_1("tbf", kernel_tbf_echo(rate, 65_536, buffer, mtu));
+                let spec = QdiscSpec::from_live(&echo).expect("a tbf");
+                if !spec.matches(&echo) {
+                    wrong.push(format!("tbf {rate} B/s, {buffer}/{mtu} ticks read back as {spec:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} did not match:\n{}", wrong.len(), wrong.join("\n"));
     }
 }

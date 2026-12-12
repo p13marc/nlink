@@ -3469,6 +3469,9 @@ async fn skbmod_and_ife_values_install_as_tcs() -> Result<()> {
 /// (device, kind, line) for the qdisc sweeps: `mq0` has four TX queues, for
 /// the kinds that want a multiqueue device.
 const QDISC_ROWS: &[(&str, &str, &str)] = &[
+    // No limit: the device's txqueuelen, times its MTU for bfifo (#959).
+    ("dummy0", "pfifo", ""),
+    ("dummy0", "bfifo", ""),
     ("dummy0", "pfifo", "limit 100"),
     ("dummy0", "bfifo", "limit 10000"),
     ("dummy0", "bfifo", "limit 10kb"),

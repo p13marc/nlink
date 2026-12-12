@@ -13,12 +13,14 @@ use nlink::netlink::Connection;
 use nlink::netlink::Route;
 use nlink::netlink::config::NetworkConfig;
 use nlink::netlink::filter::{FwFilter, MatchallFilter, U32Filter};
+use nlink::netlink::impair::PerPeerImpairer;
+use nlink::netlink::ratelimit::{PerHostLimiter, RateLimiter};
 use nlink::netlink::tc::{
     CakeConfig, ClsactConfig, DrrClassConfig, DrrConfig, EtfConfig, EtsConfig, FqPieConfig,
     HhfConfig, HtbClassConfig, HtbQdiscConfig, IngressConfig, NetemConfig, NetemSlot, QdiscConfig,
     QfqClassConfig, TbfConfig,
 };
-use nlink::{Bytes, EthProto, FilterPriority, Rate, TcHandle};
+use nlink::{Bytes, EthProto, FilterPriority, Packets, Rate, TcHandle};
 
 use crate::common::TestNamespace;
 use crate::common::converge::{
@@ -736,5 +738,254 @@ async fn a_cake_fwmark_is_read_in_the_base_tc_reads_it_in() -> nlink::Result<()>
         by_nlink == by_tc,
         "`cake fwmark 16` is tc's mask (tc {by_tc:?}, nlink {by_nlink:?})"
     );
+    Ok(())
+}
+
+/// #959: an sfq whose divisor is below its flows converges. `sfq_change`
+/// caps the flows at the divisor, and the comparison expected the
+/// declared count back, so the qdisc was replaced on every apply.
+#[tokio::test]
+async fn an_sfq_whose_divisor_caps_its_flows_converges() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_sfq");
+    let sfq = |flows: u32, divisor: u32, limit: u32| {
+        NetworkConfig::new()
+            .link("d1", |l| l.dummy().up())
+            .qdisc("d1", |q| q.sfq().flows(flows).divisor(divisor).limit(Packets::new(limit)))
+    };
+    assert_converges(
+        "rg-sfqdiv",
+        vec![
+            case("flows 512 divisor 128", vec![sfq(512, 128, 0)]),
+            case("flows 512 divisor 128 limit 20000", vec![sfq(512, 128, 20000)]),
+            case("flows 100 divisor 1024", vec![sfq(100, 1024, 0)]),
+        ],
+    )
+    .await
+}
+
+/// #959: removing a rate limiter that only shaped egress leaves an
+/// `ingress` qdisc alone. `remove` deleted any empty one, whoever made it.
+#[tokio::test]
+async fn removing_an_egress_limiter_leaves_an_ingress_qdisc_alone() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "sch_fq_codel", "sch_ingress");
+    let (ns, conn) = two_dummies("rg-rlingress")?;
+    ns.exec("tc", &["qdisc", "add", "dev", "d1", "ingress"])?;
+    let limiter = RateLimiter::new("d1").egress(Rate::mbit(1));
+    limiter.apply(&conn).await?;
+
+    limiter.remove(&conn).await?;
+
+    let shown = tc_show(&ns, "qdisc", "d1");
+    assert!(
+        shown.contains("qdisc ingress ffff:") && !shown.contains("qdisc htb"),
+        "the limiter's HTB is gone and the ingress qdisc it did not make is not: {shown}"
+    );
+    Ok(())
+}
+
+/// #959: a rate limiter whose IFB was deleted outside nlink applies and
+/// reconciles again. The redirect to the dead device stayed at the
+/// limiter's priority and was not recognised, so the new one was `EEXIST`.
+#[tokio::test]
+async fn a_rate_limiter_whose_ifb_was_deleted_applies_again() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!(
+        "dummy", "sch_htb", "sch_fq_codel", "sch_ingress", "ifb", "act_mirred", "cls_matchall"
+    );
+    let (ns, conn) = two_dummies("rg-rlifb")?;
+    let limiter = RateLimiter::new("d1").ingress(Rate::mbit(1));
+    limiter.apply(&conn).await?;
+    let ifb = || -> Option<String> {
+        let links = ns.exec("ip", &["-o", "link", "show", "type", "ifb"]).ok()?;
+        Some(links.split_whitespace().nth(1)?.trim_end_matches(':').to_string())
+    };
+    let redirects = || {
+        ns.exec("tc", &["filter", "show", "dev", "d1", "ingress"])
+            .map(|f| f.matches(" matchall chain 0 handle ").count())
+            .unwrap_or(0)
+    };
+    for step in ["apply", "reconcile"] {
+        let name = ifb().expect("the limiter's IFB exists");
+        ns.exec("ip", &["link", "del", &name])?;
+        let again = if step == "apply" {
+            limiter.apply(&conn).await
+        } else {
+            limiter.reconcile(&conn).await.map(|_| ())
+        };
+        let shown = ns.exec("tc", &["filter", "show", "dev", "d1", "ingress"])?;
+        assert!(
+            again.is_ok() && ifb().is_some() && redirects() == 1 && !shown.contains("to device *"),
+            "{step} after the IFB was deleted puts it and its one redirect back (got {}, {} redirects): {shown}",
+            said(&again),
+            redirects()
+        );
+    }
+    Ok(())
+}
+
+
+/// #959: two live filters that differ only by their chain are two filters.
+/// The live read dropped duplicates by parent, priority, protocol and
+/// handle, and a flower's first handle is 1 in every chain, so one of the
+/// two was never seen: a tree that owns the qdisc's filters removed only
+/// the other.
+#[tokio::test]
+async fn live_filters_that_differ_only_by_chain_are_both_seen() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "cls_flower", "cls_matchall");
+    let ns = TestNamespace::new("rg-chains")?;
+    let conn = ns.connection()?;
+    let tree = htb_base().tc("d0", |t| {
+        t.class(h(1, 0), h(1, 0x10), HtbClassConfig::new(Rate::mbit(1)))
+            .filter(
+                h(1, 0),
+                FilterPriority::new(5),
+                EthProto::IP,
+                MatchallFilter::new().classid(h(1, 0x10)),
+            )
+    });
+    assert!(tree.apply(&conn).await?.is_success(), "the tree applies");
+    for (chain, ip) in [("0", "10.0.0.1"), ("1", "10.0.0.2")] {
+        ns.exec(
+            "tc",
+            &[
+                "filter", "add", "dev", "d0", "parent", "1:", "chain", chain, "prio", "1",
+                "protocol", "ip", "flower", "dst_ip", ip, "classid", "1:10",
+            ],
+        )?;
+    }
+    let flowers = || {
+        ns.exec("tc", &["filter", "show", "dev", "d0", "parent", "1:"])
+            .map(|f| f.matches("dst_ip").count())
+            .unwrap_or(usize::MAX)
+    };
+    assert_eq!(flowers(), 2, "tc installed one flower in each chain");
+
+    let again = tree.apply(&conn).await?;
+
+    assert!(
+        again.is_success() && flowers() == 0,
+        "one apply removes both undeclared flowers ({} left)",
+        flowers()
+    );
+    assert!(tree.diff(&conn).await?.is_empty(), "and the diff is empty");
+    Ok(())
+}
+
+/// #959: a `PerHostLimiter` and a `PerPeerImpairer` build the same root, an
+/// HTB `1:` with default class `0xffff`, and each one's `reconcile` took
+/// the other's tree for its own and rewrote it. `remove` tells them apart
+/// by their leaves (fq_codel, netem); `reconcile` does now.
+#[tokio::test]
+async fn a_recipe_does_not_reconcile_the_other_recipes_tree() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "sch_fq_codel", "cls_flower", "sch_netem");
+    let (ns, conn) = two_dummies("rg-recipes")?;
+    let peer = Ipv4Addr::new(10, 0, 0, 1);
+    let impairer = PerPeerImpairer::new("d0")
+        .impair_dst_ip(peer.into(), NetemConfig::new().delay(Duration::from_millis(5)));
+    let limiter = PerHostLimiter::new("d1", Rate::mbit(10)).limit_ip(peer.into(), Rate::mbit(1));
+    impairer.apply(&conn).await?;
+    limiter.apply(&conn).await?;
+    let before = (tc_show(&ns, "qdisc", "d0"), tc_show(&ns, "qdisc", "d1"));
+
+    let limited = PerHostLimiter::new("d0", Rate::mbit(10))
+        .limit_ip(peer.into(), Rate::mbit(1))
+        .reconcile(&conn)
+        .await;
+    let impaired = PerPeerImpairer::new("d1")
+        .impair_dst_ip(peer.into(), NetemConfig::new().delay(Duration::from_millis(5)))
+        .reconcile(&conn)
+        .await;
+
+    let after = (tc_show(&ns, "qdisc", "d0"), tc_show(&ns, "qdisc", "d1"));
+    assert!(
+        limited.is_err() && impaired.is_err() && before == after,
+        "each reconcile refuses the other's tree and leaves it as it was (limiter over an \
+         impairer's: {}; impairer over a limiter's: {}; qdiscs unchanged: {})",
+        said(&limited),
+        said(&impaired),
+        before == after
+    );
+    // Its own tree is still its own.
+    assert_eq!(impairer.reconcile(&conn).await?.changes_made, 0);
+    assert_eq!(limiter.reconcile(&conn).await?.changes_made, 0);
+    Ok(())
+}
+
+/// #959: a `/0` subnet rule converges. A flower key with an all-zero mask
+/// is not dumped back, so the rule's filter never matched what the kernel
+/// reported and was deleted and added on every reconcile.
+#[tokio::test]
+async fn a_recipe_rule_for_every_address_converges() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "sch_fq_codel", "cls_flower", "sch_netem");
+    let (_ns, conn) = two_dummies("rg-slash0")?;
+    let limiter = PerHostLimiter::new("d0", Rate::mbit(10))
+        .limit_subnet("0.0.0.0/0", Rate::mbit(1))?
+        .limit_src_subnet("::/0", Rate::mbit(2))?;
+    let impairer = PerPeerImpairer::new("d1")
+        .impair_dst_subnet("0.0.0.0/0", NetemConfig::new().delay(Duration::from_millis(5)))?
+        .impair_src_subnet("::/0", NetemConfig::new().delay(Duration::from_millis(7)))?;
+    limiter.apply(&conn).await?;
+    impairer.apply(&conn).await?;
+
+    let limited = limiter.reconcile(&conn).await?;
+    let impaired = impairer.reconcile(&conn).await?;
+
+    assert!(
+        limited.changes_made == 0 && impaired.changes_made == 0,
+        "a reconcile after the apply changes nothing (limiter {}, impairer {})",
+        limited.changes_made,
+        impaired.changes_made
+    );
+    Ok(())
+}
+
+/// #959: an undo puts a replaced qdisc back as it was, however often. The
+/// kernel reports an fq_codel's times and a TBF's buckets rounded down to
+/// its ticks, and the undo sent the rounded values, which round down once
+/// more: 20 ms came back as 19998 µs, then 19997.
+#[tokio::test]
+async fn an_undo_puts_a_qdiscs_times_and_buckets_back_exactly() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_fq_codel", "sch_tbf", "sch_prio");
+    let (ns, conn) = two_dummies("rg-undo-ticks")?;
+    ns.exec(
+        "tc",
+        &[
+            "qdisc", "add", "dev", "d0", "root", "handle", "1:", "fq_codel", "target", "20ms",
+            "interval", "100ms", "ce_threshold", "3ms",
+        ],
+    )?;
+    ns.exec(
+        "tc",
+        &[
+            "qdisc", "add", "dev", "d1", "root", "handle", "1:", "tbf", "rate", "300mbit",
+            "burst", "32kb", "limit", "64kb", "mtu", "2kb",
+        ],
+    )?;
+    let installed = (root_options(&ns, "d0"), root_options(&ns, "d1"));
+    let other = NetworkConfig::new()
+        .qdisc("d0", |q| q.prio().bands(4))
+        .qdisc("d1", |q| q.prio().bands(4));
+
+    for round in 1..=3 {
+        let applied = other.diff(&conn).await?.apply(&conn, nlink::ExecOptions::new()).await?;
+        assert!(applied.is_success(), "round {round}: {applied:?}");
+        let undone = applied.undo().apply(&conn, nlink::ExecOptions::new()).await?;
+        assert!(undone.is_success(), "round {round}: {undone:?}");
+        let now = (root_options(&ns, "d0"), root_options(&ns, "d1"));
+        assert!(
+            now == installed,
+            "undo {round} puts back what tc installed\n  tc:   {} | {}\n  undo: {} | {}",
+            installed.0,
+            installed.1,
+            now.0,
+            now.1
+        );
+    }
     Ok(())
 }

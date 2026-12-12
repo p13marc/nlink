@@ -5202,7 +5202,11 @@ impl QdiscConfig for ClsactConfig {
 
 /// Pfifo (packet FIFO) qdisc configuration.
 ///
-/// Simple FIFO queueing with a packet-based limit.
+/// Simple FIFO queueing with a packet-based limit. With no limit the
+/// request carries no options, as tc's does, and the kernel takes the
+/// device's `txqueuelen`; a replace or change with no limit leaves a live
+/// pfifo's limit as it is. Until 0.34 an unset limit was sent as 1000
+/// packets (#959).
 ///
 /// # Example
 ///
@@ -5222,8 +5226,8 @@ impl QdiscConfig for ClsactConfig {
 /// ```
 #[derive(Debug, Clone)]
 pub struct PfifoConfig {
-    /// Queue limit in packets.
-    pub limit: crate::util::Packets,
+    /// Queue limit in packets; `None` is the device's `txqueuelen`.
+    pub limit: Option<crate::util::Packets>,
 }
 
 impl Default for PfifoConfig {
@@ -5235,12 +5239,12 @@ impl Default for PfifoConfig {
 impl PfifoConfig {
     /// Create a new pfifo configuration builder.
     pub fn new() -> Self {
-        Self { limit: crate::util::Packets::new(1000) }
+        Self { limit: None }
     }
 
     /// Set the queue limit in packets.
     pub fn limit(mut self, packets: crate::util::Packets) -> Self {
-        self.limit = packets;
+        self.limit = Some(packets);
         self
     }
 
@@ -5267,13 +5271,13 @@ impl PfifoConfig {
                     let s = params.get(i + 1).copied().ok_or_else(|| {
                         Error::invalid_message("pfifo: `limit` requires a value")
                     })?;
-                    cfg.limit = crate::util::Packets::new(crate::util::parse::get_u32(s).map_err(
-                        |_| {
+                    cfg.limit = Some(crate::util::Packets::new(
+                        crate::util::parse::get_u32(s).map_err(|_| {
                             Error::invalid_message(format!(
                                 "pfifo: invalid limit `{s}` (expected packet count)"
                             ))
-                        },
-                    )?);
+                        })?,
+                    ));
                     i += 2;
                 }
                 other => {
@@ -5292,11 +5296,18 @@ impl QdiscConfig for PfifoConfig {
         "pfifo"
     }
 
+    /// No limit, no `TCA_OPTIONS`: `fifo_init` then takes the device's
+    /// `txqueuelen`, which is what `tc qdisc add … pfifo` gets (#959).
+    fn has_options(&self) -> bool {
+        self.limit.is_some()
+    }
+
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
         use super::types::tc::qdisc::fifo::TcFifoQopt;
 
-        let qopt = TcFifoQopt::new(self.limit.as_u32());
-        builder.append(&qopt);
+        if let Some(limit) = self.limit {
+            builder.append(&TcFifoQopt::new(limit.as_u32()));
+        }
         Ok(())
     }
 }
@@ -5307,7 +5318,11 @@ impl QdiscConfig for PfifoConfig {
 
 /// Bfifo (byte FIFO) qdisc configuration.
 ///
-/// Simple FIFO queueing with a byte-based limit.
+/// Simple FIFO queueing with a byte-based limit. With no limit the request
+/// carries no options, as tc's does, and the kernel takes the device's
+/// `txqueuelen` times its MTU; a replace or change with no limit leaves a
+/// live bfifo's limit as it is. Until 0.34 an unset limit was sent as
+/// 102400 bytes (#959).
 ///
 /// # Example
 ///
@@ -5327,8 +5342,9 @@ impl QdiscConfig for PfifoConfig {
 /// ```
 #[derive(Debug, Clone)]
 pub struct BfifoConfig {
-    /// Queue limit in bytes.
-    pub limit: u32,
+    /// Queue limit in bytes; `None` is the device's `txqueuelen` times its
+    /// MTU.
+    pub limit: Option<u32>,
 }
 
 impl Default for BfifoConfig {
@@ -5340,14 +5356,12 @@ impl Default for BfifoConfig {
 impl BfifoConfig {
     /// Create a new bfifo configuration builder.
     pub fn new() -> Self {
-        Self {
-            limit: 100 * 1024, // 100KB default
-        }
+        Self { limit: None }
     }
 
     /// Set the queue limit in bytes.
     pub fn limit(mut self, bytes: crate::util::Bytes) -> Self {
-        self.limit = bytes.as_u32_saturating();
+        self.limit = Some(bytes.as_u32_saturating());
         self
     }
 
@@ -5380,9 +5394,9 @@ impl BfifoConfig {
                             "bfifo: invalid limit `{s}` (expected tc-style size)"
                         ))
                     })?;
-                    cfg.limit = bytes.try_into().map_err(|_| {
+                    cfg.limit = Some(bytes.try_into().map_err(|_| {
                         Error::invalid_message(format!("bfifo: limit `{s}` exceeds u32 (max ~4GB)"))
-                    })?;
+                    })?);
                     i += 2;
                 }
                 other => {
@@ -5401,11 +5415,19 @@ impl QdiscConfig for BfifoConfig {
         "bfifo"
     }
 
+    /// No limit, no `TCA_OPTIONS`: `fifo_init` then takes the device's
+    /// `txqueuelen` times its MTU, which is what `tc qdisc add … bfifo`
+    /// gets (#959).
+    fn has_options(&self) -> bool {
+        self.limit.is_some()
+    }
+
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
         use super::types::tc::qdisc::fifo::TcFifoQopt;
 
-        let qopt = TcFifoQopt::new(self.limit);
-        builder.append(&qopt);
+        if let Some(limit) = self.limit {
+            builder.append(&TcFifoQopt::new(limit));
+        }
         Ok(())
     }
 }
@@ -8015,12 +8037,16 @@ impl QdiscConfig for TaprioConfig {
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
         use super::types::tc::qdisc::{mqprio::TcMqprioQopt, taprio::*};
 
-        // Write the mqprio-style priomap
-        let mut qopt = TcMqprioQopt::new().with_num_tc(self.num_tc).with_hw(false);
-        qopt.prio_tc_map = self.prio_tc_map;
-        qopt.count = self.count;
-        qopt.offset = self.offset;
-        builder.append_attr(TCA_TAPRIO_ATTR_PRIOMAP, qopt.as_bytes());
+        // The mqprio-style priomap, when there are traffic classes: tc
+        // sends none without (`if (opt.num_tc > 0)` in q_taprio.c). An
+        // all-zero one is a map the caller never declared (#959).
+        if self.num_tc > 0 {
+            let mut qopt = TcMqprioQopt::new().with_num_tc(self.num_tc).with_hw(false);
+            qopt.prio_tc_map = self.prio_tc_map;
+            qopt.count = self.count;
+            qopt.offset = self.offset;
+            builder.append_attr(TCA_TAPRIO_ATTR_PRIOMAP, qopt.as_bytes());
+        }
 
         // Clock ID
         if self.clockid >= 0 {
@@ -9451,9 +9477,10 @@ impl QfqClassConfig {
     ///
     /// The weight determines the relative bandwidth share. A class with
     /// weight 2 gets twice the bandwidth of a class with weight 1.
-    /// Valid range is 1-1023.
+    /// Valid range is 1-1024, the kernel's `QFQ_MAX_WEIGHT`; a value
+    /// outside it is clamped.
     pub fn weight(mut self, weight: u32) -> Self {
-        self.weight = Some(weight.clamp(1, 1023));
+        self.weight = Some(weight.clamp(1, 1024));
         self
     }
 
@@ -9480,7 +9507,7 @@ impl QfqClassConfig {
 
     /// Parse a `tc(8)`-style QFQ class param token slice.
     ///
-    /// QFQ class accepts: `weight <u32>` (1..=1023, clamped) and
+    /// QFQ class accepts: `weight <u32>` (1..=1024, clamped) and
     /// `lmax <bytes>`. Unknown tokens and unparseable values return
     /// `Error::invalid_message`.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
@@ -10870,11 +10897,16 @@ mod tests {
 
     #[test]
     fn test_pfifo_parse_params() {
+        // No limit, no options: the kernel takes the device's txqueuelen,
+        // as it does for tc. This used to send 1000 packets (#959).
         let cfg = PfifoConfig::parse_params(&[]).unwrap();
-        assert_eq!(cfg.limit, crate::util::Packets::new(1000)); // default
+        assert_eq!(cfg.limit, None);
+        assert!(!cfg.has_options());
+        assert!(!BfifoConfig::parse_params(&[]).unwrap().has_options());
 
         let cfg = PfifoConfig::parse_params(&["limit", "500"]).unwrap();
-        assert_eq!(cfg.limit, crate::util::Packets::new(500));
+        assert_eq!(cfg.limit, Some(crate::util::Packets::new(500)));
+        assert!(cfg.has_options());
 
         // missing value, unparseable value, and unknown token all error
         assert!(PfifoConfig::parse_params(&["limit"]).is_err());
@@ -10885,10 +10917,10 @@ mod tests {
     #[test]
     fn test_bfifo_parse_params() {
         let cfg = BfifoConfig::parse_params(&["limit", "100kb"]).unwrap();
-        assert_eq!(cfg.limit, 100 * 1024); // tc size suffixes are binary
+        assert_eq!(cfg.limit, Some(100 * 1024)); // tc size suffixes are binary
 
         let cfg = BfifoConfig::parse_params(&["limit", "4096"]).unwrap();
-        assert_eq!(cfg.limit, 4096);
+        assert_eq!(cfg.limit, Some(4096));
 
         assert!(BfifoConfig::parse_params(&["limit"]).is_err());
         assert!(BfifoConfig::parse_params(&["limit", "nope"]).is_err());
@@ -11231,6 +11263,33 @@ mod tests {
         assert!(!PfifoFastConfig::new().has_options());
         assert!(!IngressConfig::new().has_options());
         assert!(!ClsactConfig::new().has_options());
+    }
+
+    /// #959: the kernel takes a QFQ weight of 1..=1024 (`QFQ_MAX_WEIGHT`).
+    /// The setter stopped at 1023.
+    #[test]
+    fn qfq_class_weight_reaches_the_kernels_maximum() {
+        assert_eq!(QfqClassConfig::new().weight(1024).weight_lmax().0, Some(1024));
+        assert_eq!(QfqClassConfig::new().weight(5000).weight_lmax().0, Some(1024));
+        assert_eq!(QfqClassConfig::new().weight(0).weight_lmax().0, Some(1));
+    }
+
+    /// #959: a taprio with no traffic classes sends no priomap, as tc
+    /// sends none (`if (opt.num_tc > 0)`). The kernel sets the device's
+    /// traffic classes from one whenever it is there, so an all-zero one
+    /// in a schedule change took them away.
+    #[test]
+    fn taprio_sends_no_priomap_without_traffic_classes() {
+        use crate::netlink::attr::AttrIter;
+        use crate::netlink::types::tc::qdisc::taprio::TCA_TAPRIO_ATTR_PRIOMAP;
+        let has_priomap = |cfg: &TaprioConfig| {
+            let mut b = MessageBuilder::new(0, 0);
+            let start = b.len();
+            cfg.write_options(&mut b).unwrap();
+            AttrIter::new(&b.as_bytes()[start..]).any(|(t, _)| t & 0x7FFF == TCA_TAPRIO_ATTR_PRIOMAP)
+        };
+        assert!(!has_priomap(&TaprioConfig::new()), "no traffic classes, no priomap");
+        assert!(has_priomap(&TaprioConfig::new().num_tc(2)), "traffic classes, a priomap");
     }
 
     #[test]
@@ -13050,7 +13109,7 @@ mod tests {
     #[test]
     fn qfq_class_parse_params_weight_clamped() {
         let cfg = QfqClassConfig::parse_params(&["weight", "9999"]).unwrap();
-        assert_eq!(cfg.weight, Some(1023));
+        assert_eq!(cfg.weight, Some(1024));
     }
 
     #[test]
