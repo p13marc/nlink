@@ -1069,8 +1069,9 @@ fn parse_devlink_events(data: &[u8]) -> Vec<super::genl::devlink::DevlinkEvent> 
             DEVLINK_ATTR_FLASH_UPDATE_STATUS_DONE, DEVLINK_ATTR_FLASH_UPDATE_STATUS_MSG,
             DEVLINK_ATTR_FLASH_UPDATE_STATUS_TOTAL, DEVLINK_ATTR_HEALTH_REPORTER,
             DEVLINK_ATTR_HEALTH_REPORTER_NAME, DEVLINK_ATTR_PORT_INDEX,
-            DEVLINK_ATTR_PORT_NETDEV_NAME, DEVLINK_CMD_FLASH_UPDATE_STATUS, DEVLINK_CMD_GET,
-            DEVLINK_CMD_HEALTH_REPORTER_RECOVER, DEVLINK_CMD_PORT_DEL, DEVLINK_CMD_PORT_NEW,
+            DEVLINK_ATTR_PORT_NETDEV_NAME, DEVLINK_CMD_DEL, DEVLINK_CMD_FLASH_UPDATE_STATUS,
+            DEVLINK_CMD_HEALTH_REPORTER_RECOVER, DEVLINK_CMD_NEW, DEVLINK_CMD_PORT_DEL,
+            DEVLINK_CMD_PORT_NEW,
             DevlinkEvent, FlashProgress,
         },
     };
@@ -1171,13 +1172,15 @@ fn parse_devlink_events(data: &[u8]) -> Vec<super::genl::devlink::DevlinkEvent> 
             }
         }
 
-        // Devlink uses CMD_GET (1) for both new/del device notifications
-        // Port notifications use CMD_PORT_NEW (6) and CMD_PORT_DEL (7)
+        // A device notification is DEVLINK_CMD_NEW (3) or DEVLINK_CMD_DEL
+        // (4): `devlink_notify` sends nothing else. They were matched on
+        // DEVLINK_CMD_GET (1), the request's command, which the kernel
+        // never notifies with, so neither event was ever produced (#979).
+        // Port notifications are DEVLINK_CMD_PORT_NEW (7) and
+        // DEVLINK_CMD_PORT_DEL (8).
         let event = match cmd {
-            DEVLINK_CMD_GET => {
-                // Device new notification
-                DevlinkEvent::NewDevice { bus, device }
-            }
+            DEVLINK_CMD_NEW => DevlinkEvent::NewDevice { bus, device },
+            DEVLINK_CMD_DEL => DevlinkEvent::DelDevice { bus, device },
             DEVLINK_CMD_PORT_NEW => DevlinkEvent::NewPort {
                 bus,
                 device,
@@ -1746,5 +1749,42 @@ mod tests {
         // here a FEATURES_NTF with a bit set cut short.
         let events = Ethtool::parse_events(&frame(13, &[nla(4 | 0x8000, &[1, 0, 0])]));
         assert!(events.iter().all(|e| !matches!(e, E::Unknown { .. })), "{events:?}");
+    }
+
+    /// #979: a device notification's command is `DEVLINK_CMD_NEW` (3) or
+    /// `DEVLINK_CMD_DEL` (4). The handle is `BUS_NAME` (1) and `DEV_NAME`
+    /// (2). Frames written by hand, numbers from `devlink.h`.
+    #[test]
+    fn devlink_device_notifications_are_new_and_del() {
+        use super::super::genl::devlink::DevlinkEvent as E;
+
+        fn nla(ty: u16, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+            out.extend_from_slice(&ty.to_ne_bytes());
+            out.extend_from_slice(payload);
+            out.resize(out.len().next_multiple_of(4), 0);
+            out
+        }
+        let frame = |cmd: u8, extra: &[u8]| {
+            let mut payload = vec![cmd, 1, 0, 0];
+            payload.extend_from_slice(&nla(1, b"netdevsim\0"));
+            payload.extend_from_slice(&nla(2, b"netdevsim1\0"));
+            payload.extend_from_slice(extra);
+            build_nl_frame(0x18, &payload)
+        };
+        let named = |bus: &str, device: &str| (bus == "netdevsim", device == "netdevsim1") == (true, true);
+
+        let events = Devlink::parse_events(&[frame(3, &[]), frame(4, &[])].concat());
+        assert_eq!(events.len(), 2, "a NEW and a DEL: {events:?}");
+        assert!(matches!(&events[0], E::NewDevice { bus, device } if named(bus, device)), "{:?}", events[0]);
+        assert!(matches!(&events[1], E::DelDevice { bus, device } if named(bus, device)), "{:?}", events[1]);
+
+        // DEVLINK_CMD_GET (1) is a request's command and a reply's; the
+        // kernel does not notify with it.
+        assert!(Devlink::parse_events(&frame(1, &[])).is_empty());
+        // A port notification (PORT_NEW, 7) still carries its index (3).
+        let port = Devlink::parse_events(&frame(7, &nla(3, &2u32.to_ne_bytes())));
+        assert!(matches!(port.as_slice(), [E::NewPort { port_index: 2, .. }]), "{port:?}");
     }
 }

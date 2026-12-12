@@ -350,9 +350,14 @@ impl ParamData {
         }
     }
 
-    /// Serialize the value to bytes.
-    pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        match self {
+    /// The payload of `DEVLINK_ATTR_PARAM_VALUE_DATA` in a set request,
+    /// or `None` when the request carries no such attribute.
+    ///
+    /// A bool is a flag (its type id, 6, is `NLA_FLAG`): present with no
+    /// payload for `true`, absent for `false`. The kernel refuses one
+    /// with a payload (#979).
+    pub(crate) fn to_bytes(&self) -> Option<Vec<u8>> {
+        Some(match self {
             ParamData::U8(v) => vec![*v],
             ParamData::U16(v) => v.to_ne_bytes().to_vec(),
             ParamData::U32(v) => v.to_ne_bytes().to_vec(),
@@ -361,8 +366,9 @@ impl ParamData {
                 bytes.push(0);
                 bytes
             }
-            ParamData::Bool(v) => vec![u8::from(*v)],
-        }
+            ParamData::Bool(true) => Vec::new(),
+            ParamData::Bool(false) => return None,
+        })
     }
 }
 
