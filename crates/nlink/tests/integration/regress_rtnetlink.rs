@@ -139,12 +139,64 @@ async fn a_declared_rule_with_a_zero_length_prefix_converges() -> nlink::Result<
     let empty = cfg.diff(&conn).await?.is_empty();
     let at_100 = rules(&ns).iter().filter(|r| r["priority"] == 100).count();
     assert!(at_100 >= 1, "the rule was installed");
-    known_bug!(
-        927,
+    assert!(
         empty && at_100 == 1,
         "the second diff is empty and one rule is at pref 100 (diff empty: {empty}, rules: {at_100})"
     );
     Ok(())
+}
+
+/// #927: the same for each way a zero-length prefix is written, in both
+/// families, from JSON too: `"from": "::/0"` is how an IPv6 rule is spelled
+/// there, so the family has to survive. Each config converges, and going
+/// from one spelling to another changes nothing in the kernel.
+#[tokio::test]
+async fn every_spelling_of_a_rule_from_anywhere_converges() -> nlink::Result<()> {
+    require_root!();
+    let v6 = Ipv6Addr::UNSPECIFIED;
+    let v4 = Ipv4Addr::UNSPECIFIED;
+    let json = |rule: &str| {
+        NetworkConfig::from_json_str(&format!(r#"{{"rules":[{rule}]}}"#)).expect("a valid config")
+    };
+    let steps = [
+        NetworkConfig::new()
+            .rule(100, |r| r.from(v4, 0).table(100))
+            .rule(200, |r| r.from(v6, 0).table(200)),
+        NetworkConfig::new()
+            .rule(100, |r| r.to(v4, 0).table(100))
+            .rule(200, |r| r.from(v6, 0).to(v6, 0).table(200)),
+        NetworkConfig::new().rule(100, |r| r.table(100)).rule(200, |r| r.ipv6().table(200)),
+        json(
+            r#"{"priority":100,"to":"0.0.0.0/0","action":{"table":100}},
+               {"priority":200,"from":"::/0","action":{"table":200}}"#,
+        ),
+        // And a prefix with a length is still a selector.
+        NetworkConfig::new()
+            .rule(100, |r| r.from(Ipv4Addr::new(10, 0, 0, 0), 8).to(v4, 0).table(100))
+            .rule(200, |r| r.from(v6, 0).to("fd00::".parse::<Ipv6Addr>().unwrap(), 8).table(200)),
+    ];
+    let ns = TestNamespace::new("rg-rule0all")?;
+    crate::common::converge::assert_transition_with_previous(&ns, &steps, async |i, _conn| {
+        for (family, pref, table) in [("-4", 100, "100"), ("-6", 200, "200")] {
+            let all = items(&ip_json(&ns, &[family, "rule", "show"])?);
+            let at: Vec<&Value> = all.iter().filter(|r| r["priority"] == pref).collect();
+            let [rule] = at[..] else {
+                return Err(format!("step {}: {} rules at pref {pref}: {all:?}", i + 1, at.len()));
+            };
+            let selector = if i < 4 {
+                text(&rule["src"]) == "all" && rule.get("dst").is_none()
+            } else if pref == 100 {
+                text(&rule["src"]) == "10.0.0.0" && rule["srclen"] == 8
+            } else {
+                text(&rule["dst"]) == "fd00::" && rule["dstlen"] == 8
+            };
+            if text(&rule["table"]) != table || !selector {
+                return Err(format!("step {}: pref {pref} is {rule}", i + 1));
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// #928: an IPv6 default route with no gateway survives a JSON round trip.

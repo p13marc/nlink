@@ -2213,13 +2213,19 @@ fn live_rules(rules: &[RuleMessage], ours: u8) -> Vec<DeclaredRule> {
         .collect()
 }
 
-/// A declared rule as it reads back: a mask of all ones is none.
-fn normal_rule(r: &DeclaredRule) -> DeclaredRule {
+/// A declared rule as it reads back: a mask of all ones is none, and so is
+/// a prefix of length 0. The kernel keeps and dumps `FRA_SRC` / `FRA_DST`
+/// only for a prefix with a length, so `from 0.0.0.0/0` reads back as no
+/// source; compared as declared, the rule was added again on every apply
+/// (#927). The family such a prefix gives the rule is kept.
+pub(crate) fn normal_rule(r: &DeclaredRule) -> DeclaredRule {
     let mut r = r.clone();
     if r.fwmask == Some(u32::MAX) {
         r.fwmask = None;
     }
     r.ipv6 = r.is_ipv6();
+    r.from = r.from.filter(|(_, len)| *len != 0);
+    r.to = r.to.filter(|(_, len)| *len != 0);
     r
 }
 

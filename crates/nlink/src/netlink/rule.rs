@@ -221,9 +221,10 @@ impl RuleBuilder {
     /// Whether a delete built from this names anything the kernel matches
     /// a rule by.
     fn names_a_rule(&self) -> bool {
+        // A prefix of length 0 is every address: it names nothing (#927).
         self.priority.is_some()
-            || self.src.is_some()
-            || self.dst.is_some()
+            || (self.src.is_some() && self.src_len != 0)
+            || (self.dst.is_some() && self.dst_len != 0)
             || self.iif.is_some()
             || self.oif.is_some()
             || self.fwmark.is_some()
@@ -443,8 +444,10 @@ impl RuleBuilder {
             builder.append_attr_u32(FraAttr::Priority as u16, prio);
         }
 
-        // Add source
-        if let Some(addr) = self.src {
+        // Add source. Not for a prefix of length 0: the kernel reads the
+        // attribute only when the header has a length, and a rule from
+        // `0.0.0.0/0` is a rule from anywhere (#927).
+        if let Some(addr) = self.src.filter(|_| self.src_len != 0) {
             match addr {
                 IpAddr::V4(v4) => {
                     builder.append_attr(FraAttr::Src as u16, &v4.octets());
@@ -456,7 +459,7 @@ impl RuleBuilder {
         }
 
         // Add destination
-        if let Some(addr) = self.dst {
+        if let Some(addr) = self.dst.filter(|_| self.dst_len != 0) {
             match addr {
                 IpAddr::V4(v4) => {
                     builder.append_attr(FraAttr::Dst as u16, &v4.octets());
@@ -580,6 +583,29 @@ mod tests {
         assert!(RuleBuilder::v6().from_prefix("fd00::", 8).to_prefix("::1", 128).build().is_ok());
     }
 
+    /// #927: a prefix of length 0 sends no address, as `ip rule` sends none
+    /// for `from all` or `from 0.0.0.0/0`; one with a length sends it.
+    #[test]
+    fn a_zero_length_prefix_sends_no_address() {
+        use crate::netlink::test_support::parse_attrs;
+        // The attributes follow the nlmsghdr (16) and the fib_rule_hdr (12).
+        let builder_attrs = |b: &MessageBuilder| parse_attrs(&b.as_bytes()[28..]);
+        let (src, dst) = (FraAttr::Src as u16, FraAttr::Dst as u16);
+        let any = RuleBuilder::v6()
+            .priority(100)
+            .from_v6(Ipv6Addr::UNSPECIFIED, 0)
+            .to_v6(Ipv6Addr::UNSPECIFIED, 0)
+            .table(100);
+        let attrs = builder_attrs(&any.build().unwrap());
+        assert!(!attrs.contains_key(&src) && !attrs.contains_key(&dst), "{attrs:?}");
+        // The family the prefix gave the builder is still the header's.
+        assert_eq!(any.build().unwrap().finish()[16], AF_INET6);
+
+        let some = RuleBuilder::v4().priority(100).from_v4(Ipv4Addr::new(10, 0, 0, 0), 8).table(100);
+        let attrs = builder_attrs(&some.build().unwrap());
+        assert!(attrs.contains_key(&src) && !attrs.contains_key(&dst), "{attrs:?}");
+    }
+
     /// #926: a delete that names nothing is refused; one that names anything
     /// the kernel matches by is not.
     #[test]
@@ -587,6 +613,9 @@ mod tests {
         let message = RuleBuilder::v4().build_delete().expect_err("refused").to_string();
         assert!(message.contains("rule: a delete that names no priority"), "{message}");
         assert!(RuleBuilder::v6().invert().build_delete().is_err(), "`not` alone names nothing");
+        // #927: a prefix of length 0 is every address.
+        let any = RuleBuilder::v4().from_v4(Ipv4Addr::UNSPECIFIED, 0).to_v4(Ipv4Addr::UNSPECIFIED, 0);
+        assert!(any.build_delete().is_err(), "`from 0.0.0.0/0 to 0.0.0.0/0` names nothing");
         let v4 = Ipv4Addr::new(10, 0, 0, 0);
         for named in [
             RuleBuilder::v4().priority(0),
