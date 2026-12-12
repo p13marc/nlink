@@ -67,8 +67,9 @@ RULES = [
     ("crates/*/benches/**", BUILD),
     # The demo binaries: nothing that reads `-p nlink` alone.
     ("bins/**", BUILD),
-    # The privileged lane's own report.
+    # The privileged lane's own report, and how it runs the suite.
     ("scripts/integration_report.py", frozenset({"integration"})),
+    (".config/nextest.toml", frozenset({"integration"})),
     # The other scripts and the audits' data: the audits job, which always
     # runs.
     ("scripts/**", NONE),
@@ -174,6 +175,7 @@ SELF_TEST = [
     (["scripts/land-pr.sh", "scripts/audit-uapi-constants.map"], NONE),
     (["third_party/ynl-specs/ovpn.yaml"], NONE),
     (["scripts/integration_report.py"], {"integration"}),
+    ([".config/nextest.toml"], {"integration"}),
     (["docs/recipes/bridge-vlan.md"], {"doctest"}),
     (["README.md"], {"doctest"}),
     (["docs/recipes/README.md"], NONE),

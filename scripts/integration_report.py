@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Read the privileged lane's test log and hold it to what is on record.
+"""Read the privileged lane's test report and hold it to what is on record.
 
-    cargo test … -- --test-threads=1 --nocapture 2>&1 | tee integration.log
-    scripts/integration_report.py integration.log
+    cargo nextest run -p nlink --profile ci --features …
+    scripts/integration_report.py target/nextest/ci/junit.xml
 
 A skipped test reports `ok`, so a suite can be green and not running. The
 strict lists (NLINK_TEST_STRICT_MODULES, NLINK_TEST_STRICT_ROOT) turn the
@@ -17,15 +17,18 @@ It also lists the `known_bug!` markers that are still present, and fails on
 none of them: a marker whose bug is gone panics in its own test.
 
     --ledger <file>   the expected skips (default: CI_SKIPS.txt)
-    --print-ledger    print the ledger this log would need, and exit 0
+    --print-ledger    print the ledger this report would need, and exit 0
 
-The log must come from `--test-threads=1 --nocapture`: that is what puts a
+The report is nextest's JUnit file (the `ci` profile keeps the output of
+passing tests in it: .config/nextest.toml). A plain `cargo test` log works
+too, when it comes from `--test-threads=1 --nocapture`: that is what puts a
 test's output after its own `test <name> ... ` line.
 """
 import argparse
 import pathlib
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LEDGER = ROOT / "crates/nlink/tests/integration/CI_SKIPS.txt"
@@ -49,6 +52,39 @@ def reason(message):
         if match:
             return match.expand(short)
     return message
+
+
+def read_junit(path):
+    """(skips, known bugs, tests seen, totals) from nextest's JUnit report."""
+    skips, known, seen = {}, [], set()
+    passed = failed = ignored = 0
+    for suite in ET.parse(path).getroot().iter("testsuite"):
+        for case in suite.iter("testcase"):
+            name = case.get("name")
+            if case.find("skipped") is not None:
+                # `#[ignore]`: it did not run, so it is neither.
+                ignored += 1
+                continue
+            seen.add(name)
+            if case.find("failure") is not None or case.find("error") is not None:
+                failed += 1
+            else:
+                passed += 1
+            output = "\n".join((case.findtext(tag) or "") for tag in ("system-out", "system-err"))
+            for line in output.splitlines():
+                skip = SKIP.search(line)
+                if skip:
+                    skips.setdefault(name, reason(skip.group(1).strip()))
+                bug = KNOWN.search(line)
+                if bug:
+                    known.append((int(bug.group(1)), name, bug.group(2).strip()))
+    return skips, known, seen, (passed, failed, ignored)
+
+
+def read_report(path):
+    with path.open("rb") as report:
+        start = report.read(64).lstrip()
+    return read_junit(path) if start.startswith(b"<") else read_log(path)
 
 
 def read_log(path):
@@ -104,13 +140,13 @@ def main():
     parser.add_argument("--print-ledger", action="store_true")
     args = parser.parse_args()
 
-    skips, known, seen, (passed, failed, ignored) = read_log(args.log)
+    skips, known, seen, (passed, failed, ignored) = read_report(args.log)
     if args.print_ledger:
         for test in sorted(skips):
             print(f"{test}\t{skips[test]}")
         return
     if not seen:
-        sys.exit(f"{args.log}: no `test <name> ...` line; was this run with --test-threads=1 --nocapture?")
+        sys.exit(f"{args.log}: no test in it; a `cargo test` log must come from --test-threads=1 --nocapture")
 
     expected = read_ledger(args.ledger)
     ledger = args.ledger.relative_to(ROOT) if args.ledger.is_relative_to(ROOT) else args.ledger

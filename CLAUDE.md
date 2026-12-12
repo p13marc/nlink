@@ -112,10 +112,30 @@ the workflow. For local validation as a non-root user, the
 
 ```bash
 # The CI lane's features; the runner puts sudo in front of the test binary only.
+# As CI runs it: cargo-nextest, one process per test, four at a time.
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+  cargo nextest run -p nlink --test integration --profile ci \
+  --features lab,sockdiag,namespace_watcher,process,serde,replay
+
+# Without nextest: one process, so one thread.
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
   cargo test -p nlink --test integration --features lab,sockdiag,namespace_watcher,process,serde,replay \
   -- --test-threads=1
 ```
+
+**The suite runs under cargo-nextest** (`.config/nextest.toml`). Each test
+is its own process, which is what lets them run in parallel: as threads of
+one `cargo test` process they had to be `--test-threads=1`. 876 tests took
+175 s that way and take about 40 s on six CPUs, 54 s on two. It also
+reports every failure where `cargo test` stopped at the first failing
+binary, and kills and names a test that hangs. There are **no retries**: a
+test that fails one run in three has been a race in the library every time
+(#771, #797, #870, #1023). A test must not depend on another test's
+process, or on being alone on the host: no shared statics, no fixed
+namespace or file name (`TestNamespace::new`, the tests' name for
+`LabNamespace`, adds the pid and a counter), and a test that watches
+`/run/netns` or lists namespaces looks for its own names and lets the
+rest pass, as `namespace_watcher.rs` does.
 
 For new tests that need root, gate with `nlink::require_root!()`
 (early-returns `Ok(())` when `euid != 0`). For the few operations the

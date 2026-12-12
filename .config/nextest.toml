@@ -1,0 +1,34 @@
+# cargo-nextest: how the privileged lane runs the integration suite
+# (.forgejo/workflows/integration.yml), and the same thing locally:
+#
+#   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+#     cargo nextest run -p nlink --profile ci \
+#     --features lab,sockdiag,namespace_watcher,process,serde,replay
+#
+# nextest runs each test in its own process. That is what lets the suite run
+# in parallel: under `cargo test` the tests are threads of one process, and
+# it had to be `--test-threads=1`. Every test makes its own namespaces, so
+# processes do not meet. 876 tests: 175 s serial, 39 s here on six CPUs,
+# 54 s on two.
+
+[profile.default]
+# Every failure, not the first, and each one's output again at the end,
+# where a log is read from.
+fail-fast = false
+failure-output = "immediate-final"
+# A test that hangs is killed and reported with its output; under
+# `cargo test` it took the job to its timeout and reported nothing.
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[profile.ci]
+# Four at once whatever the runner has: its other jobs are compiling.
+test-threads = 4
+# No retries. A test that fails one run in three has been a race in the
+# library each time (#771, #797, #870, #1023); a retry would have passed it.
+retries = 0
+# Passing tests' output is kept: scripts/integration_report.py reads the
+# `Skipping test:` and `known bug #N still present` lines from it.
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = true
+store-failure-output = true
