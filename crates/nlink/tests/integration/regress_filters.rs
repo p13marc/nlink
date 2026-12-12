@@ -260,35 +260,53 @@ async fn a_pedit_edit_arrives_as_written() -> nlink::Result<()> {
 }
 
 /// #967: a dumped action's index is the one tc lists. The index was read
-/// from the first option attribute, which for ct is not the parms struct.
+/// from the first option attribute, which is not the parms struct for ct,
+/// for pedit with extended keys, or for ctinfo.
 #[tokio::test]
-async fn a_dumped_ct_action_has_the_index_tc_lists() -> nlink::Result<()> {
+async fn a_dumped_action_has_the_index_tc_lists() -> nlink::Result<()> {
     require_root!();
-    nlink::require_modules!("dummy", "sch_ingress", "cls_matchall", "act_ct");
-    let (ns, conn) = clsact_dummy("rg-ctindex")?;
-    ns.exec(
-        "tc",
-        &[
-            "filter", "add", "dev", "d1", "ingress", "prio", "1", "matchall", "action", "ct",
-            "commit", "index", "7",
-        ],
-    )?;
-    let by_tc = word_after(&actions(&ns, "ct"), "index").and_then(|i| i.parse::<u32>().ok());
-    assert_eq!(
-        by_tc,
-        Some(7),
-        "tc lists the action at the index it was given"
+    nlink::require_modules!(
+        "dummy", "sch_ingress", "cls_matchall", "act_ct", "act_pedit", "act_ctinfo", "act_gact", "act_vlan"
     );
+    let (ns, conn) = clsact_dummy("rg-actindex")?;
+    let rows: [(&str, &[&str], u32); 6] = [
+        ("ct", &["commit"], 7),
+        ("pedit", &["ex", "munge", "ip", "ttl", "set", "5"], 8),
+        ("pedit", &["munge", "offset", "8", "u8", "set", "5"], 9),
+        ("ctinfo", &["cpmark", "zone", "1"], 10),
+        ("gact", &["drop"], 11),
+        ("vlan", &["pop"], 12),
+    ];
+    // Every action stays installed, each on a filter of its own.
+    for (prio, (kind, words, index)) in rows.iter().enumerate() {
+        let (prio, index) = ((prio + 1).to_string(), index.to_string());
+        let mut args = vec![
+            "filter", "add", "dev", "d1", "ingress", "prio", &prio, "matchall", "action", kind,
+        ];
+        args.extend_from_slice(words);
+        args.extend_from_slice(&["index", &index]);
+        ns.exec("tc", &args)?;
+    }
+    for kind in ["ct", "pedit", "ctinfo", "gact", "vlan"] {
+        let mut wanted: Vec<u32> = rows.iter().filter(|r| r.0 == kind).map(|r| r.2).collect();
+        wanted.sort_unstable();
+        let listing = actions(&ns, kind);
+        let mut words = listing.split_whitespace();
+        let mut by_tc = Vec::new();
+        while words.any(|w| w == "index") {
+            by_tc.extend(words.next().and_then(|i| i.parse::<u32>().ok()));
+        }
+        by_tc.sort_unstable();
+        assert_eq!(by_tc, wanted, "tc lists the {kind} actions at the indexes they were given");
 
-    let dumped = conn.dump_actions("ct").await?;
+        let mut by_nlink: Vec<u32> = conn.dump_actions(kind).await?.iter().map(|a| a.index).collect();
+        by_nlink.sort_unstable();
 
-    assert_eq!(dumped.len(), 1, "one ct action is dumped");
-    known_bug!(
-        967,
-        Some(dumped[0].index) == by_tc,
-        "the dumped ct action has tc's index (tc {by_tc:?}, nlink {})",
-        dumped[0].index
-    );
+        assert!(
+            by_nlink == by_tc,
+            "the dumped {kind} actions have tc's indexes (tc {by_tc:?}, nlink {by_nlink:?})"
+        );
+    }
     Ok(())
 }
 

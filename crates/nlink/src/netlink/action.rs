@@ -6836,11 +6836,47 @@ fn parse_action_messages(msg: &[u8]) -> Vec<ActionMessage> {
     out
 }
 
+/// The option attributes that carry a kind's parameters struct, which
+/// starts with the action's index (`struct tc_gen`, or `struct tc_police`):
+/// the kernel's `TCA_<KIND>_PARMS`, by whatever name the kind gives it.
+///
+/// It is not the first option attribute for every kind. act_ct dumps
+/// `TCA_CT_ACTION` first, act_pedit `TCA_PEDIT_KEYS_EX` when the keys are
+/// extended, act_ctinfo its `TCA_CTINFO_TM` (#967). `None` for a kind
+/// nlink does not know.
+fn parms_attrs(kind: &str) -> Option<&'static [u16]> {
+    use super::types::tc::action::{bpf_act, ctinfo, gate, ife, sample, simple_act};
+    Some(match kind {
+        "gact" => &[gact::TCA_GACT_PARMS],
+        "mirred" => &[mirred::TCA_MIRRED_PARMS],
+        "police" => &[police::TCA_POLICE_TBF],
+        "vlan" => &[vlan::TCA_VLAN_PARMS],
+        "mpls" => &[mpls::TCA_MPLS_PARMS],
+        "skbmod" => &[skbmod::TCA_SKBMOD_PARMS],
+        "skbedit" => &[skbedit::TCA_SKBEDIT_PARMS],
+        "nat" => &[nat::TCA_NAT_PARMS],
+        "tunnel_key" => &[tunnel_key::TCA_TUNNEL_KEY_PARMS],
+        "connmark" => &[connmark::TCA_CONNMARK_PARMS],
+        "csum" => &[csum::TCA_CSUM_PARMS],
+        "ctinfo" => &[ctinfo::TCA_CTINFO_ACT],
+        "ife" => &[ife::TCA_IFE_PARMS],
+        "gate" => &[gate::TCA_GATE_PARMS],
+        "sample" => &[sample::TCA_SAMPLE_PARMS],
+        "ct" => &[ct::TCA_CT_PARMS],
+        "pedit" => &[pedit::TCA_PEDIT_PARMS, pedit::TCA_PEDIT_PARMS_EX],
+        "bpf" => &[bpf_act::TCA_ACT_BPF_PARMS],
+        "simple" => &[simple_act::TCA_DEF_PARMS],
+        _ => return None,
+    })
+}
+
 /// Parse one action slot's attributes into an [`ActionMessage`].
 fn parse_one_action(slot: &[u8]) -> Option<ActionMessage> {
     let mut kind: Option<String> = None;
-    let mut index: u32 = 0;
+    let mut index: Option<u32> = None;
     let mut options_raw: Vec<u8> = Vec::new();
+    // Kernel-native endian (Plan 223).
+    let u32_of = |p: &[u8]| p.get(..4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
 
     let mut input = slot;
     while let Some((attr_type, payload, rest)) = next_nla(input) {
@@ -6850,37 +6886,33 @@ fn parse_one_action(slot: &[u8]) -> Option<ActionMessage> {
                 let bytes = payload.split(|&b| b == 0).next().unwrap_or(payload);
                 kind = Some(String::from_utf8_lossy(bytes).into_owned());
             }
-            TCA_ACT_INDEX if payload.len() >= 4 => {
-                // Plan 223 — TCA_ACT_INDEX payload is kernel native-endian.
-                index = u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            }
-            TCA_ACT_OPTIONS => {
-                options_raw = payload.to_vec();
-                // Some kernel versions also embed the index inside the
-                // kind-specific PARMS struct. If we didn't see a
-                // sibling TCA_ACT_INDEX, try to extract it from the
-                // first 4 bytes of the first sub-attr's payload.
-                if index == 0
-                    && let Some((_kind_attr, parms_payload, _)) = next_nla(payload)
-                    && parms_payload.len() >= 4
-                {
-                    // Plan 223 — kernel-native endian (see comment on
-                    // next_nla above).
-                    index = u32::from_ne_bytes([
-                        parms_payload[0],
-                        parms_payload[1],
-                        parms_payload[2],
-                        parms_payload[3],
-                    ]);
-                }
-            }
+            // Only a terse dump has it.
+            TCA_ACT_INDEX => index = u32_of(payload).or(index),
+            TCA_ACT_OPTIONS => options_raw = payload.to_vec(),
             _ => {}
+        }
+    }
+    let kind = kind?;
+
+    // A full dump carries the index nowhere but in the kind's parameters
+    // struct, whose first field it is. That attribute is found by its id:
+    // reading the first one, whatever it was, gave a ct action index 0.
+    if index.is_none()
+        && let Some(ids) = parms_attrs(&kind)
+    {
+        let mut options = &options_raw[..];
+        while let Some((attr_type, payload, rest)) = next_nla(options) {
+            options = rest;
+            if ids.contains(&attr_type) {
+                index = u32_of(payload);
+                break;
+            }
         }
     }
 
     Some(ActionMessage {
-        kind: kind?,
-        index,
+        kind,
+        index: index.unwrap_or(0),
         options_raw,
     })
 }
@@ -7559,6 +7591,55 @@ mod tests {
         assert_eq!(parsed[0].index, 1);
         assert_eq!(parsed[1].kind, "mirred");
         assert_eq!(parsed[1].index, 2);
+    }
+
+    /// #967: a full dump has no `TCA_ACT_INDEX`; the index is the first
+    /// field of the kind's parameters struct, which is not the first option
+    /// attribute for ct, pedit with extended keys, or ctinfo.
+    #[test]
+    fn a_dumped_actions_index_comes_from_its_parms_attribute() {
+        use crate::netlink::types::tc::action::ctinfo;
+        // (kind, the attribute the kernel dumps first, the parms attribute)
+        let rows: &[(&str, u16, u16)] = &[
+            ("ct", ct::TCA_CT_ACTION, ct::TCA_CT_PARMS),
+            ("pedit", pedit::TCA_PEDIT_KEYS_EX, pedit::TCA_PEDIT_PARMS_EX),
+            ("pedit", pedit::TCA_PEDIT_KEYS_EX, pedit::TCA_PEDIT_PARMS),
+            ("ctinfo", ctinfo::TCA_CTINFO_TM, ctinfo::TCA_CTINFO_ACT),
+            ("gact", gact::TCA_GACT_PARMS, gact::TCA_GACT_PARMS),
+        ];
+        for (kind, first, parms) in rows {
+            let mut b = MessageBuilder::new(NlMsgType::RTM_NEWACTION, 0);
+            b.append(&TcaMsg::default());
+            let tab = b.nest_start(TCA_ACT_TAB);
+            let slot = b.nest_start(1);
+            b.append_attr(TCA_ACT_KIND, kind.as_bytes());
+            let opts = b.nest_start(TCA_ACT_OPTIONS);
+            if first != parms {
+                // Something whose first four bytes are not an index.
+                b.append_attr(*first, &0xdead_beef_u32.to_ne_bytes());
+            }
+            let mut gen_ = TcGen::new(7);
+            gen_.index = 41;
+            b.append_attr(*parms, gen_.as_bytes());
+            b.nest_end(opts);
+            b.nest_end(slot);
+            b.nest_end(tab);
+            let parsed = parse_action_messages(&b.finish());
+            assert_eq!(parsed.len(), 1, "{kind}");
+            assert_eq!(parsed[0].index, 41, "{kind}, parms in attribute {parms}");
+        }
+        // A kind nlink has no table entry for reports no index, not a guess.
+        let mut b = MessageBuilder::new(NlMsgType::RTM_NEWACTION, 0);
+        b.append(&TcaMsg::default());
+        let tab = b.nest_start(TCA_ACT_TAB);
+        let slot = b.nest_start(1);
+        b.append_attr(TCA_ACT_KIND, b"future");
+        let opts = b.nest_start(TCA_ACT_OPTIONS);
+        b.append_attr(1, &9u32.to_ne_bytes());
+        b.nest_end(opts);
+        b.nest_end(slot);
+        b.nest_end(tab);
+        assert_eq!(parse_action_messages(&b.finish())[0].index, 0);
     }
 
     #[test]
