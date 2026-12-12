@@ -4427,9 +4427,11 @@ pub enum AddressParseError {
 /// Declared route configuration.
 ///
 /// Round-trips through serde with `destination` (and `gateway`) as
-/// strings: a CIDR like `10.0.0.0/8`, or the bare keyword `default`
-/// for `0.0.0.0/0` / `::/0` (family inferred from the gateway, IPv4
-/// when there is none). Deserialization validates the prefix length
+/// strings: a CIDR like `10.0.0.0/8` or `::/0`, or the bare keyword
+/// `default`. `0.0.0.0/0` is written as `default` and `::/0` as itself.
+/// Read, `default` is `::/0` when the gateway is an IPv6 address and
+/// `0.0.0.0/0` otherwise, so an IPv6 default route without a gateway is
+/// spelled `::/0` (#928). Deserialization validates the prefix length
 /// and the gateway address, so malformed input is a deserialize error.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(into = "RouteRepr", try_from = "RouteRepr"))]
@@ -4603,7 +4605,9 @@ impl RouteAttrs {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct RouteRepr {
-    /// CIDR-notation destination, or the bare keyword `"default"`.
+    /// CIDR-notation destination, or the bare keyword `"default"`:
+    /// `0.0.0.0/0`, or `::/0` when the gateway is an IPv6 address. An IPv6
+    /// default route without a gateway is `"::/0"`.
     destination: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gateway: Option<String>,
@@ -4682,9 +4686,12 @@ impl schemars::JsonSchema for DeclaredRoute {
 #[cfg(feature = "serde")]
 impl From<DeclaredRoute> for RouteRepr {
     fn from(r: DeclaredRoute) -> Self {
-        // A `0.0.0.0/0` or `::/0` destination renders as the iproute2
-        // `default` keyword for readability.
-        let destination = if r.prefix_len == 0 && r.destination.is_unspecified() {
+        // `0.0.0.0/0` renders as the iproute2 `default` keyword for
+        // readability. `::/0` is written out: `default` says no family,
+        // and reading takes it from the gateway alone, so an IPv6 default
+        // route with only a device, a type, a nexthop object or next hops
+        // came back as `0.0.0.0/0` (#928).
+        let destination = if r.prefix_len == 0 && r.destination.is_ipv4() && r.destination.is_unspecified() {
             "default".to_string()
         } else {
             format!("{}/{}", r.destination, r.prefix_len)
@@ -7653,6 +7660,37 @@ mod serde_roundtrip_tests {
         let back = NetworkConfig::from_json_str(&json).unwrap();
         assert!(back.routes()[0].destination().is_unspecified());
         assert_eq!(back.routes()[0].prefix_len(), 0);
+    }
+
+    /// #928: `::/0` is written as itself. As `default` it read back as
+    /// `0.0.0.0/0` whenever the route had no top-level gateway to take the
+    /// family from, and a stored plan's "delete ::/0 dev wg0" became
+    /// "delete 0.0.0.0/0 dev wg0".
+    #[test]
+    fn an_ipv6_default_route_reads_back_as_itself() {
+        let hop = |gw: &'static str| move |h: RouteNexthopBuilder| h.via(gw).dev("eth0");
+        let configs = [
+            NetworkConfig::new().route("::/0", |r| r.dev("wg0")),
+            NetworkConfig::new().route("::/0", |r| r.blackhole()),
+            NetworkConfig::new().route("::/0", |r| r.unreachable().metric(10)),
+            NetworkConfig::new().route("::/0", |r| r.nhid(7)),
+            NetworkConfig::new().route("::/0", |r| r.dev("wg0").src("2001:db8::1")),
+            NetworkConfig::new().route("::/0", |r| r.nexthop(hop("fe80::1")).nexthop(hop("fe80::2"))),
+            // With a gateway it read back right before, and still does.
+            NetworkConfig::new().route("::/0", |r| r.via("2001:db8::1")),
+            // The IPv4 forms are untouched.
+            NetworkConfig::new().route("0.0.0.0/0", |r| r.dev("wg0")),
+            NetworkConfig::new().route("0.0.0.0/0", |r| r.nexthop(hop("10.0.0.1")).nexthop(hop("10.0.0.2"))),
+        ];
+        for cfg in configs {
+            let cfg = cfg.expect("a valid route");
+            let json = cfg.to_json_string().expect("serialize");
+            let v6 = cfg.routes()[0].destination().is_ipv6();
+            let written = if v6 { r#""destination":"::/0""# } else { r#""destination":"default""# };
+            assert!(json.contains(written), "{json}");
+            let back = NetworkConfig::from_json_str(&json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert_eq!(back, cfg, "{json}");
+        }
     }
 
     #[test]

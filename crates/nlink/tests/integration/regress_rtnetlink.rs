@@ -157,11 +157,54 @@ fn an_ipv6_default_route_without_a_gateway_round_trips_through_json() {
         .expect("a valid route");
     let json = cfg.to_json_string().expect("the config serializes");
     let back = NetworkConfig::from_json_str(&json);
-    known_bug!(
-        928,
+    assert!(
         back.as_ref().is_ok_and(|back| *back == cfg),
         "`::/0 dev wg0` reads back as itself from {json}"
     );
+    assert!(!json.contains("0.0.0.0") && json.contains("::/0"), "{json}");
+}
+
+/// #928: a plan is stored with its routes written the same way, so a
+/// stored "delete ::/0 dev d0" must not reload as "delete 0.0.0.0/0 dev
+/// d0": that is the IPv4 default route.
+#[cfg(feature = "serde")]
+#[tokio::test]
+async fn a_stored_plan_deletes_the_ipv6_default_route_it_names() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-v6default")?;
+    let conn = ns.connection()?;
+    let base = || {
+        NetworkConfig::new()
+            .link("d0", |l| l.dummy().up())
+            .route("0.0.0.0/0", |r| r.dev("d0"))
+            .expect("a valid route")
+    };
+    let with_v6 = base().route("::/0", |r| r.dev("d0")).expect("a valid route");
+    assert!(with_v6.apply(&conn).await?.is_success(), "both default routes install");
+    let defaults = |family: &str| {
+        items(&ip_json(&ns, &[family, "route", "show", "default"]).expect("ip route show")).len()
+    };
+    assert_eq!((defaults("-4"), defaults("-6")), (1, 1), "one default route per family");
+
+    // The plan that drops the IPv6 one, through JSON and back.
+    let plan = base()
+        .diff_with_options(&conn, PlanOptions::default().previous(with_v6.clone()))
+        .await?
+        .plan();
+    let stored = serde_json::to_string(&plan).expect("a plan serializes");
+    let reloaded: nlink::netlink::config::Plan =
+        serde_json::from_str(&stored).expect("and reads back");
+    assert!(
+        reloaded.apply(&conn, ExecOptions::default()).await?.is_success(),
+        "the reloaded plan applies"
+    );
+    assert_eq!(
+        (defaults("-4"), defaults("-6")),
+        (1, 0),
+        "the reloaded plan removed the IPv6 default route and left the IPv4 one: {stored}"
+    );
+    Ok(())
 }
 
 /// The flags of VLAN `vid` on `dev`, as `bridge -j vlan show` prints them;
