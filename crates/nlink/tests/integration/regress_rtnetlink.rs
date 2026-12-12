@@ -14,7 +14,7 @@ use nlink::netlink::config::{NetworkConfig, PlanOptions};
 use nlink::netlink::devconf::Ipv4Devconf;
 use nlink::netlink::route::Ipv6Route;
 use nlink::netlink::rule::RuleBuilder;
-use nlink::netlink::srv6::{Srv6Encap, Srv6LocalBuilder};
+use nlink::netlink::srv6::{Srv6Encap, Srv6LocalBuilder, Srv6Mode};
 use nlink::reconcile::ExecOptions;
 use serde_json::Value;
 
@@ -1003,12 +1003,15 @@ fn srv6_namespace(name: &str) -> nlink::Result<TestNamespace> {
 }
 
 /// #935: every seg6local action that `ip` can install here, nlink installs
-/// too. Seven constructors left out an attribute the kernel requires, or
-/// prefixed the SRH with a mode word only `seg6` encap has.
+/// too, and as the same route. Seven constructors left out an attribute the
+/// kernel requires, or prefixed the SRH with a mode word only `seg6` encap
+/// has.
 ///
 /// `ip` goes first, on its own SID, and decides whether the action can be
 /// installed in this environment at all (End.DT4 and End.DT46 need
-/// `net.vrf.strict_mode`, which a read-only /proc/sys cannot set).
+/// `net.vrf.strict_mode`, which a read-only /proc/sys cannot set). Then
+/// the two routes are compared twice: as `ip -6 -d route show` prints
+/// them, and as `get_srv6_local_routes` reads them.
 #[tokio::test]
 async fn every_seg6local_action_ip_installs_nlink_installs_too() -> nlink::Result<()> {
     require_root!();
@@ -1019,6 +1022,8 @@ async fn every_seg6local_action_ip_installs_nlink_installs_too() -> nlink::Resul
 
     let sid = |n: u16| Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 1, n);
     let seg: Ipv6Addr = "fc00::99".parse().expect("an address");
+    let seg2: Ipv6Addr = "fc00::98".parse().expect("an address");
+    let nh6: Ipv6Addr = "fc00::fe".parse().expect("an address");
     let cases: Vec<(&str, &[&str], Srv6LocalBuilder)> = vec![
         (
             "End.DX2",
@@ -1055,15 +1060,63 @@ async fn every_seg6local_action_ip_installs_nlink_installs_too() -> nlink::Resul
             &["End.B6.Encaps", "srh", "segs", "fc00::99", "dev", "d0"],
             Srv6LocalBuilder::end_b6_encaps(sid(7), &[seg]).dev("d0"),
         ),
+        // Two segments: the order, and where the spare slot goes.
+        (
+            "End.B6 with two segments",
+            &["End.B6", "srh", "segs", "fc00::99,fc00::98", "dev", "d0"],
+            Srv6LocalBuilder::end_b6(sid(8), &[seg, seg2]).dev("d0"),
+        ),
+        (
+            "End.B6.Encaps with two segments",
+            &["End.B6.Encaps", "srh", "segs", "fc00::99,fc00::98", "dev", "d0"],
+            Srv6LocalBuilder::end_b6_encaps(sid(9), &[seg, seg2]).dev("d0"),
+        ),
+        // The five that installed before, held to the same comparison.
+        ("End", &["End", "dev", "d0"], Srv6LocalBuilder::end(sid(10)).dev("d0")),
+        (
+            "End.X",
+            &["End.X", "nh6", "fc00::fe", "dev", "d0"],
+            Srv6LocalBuilder::end_x(sid(11), nh6).dev("d0"),
+        ),
+        (
+            "End.T",
+            &["End.T", "table", "100", "dev", "d0"],
+            Srv6LocalBuilder::end_t(sid(12), 100).dev("d0"),
+        ),
+        (
+            "End.DX4 with a nexthop",
+            &["End.DX4", "nh4", "192.0.2.9", "dev", "d0"],
+            Srv6LocalBuilder::end_dx4_via(sid(13), Ipv4Addr::new(192, 0, 2, 9)).dev("d0"),
+        ),
+        (
+            "End.DX6 with a nexthop",
+            &["End.DX6", "nh6", "fc00::fe", "dev", "d0"],
+            Srv6LocalBuilder::end_dx6_via(sid(14), nh6).dev("d0"),
+        ),
+        (
+            "End.DT6",
+            &["End.DT6", "table", "100", "dev", "d0"],
+            Srv6LocalBuilder::end_dt6(sid(15), 100).dev("d0"),
+        ),
     ];
+    // A route as `ip` prints it, without its SID.
+    let shown = |sid: &str| -> String {
+        let route = ns
+            .exec("ip", &["-6", "-d", "route", "show", sid])
+            .expect("ip route show");
+        route.split_whitespace().filter(|word| *word != sid).collect::<Vec<_>>().join(" ")
+    };
     let mut compared = 0;
+    let mut wrong = Vec::new();
     for (n, (action, ip_words, builder)) in cases.into_iter().enumerate() {
-        let ip_sid = format!("fc00::2:{}/128", n + 1);
+        let n = n as u16 + 1;
+        let (ip_sid, nlink_sid) = (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 2, n), sid(n));
+        let ip_dst = format!("{ip_sid}/128");
         let mut args = vec![
             "-6",
             "route",
             "add",
-            ip_sid.as_str(),
+            ip_dst.as_str(),
             "encap",
             "seg6local",
             "action",
@@ -1075,17 +1128,41 @@ async fn every_seg6local_action_ip_installs_nlink_installs_too() -> nlink::Resul
         }
         compared += 1;
         let installed = conn.add_srv6_local(builder).await;
-        known_bug!(
-            935,
-            installed.is_ok(),
-            "{action} installs through nlink as it does through ip (got {})",
-            said(&installed)
-        );
+        if installed.is_err() {
+            wrong.push(format!(
+                "{action} installs through nlink as it does through ip (got {})",
+                said(&installed)
+            ));
+            continue;
+        }
+        let (by_ip, by_nlink) = (shown(&ip_sid.to_string()), shown(&nlink_sid.to_string()));
+        if by_ip.is_empty() || by_ip != by_nlink {
+            wrong.push(format!("{action}: ip shows its route as `{by_ip}` and nlink's as `{by_nlink}`"));
+        }
+        let routes = conn.get_srv6_local_routes().await?;
+        let read = |sid: Ipv6Addr| routes.iter().find(|r| r.sid == sid).map(|r| format!("{:?}", r.action));
+        let (by_ip, by_nlink) = (read(ip_sid), read(nlink_sid));
+        if by_ip.is_none() || by_ip != by_nlink {
+            wrong.push(format!("{action}: ip's route reads back as {by_ip:?} and nlink's as {by_nlink:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(
-        compared >= 5,
-        "ip installed {compared} of the seven actions; the test compared too few"
+        compared >= 13,
+        "ip installed {compared} of the fifteen routes; the test compared too few"
     );
+
+    // What the kernel would refuse with a bare EINVAL is refused in words.
+    let no_dev = conn.add_srv6_local(Srv6LocalBuilder::end_dx2(sid(100))).await;
+    let no_segments = conn
+        .replace_srv6_local(Srv6LocalBuilder::end_b6(sid(101), &[]).dev("d0"))
+        .await;
+    assert!(said(&no_dev).contains("End.DX2 needs the interface"), "{}", said(&no_dev));
+    assert!(said(&no_segments).contains("needs at least one segment"), "{}", said(&no_segments));
+
+    // And a SID is deleted as it was added.
+    conn.del_srv6_local(sid(1)).await?;
+    assert!(shown(&sid(1).to_string()).is_empty(), "End.DX2's route is gone");
     Ok(())
 }
 
@@ -1145,19 +1222,14 @@ async fn seg6local_routes_installed_by_ip_read_back_as_installed() -> nlink::Res
             .unwrap_or_default()
     };
     let b6 = action_of("fc00::2:1");
-    known_bug!(
-        935,
-        b6.contains("fc00::99"),
-        "End.B6 reads back with its segment fc00::99 (read {b6})"
+    assert_eq!(
+        b6, "EndB6 { segments: [fc00::99] }",
+        "End.B6 reads back with its segment, and without the spare slot"
     );
     match dt4 {
         Ok(_) => {
             let dt4 = action_of("fc00::2:2");
-            known_bug!(
-                935,
-                dt4.contains("100"),
-                "End.DT4 reads back with vrftable 100 (read {dt4})"
-            );
+            assert_eq!(dt4, "EndDT4 { table: 100 }", "End.DT4 reads back with its vrftable");
         }
         Err(e) => eprintln!("End.DT4: ip cannot install it here, not compared: {e}"),
     }
@@ -1213,10 +1285,45 @@ async fn an_inline_seg6_encap_carries_the_slots_ip_sends() -> nlink::Result<()> 
     };
     let (by_ip, by_nlink) = (segs("fc00:5::/64"), segs("fc00:6::/64"));
     assert!(!by_ip.is_empty(), "ip's route lists its segments");
-    known_bug!(
-        935,
+    assert!(
         by_nlink == by_ip,
         "the inline SRH nlink sends has the slots ip sends (ip {by_ip:?}, nlink {by_nlink:?})"
     );
+
+    // Two segments, in every mode `ip` and the kernel both know here: the
+    // order of the slots, and the spare one in inline mode alone.
+    let seg2: Ipv6Addr = "fc00::98".parse().expect("an address");
+    let modes = [
+        ("inline", Srv6Encap::inline()),
+        ("encap", Srv6Encap::encap()),
+        ("encap.red", Srv6Encap::encap().mode(Srv6Mode::EncapRed)),
+    ];
+    let mut compared = 0;
+    for (n, (mode, encap)) in modes.into_iter().enumerate() {
+        let (ip_dst, nlink_dst) = (format!("fc00:{}::/64", 0x10 + n), format!("fc00:{}::/64", 0x20 + n));
+        let by_ip = ns.exec(
+            "ip",
+            &[
+                "-6", "route", "add", &ip_dst, "encap", "seg6", "mode", mode, "segs", "fc00::99,fc00::98", "dev",
+                "d0",
+            ],
+        );
+        if let Err(e) = by_ip {
+            eprintln!("mode {mode}: ip cannot install it here, not compared: {e}");
+            continue;
+        }
+        compared += 1;
+        let prefix: Ipv6Addr = nlink_dst.trim_end_matches("/64").parse().expect("an address");
+        conn.add_route(
+            Ipv6Route::new(prefix, 64)
+                .dev("d0")
+                .srv6_encap(encap.segment(seg).segment(seg2)),
+        )
+        .await?;
+        let (by_ip, by_nlink) = (segs(&ip_dst), segs(&nlink_dst));
+        assert_eq!(by_nlink, by_ip, "mode {mode}: the slots nlink sends are the ones ip sends");
+        assert!(by_ip.len() >= 2, "mode {mode}: ip's route lists its segments ({by_ip:?})");
+    }
+    assert!(compared >= 2, "ip installed {compared} of the three modes");
     Ok(())
 }

@@ -287,8 +287,9 @@ impl Srv6Encap {
 
     /// Add a segment to the list.
     ///
-    /// Segments are added in order from first to last. The first segment
-    /// is the final destination.
+    /// Segments are visited in the order they are added, as in
+    /// `ip route … encap seg6 … segs A,B`: the first one added is where the
+    /// packet goes first, and the last one is its final segment.
     pub fn segment(mut self, seg: Ipv6Addr) -> Self {
         self.segments.push(seg);
         self
@@ -315,28 +316,11 @@ impl Srv6Encap {
         self.mode
     }
 
-    /// Build the SRH (Segment Routing Header) for netlink.
-    ///
-    /// The SRH format is:
-    /// - Ipv6SrHdr (8 bytes)
-    /// - Segments in reverse order (each 16 bytes)
+    /// Build the SRH (Segment Routing Header) for netlink: see
+    /// [`srh_bytes`]. Inline mode inserts the SRH into the packet, so it
+    /// has the spare slot.
     fn build_srh(&self) -> Vec<u8> {
-        if self.segments.is_empty() {
-            return Vec::new();
-        }
-
-        let num_segments = self.segments.len() as u8;
-        let hdr = Ipv6SrHdr::new(num_segments);
-
-        let mut data = Vec::with_capacity(Ipv6SrHdr::SIZE + self.segments.len() * 16);
-        data.extend_from_slice(hdr.as_bytes());
-
-        // Segments are stored in reverse order (last segment first in memory)
-        for seg in self.segments.iter().rev() {
-            data.extend_from_slice(&seg.octets());
-        }
-
-        data
+        srh_bytes(&self.segments, self.mode == Srv6Mode::Inline)
     }
 
     /// Write the encapsulation to a message builder.
@@ -359,6 +343,52 @@ impl Srv6Encap {
 
         builder.nest_end(encap_nest);
     }
+}
+
+/// An SRH as the kernel takes it in a route: an [`Ipv6SrHdr`], then the
+/// slots, each 16 bytes, last segment first.
+///
+/// `spare` adds one zero slot in front, as `ip` does (`parse_srh` in
+/// `iproute_lwtunnel.c`) for an SRH that is inserted into a packet rather
+/// than put in a new outer header: inline mode, and End.B6. The kernel
+/// writes the packet's original destination into slot 0 on the way out, so
+/// without the spare slot it wrote over the last segment (#935).
+fn srh_bytes(segments: &[Ipv6Addr], spare: bool) -> Vec<u8> {
+    if segments.is_empty() {
+        return Vec::new();
+    }
+
+    let slots = segments.len() + usize::from(spare);
+    let hdr = Ipv6SrHdr::new(slots as u8);
+
+    let mut data = Vec::with_capacity(Ipv6SrHdr::SIZE + slots * 16);
+    data.extend_from_slice(hdr.as_bytes());
+    if spare {
+        data.extend_from_slice(&Ipv6Addr::UNSPECIFIED.octets());
+    }
+    for seg in segments.iter().rev() {
+        data.extend_from_slice(&seg.octets());
+    }
+
+    data
+}
+
+/// The segments of an SRH in a route, in the order they are visited.
+fn srh_segments(srh: &[u8]) -> Vec<Ipv6Addr> {
+    let Some(hdr) = Ipv6SrHdr::from_bytes(srh) else {
+        return Vec::new();
+    };
+    let slots = &srh[Ipv6SrHdr::SIZE..];
+    let count = (hdr.first_segment as usize + 1).min(slots.len() / 16);
+    let mut segments: Vec<Ipv6Addr> = slots
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .take(count)
+        .map(|slot| Ipv6Addr::from(*slot))
+        .collect();
+    segments.reverse();
+    segments
 }
 
 // ============================================================================
@@ -424,6 +454,7 @@ impl Srv6LocalRoute {
         let mut sid = Ipv6Addr::UNSPECIFIED;
         let mut action_type = 0u32;
         let mut table = None;
+        let mut vrftable = None;
         let mut nh4 = None;
         let mut nh6 = None;
         let mut oif = None;
@@ -471,26 +502,16 @@ impl Srv6LocalRoute {
                                     local_payload[..16].try_into().unwrap_or([0; 16]);
                                 nh6 = Some(Ipv6Addr::from(bytes));
                             }
-                            x if x == seg6_local::SRH
-                                // Parse SRH: skip mode (4 bytes) + header (8 bytes)
-                                && local_payload.len() >= 12 =>
-                            {
-                                let srh_data = &local_payload[4..];
-                                if let Some(hdr) = Ipv6SrHdr::from_bytes(srh_data) {
-                                    let seg_data = &srh_data[Ipv6SrHdr::SIZE..];
-                                    let num_segs = (hdr.first_segment as usize) + 1;
-                                    for i in 0..num_segs {
-                                        let offset = i * 16;
-                                        if offset + 16 <= seg_data.len() {
-                                            let bytes: [u8; 16] = seg_data[offset..offset + 16]
-                                                .try_into()
-                                                .unwrap_or([0; 16]);
-                                            srh_segments.push(Ipv6Addr::from(bytes));
-                                        }
-                                    }
-                                    // Reverse to get original order
-                                    srh_segments.reverse();
-                                }
+                            x if x == seg6_local::VRFTABLE && local_payload.len() >= 4 => {
+                                vrftable = Some(u32::from_ne_bytes(
+                                    local_payload[..4].try_into().unwrap_or([0; 4]),
+                                ));
+                            }
+                            // The SRH itself. Only `SEG6_IPTUNNEL_SRH` has a
+                            // mode word in front of it; reading one here put
+                            // every segment four bytes off (#935).
+                            x if x == seg6_local::SRH => {
+                                srh_segments = self::srh_segments(local_payload);
                             }
                             x if x == seg6_local::OIF && local_payload.len() >= 4 => {
                                 oif = Some(u32::from_ne_bytes(
@@ -520,20 +541,35 @@ impl Srv6LocalRoute {
                 table: table.unwrap_or(0),
             },
             seg6_local_action::END_DX2 => Srv6Action::EndDX2,
-            seg6_local_action::END_DX4 => Srv6Action::EndDX4 { nexthop: nh4 },
-            seg6_local_action::END_DX6 => Srv6Action::EndDX6 { nexthop: nh6 },
+            // The kernel requires a nexthop for both, and an unspecified
+            // one means "the inner packet's destination": what the builder
+            // sends for `None`.
+            seg6_local_action::END_DX4 => Srv6Action::EndDX4 {
+                nexthop: nh4.filter(|nh| !nh.is_unspecified()),
+            },
+            seg6_local_action::END_DX6 => Srv6Action::EndDX6 {
+                nexthop: nh6.filter(|nh| !nh.is_unspecified()),
+            },
+            // End.DT4 and End.DT46 name their table as a VRF's
+            // (`SEG6_LOCAL_VRFTABLE`); End.DT6 can do either.
             seg6_local_action::END_DT4 => Srv6Action::EndDT4 {
-                table: table.unwrap_or(0),
+                table: vrftable.or(table).unwrap_or(0),
             },
             seg6_local_action::END_DT6 => Srv6Action::EndDT6 {
-                table: table.unwrap_or(0),
+                table: table.or(vrftable).unwrap_or(0),
             },
             seg6_local_action::END_DT46 => Srv6Action::EndDT46 {
-                table: table.unwrap_or(0),
+                table: vrftable.or(table).unwrap_or(0),
             },
-            seg6_local_action::END_B6 => Srv6Action::EndB6 {
-                segments: srh_segments.clone(),
-            },
+            seg6_local_action::END_B6 => {
+                // Not the spare slot the SRH is installed with.
+                if srh_segments.len() > 1 && srh_segments.last().is_some_and(Ipv6Addr::is_unspecified) {
+                    srh_segments.pop();
+                }
+                Srv6Action::EndB6 {
+                    segments: srh_segments,
+                }
+            }
             seg6_local_action::END_B6_ENCAP => Srv6Action::EndB6Encaps {
                 segments: srh_segments,
             },
@@ -630,7 +666,9 @@ impl Srv6LocalBuilder {
 
     /// Create an End.DX2 action route.
     ///
-    /// End.DX2 action: decapsulate and forward as L2 frame.
+    /// End.DX2 action: decapsulate and forward as L2 frame, out of the
+    /// route's device: [`dev`](Self::dev) or [`oif`](Self::oif) is
+    /// required, and is sent as the action's `oif` too.
     pub fn end_dx2(sid: Ipv6Addr) -> Self {
         Self {
             sid,
@@ -641,8 +679,9 @@ impl Srv6LocalBuilder {
 
     /// Create an End.DX4 action route.
     ///
-    /// End.DX4 action: decapsulate and forward the IPv4 packet.
-    /// Optionally specify a next hop.
+    /// End.DX4 action: decapsulate and forward the IPv4 packet to its own
+    /// destination (`nh4 0.0.0.0`). [`end_dx4_via`](Self::end_dx4_via)
+    /// names a next hop.
     pub fn end_dx4(sid: Ipv6Addr) -> Self {
         Self {
             sid,
@@ -664,8 +703,9 @@ impl Srv6LocalBuilder {
 
     /// Create an End.DX6 action route.
     ///
-    /// End.DX6 action: decapsulate and forward the IPv6 packet.
-    /// Optionally specify a next hop.
+    /// End.DX6 action: decapsulate and forward the IPv6 packet to its own
+    /// destination (`nh6 ::`). [`end_dx6_via`](Self::end_dx6_via) names a
+    /// next hop.
     pub fn end_dx6(sid: Ipv6Addr) -> Self {
         Self {
             sid,
@@ -687,8 +727,9 @@ impl Srv6LocalBuilder {
 
     /// Create an End.DT4 action route.
     ///
-    /// End.DT4 action: decapsulate and lookup the IPv4 packet in
-    /// the specified routing table.
+    /// End.DT4 action: decapsulate and lookup the IPv4 packet in the
+    /// table of a VRF (`vrftable`). The kernel wants a VRF device with
+    /// that table, and `net.vrf.strict_mode=1`.
     pub fn end_dt4(sid: Ipv6Addr, table: u32) -> Self {
         Self {
             sid,
@@ -711,8 +752,8 @@ impl Srv6LocalBuilder {
 
     /// Create an End.DT46 action route.
     ///
-    /// End.DT46 action: decapsulate and lookup either IPv4 or IPv6
-    /// in the specified routing table.
+    /// End.DT46 action: decapsulate and lookup either IPv4 or IPv6 in the
+    /// table of a VRF (`vrftable`), as for [`end_dt4`](Self::end_dt4).
     pub fn end_dt46(sid: Ipv6Addr, table: u32) -> Self {
         Self {
             sid,
@@ -764,24 +805,20 @@ impl Srv6LocalBuilder {
         self.dev.as_ref()
     }
 
-    /// Build an SRH for B6 actions.
-    fn build_srh(segments: &[Ipv6Addr]) -> Vec<u8> {
-        if segments.is_empty() {
-            return Vec::new();
+    /// What the kernel would refuse with a bare `EINVAL`, said in words.
+    fn check(&self) -> Result<()> {
+        match &self.action {
+            Srv6Action::EndDX2 if self.dev.is_none() => Err(Error::invalid_message(
+                "srv6: End.DX2 needs the interface to send the frame out of (`.dev()` or `.oif()`)",
+            )),
+            Srv6Action::EndB6 { segments } | Srv6Action::EndB6Encaps { segments } if segments.is_empty() => {
+                Err(Error::invalid_message(format!(
+                    "srv6: {} needs at least one segment",
+                    self.action.name()
+                )))
+            }
+            _ => Ok(()),
         }
-
-        let num_segments = segments.len() as u8;
-        let hdr = Ipv6SrHdr::new(num_segments);
-
-        let mut data = Vec::with_capacity(Ipv6SrHdr::SIZE + segments.len() * 16);
-        data.extend_from_slice(hdr.as_bytes());
-
-        // Segments in reverse order
-        for seg in segments.iter().rev() {
-            data.extend_from_slice(&seg.octets());
-        }
-
-        data
     }
 
     /// Write the SRv6 local route to a message builder.
@@ -822,34 +859,47 @@ impl Srv6LocalBuilder {
             Srv6Action::EndT { table } => {
                 builder.append_attr_u32(seg6_local::TABLE, *table);
             }
+            // The kernel requires the nexthop of both; an unspecified one
+            // is "the inner packet's destination", what `ip` sends for
+            // `nh4 0.0.0.0` (#935).
             Srv6Action::EndDX4 { nexthop } => {
-                if let Some(nh) = nexthop {
-                    builder.append_attr(seg6_local::NH4, &nh.octets());
-                }
+                let nh = nexthop.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                builder.append_attr(seg6_local::NH4, &nh.octets());
             }
             Srv6Action::EndDX6 { nexthop } => {
-                if let Some(nh) = nexthop {
-                    builder.append_attr(seg6_local::NH6, &nh.octets());
-                }
+                let nh = nexthop.unwrap_or(Ipv6Addr::UNSPECIFIED);
+                builder.append_attr(seg6_local::NH6, &nh.octets());
             }
-            Srv6Action::EndDT4 { table }
-            | Srv6Action::EndDT6 { table }
-            | Srv6Action::EndDT46 { table } => {
+            // End.DT4 and End.DT46 take a VRF's table and nothing else;
+            // `SEG6_LOCAL_TABLE` was `EINVAL` for both (#935). End.DT6
+            // takes either and keeps the plain table.
+            Srv6Action::EndDT4 { table } | Srv6Action::EndDT46 { table } => {
+                builder.append_attr_u32(seg6_local::VRFTABLE, *table);
+            }
+            Srv6Action::EndDT6 { table } => {
                 builder.append_attr_u32(seg6_local::TABLE, *table);
             }
-            Srv6Action::EndB6 { segments } | Srv6Action::EndB6Encaps { segments } => {
+            // The SRH alone: the mode word in front of it belongs to
+            // `SEG6_IPTUNNEL_SRH` (#935). End.B6 inserts its SRH into the
+            // packet, so it has the spare slot; End.B6.Encaps adds an
+            // outer header and does not.
+            Srv6Action::EndB6 { segments } => {
                 if !segments.is_empty() {
-                    // SEG6_LOCAL_SRH: mode (4 bytes) + SRH
-                    let mut srh_data = Vec::new();
-                    srh_data.extend_from_slice(&seg6_mode::ENCAP.to_ne_bytes());
-                    srh_data.extend_from_slice(&Self::build_srh(segments));
-                    builder.append_attr(seg6_local::SRH, &srh_data);
+                    builder.append_attr(seg6_local::SRH, &srh_bytes(segments, true));
                 }
             }
-            Srv6Action::End
-            | Srv6Action::EndDX2
-            | Srv6Action::EndBPF
-            | Srv6Action::Unknown { .. } => {}
+            Srv6Action::EndB6Encaps { segments } => {
+                if !segments.is_empty() {
+                    builder.append_attr(seg6_local::SRH, &srh_bytes(segments, false));
+                }
+            }
+            // The frame leaves by the route's device (#935).
+            Srv6Action::EndDX2 => {
+                if let Some(idx) = ifindex {
+                    builder.append_attr_u32(seg6_local::OIF, idx);
+                }
+            }
+            Srv6Action::End | Srv6Action::EndBPF | Srv6Action::Unknown { .. } => {}
         }
 
         builder.nest_end(encap_nest);
@@ -950,6 +1000,7 @@ impl Connection<Route> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "add_srv6_local"))]
     pub async fn add_srv6_local(&self, builder: Srv6LocalBuilder) -> Result<()> {
+        builder.check()?;
         let ifindex = self.resolve_srv6_interface(&builder).await?;
         let mut msg = MessageBuilder::new(
             NlMsgType::RTM_NEWROUTE,
@@ -964,6 +1015,7 @@ impl Connection<Route> {
     /// Replace an SRv6 local route (add or update).
     #[tracing::instrument(level = "debug", skip_all, fields(method = "replace_srv6_local"))]
     pub async fn replace_srv6_local(&self, builder: Srv6LocalBuilder) -> Result<()> {
+        builder.check()?;
         let ifindex = self.resolve_srv6_interface(&builder).await?;
         let mut msg = MessageBuilder::new(
             NlMsgType::RTM_NEWROUTE,
@@ -1043,6 +1095,109 @@ mod tests {
         let srh = encap.build_srh();
         // Header (8) + 1 segment (16) = 24 bytes
         assert_eq!(srh.len(), 24);
+    }
+
+    /// #935: an SRH that is inserted into a packet has a spare slot 0, as
+    /// `ip` builds it; one that goes in a new outer header does not. The
+    /// segments follow last first, and read back in the order given.
+    #[test]
+    fn an_inserted_srh_has_a_spare_slot() {
+        let a: Ipv6Addr = "fc00::99".parse().unwrap();
+        let b: Ipv6Addr = "fc00::98".parse().unwrap();
+
+        let plain = srh_bytes(&[a, b], false);
+        // hdrlen 4 (two slots), type 4, segments_left 1, first_segment 1.
+        assert_eq!(plain[..8], [0, 4, 4, 1, 1, 0, 0, 0]);
+        assert_eq!(plain[8..24], b.octets());
+        assert_eq!(plain[24..], a.octets());
+        assert_eq!(srh_segments(&plain), [a, b]);
+
+        let spare = srh_bytes(&[a, b], true);
+        assert_eq!(spare[..8], [0, 6, 4, 2, 2, 0, 0, 0]);
+        assert_eq!(spare[8..24], [0; 16]);
+        assert_eq!(spare[24..40], b.octets());
+        assert_eq!(spare[40..], a.octets());
+        assert_eq!(srh_segments(&spare), [a, b, Ipv6Addr::UNSPECIFIED]);
+
+        assert_eq!(Srv6Encap::inline().segment(a).build_srh().len(), 8 + 32);
+        for mode in [Srv6Mode::Encap, Srv6Mode::L2Encap, Srv6Mode::EncapRed, Srv6Mode::L2EncapRed] {
+            assert_eq!(Srv6Encap::encap().mode(mode).segment(a).build_srh().len(), 8 + 16, "{mode:?}");
+        }
+
+        // A header that claims more slots than the attribute holds.
+        assert_eq!(srh_segments(&spare[..24]), [Ipv6Addr::UNSPECIFIED]);
+        assert!(srh_segments(&spare[..4]).is_empty());
+    }
+
+    /// The seg6local attributes of a builder's message: `(type, payload)`.
+    fn local_attrs(builder: &Srv6LocalBuilder, ifindex: Option<u32>) -> Vec<(u16, Vec<u8>)> {
+        let mut msg = MessageBuilder::new(NlMsgType::RTM_NEWROUTE, 0);
+        builder.write_to(&mut msg, ifindex);
+        let bytes = msg.finish();
+        let encap = AttrIter::new(&bytes[NLMSG_HDRLEN + RtMsg::SIZE..])
+            .find(|(ty, _)| RtaAttr::from(*ty) == RtaAttr::Encap)
+            .expect("an RTA_ENCAP")
+            .1;
+        AttrIter::new(encap).map(|(ty, payload)| (ty, payload.to_vec())).collect()
+    }
+
+    /// What a builder's message reads back as.
+    fn round_trip(builder: &Srv6LocalBuilder, ifindex: Option<u32>) -> Srv6LocalRoute {
+        let mut msg = MessageBuilder::new(NlMsgType::RTM_NEWROUTE, 0);
+        builder.write_to(&mut msg, ifindex);
+        Srv6LocalRoute::parse(&msg.finish()[NLMSG_HDRLEN..]).expect("a seg6local route")
+    }
+
+    /// #935: each action is sent with the attributes the kernel's
+    /// `seg6_action_table` requires of it, and reads back as it was built.
+    #[test]
+    fn each_seg6local_action_carries_what_the_kernel_requires() {
+        let sid: Ipv6Addr = "fc00:1::1".parse().unwrap();
+        let seg: Ipv6Addr = "fc00::99".parse().unwrap();
+        let types = |b: &Srv6LocalBuilder, ifindex| -> Vec<u16> {
+            local_attrs(b, ifindex).iter().map(|(ty, _)| *ty).collect()
+        };
+        use seg6_local::{ACTION, NH4, NH6, OIF, SRH, TABLE, VRFTABLE};
+
+        // A nexthop even when none was given: zero.
+        let dx4 = Srv6LocalBuilder::end_dx4(sid);
+        assert_eq!(local_attrs(&dx4, None)[1], (NH4, vec![0; 4]));
+        let dx6 = Srv6LocalBuilder::end_dx6(sid);
+        assert_eq!(local_attrs(&dx6, None)[1], (NH6, vec![0; 16]));
+        assert_eq!(round_trip(&dx4, None).action, Srv6Action::EndDX4 { nexthop: None });
+        assert_eq!(round_trip(&dx6, None).action, Srv6Action::EndDX6 { nexthop: None });
+        let via = Srv6LocalBuilder::end_dx4_via(sid, Ipv4Addr::new(192, 0, 2, 9));
+        assert_eq!(round_trip(&via, None).action, via.action);
+
+        // A VRF's table for End.DT4 and End.DT46, a plain one for End.DT6
+        // and End.T.
+        for b in [Srv6LocalBuilder::end_dt4(sid, 100), Srv6LocalBuilder::end_dt46(sid, 100)] {
+            assert_eq!(types(&b, None), [ACTION, VRFTABLE], "{}", b.action.name());
+            assert_eq!(round_trip(&b, None).action, b.action);
+            assert_eq!(round_trip(&b, None).table(), Some(100));
+        }
+        for b in [Srv6LocalBuilder::end_dt6(sid, 100), Srv6LocalBuilder::end_t(sid, 100)] {
+            assert_eq!(types(&b, None), [ACTION, TABLE], "{}", b.action.name());
+            assert_eq!(round_trip(&b, None).action, b.action);
+        }
+
+        // End.DX2 names the device it sends the frame out of.
+        let dx2 = Srv6LocalBuilder::end_dx2(sid).oif(7);
+        assert_eq!(local_attrs(&dx2, Some(7))[1], (OIF, 7u32.to_ne_bytes().to_vec()));
+        assert_eq!(round_trip(&dx2, Some(7)).oif, Some(7));
+        assert!(Srv6LocalBuilder::end_dx2(sid).check().is_err());
+        assert!(dx2.check().is_ok());
+
+        // The SRH with no mode word in front: 8 + 16 bytes per slot, and
+        // End.B6 alone has the spare one.
+        let b6 = Srv6LocalBuilder::end_b6(sid, &[seg]);
+        let b6_encaps = Srv6LocalBuilder::end_b6_encaps(sid, &[seg]);
+        assert_eq!(local_attrs(&b6, None)[1], (SRH, srh_bytes(&[seg], true)));
+        assert_eq!(local_attrs(&b6_encaps, None)[1], (SRH, srh_bytes(&[seg], false)));
+        assert_eq!(round_trip(&b6, None).action, b6.action);
+        assert_eq!(round_trip(&b6_encaps, None).action, b6_encaps.action);
+        assert!(Srv6LocalBuilder::end_b6(sid, &[]).check().is_err());
+        assert!(Srv6LocalBuilder::end_b6_encaps(sid, &[]).check().is_err());
     }
 
     #[test]
