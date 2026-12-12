@@ -42,6 +42,37 @@ feature, as checked with `cargo +1.88.0 check --workspace --all-targets
 it there; raise the MSRV only in a minor release, and say so in the
 CHANGELOG.
 
+## Landing a change
+
+**The changelog is fragments.** A change announces itself with one file
+under `changelog.d/<category>/` (`breaking`, `fixed`, `added`, `changed`,
+`docs`), not with an edit to `CHANGELOG.md`:
+
+```bash
+scripts/changelog.py new fixed 926-rule-delete    # then write the bullet
+```
+
+Every pull request used to edit the top of `CHANGELOG.md`, so each merge
+conflicted with every other open pull request, and since a branch must be
+up to date to merge, each conflict cost a rebase and a CI run. A pull
+request that changes `crates/*/src/` or `bins/*/src/` owes a fragment (the
+`audits` job runs `scripts/changelog.py check --base`); when a user would
+notice nothing, `changelog.d/internal/<slug>.md` says why, and is dropped at
+release. `scripts/cut-release.sh` folds the fragments into `[Unreleased]`
+before it promotes it. `changelog.d/README.md` has the format.
+
+**`scripts/land-pr.sh <n>` lands a pull request unattended.** Run it in the
+branch's checkout. It rebases when the branch is behind, waits for CI and
+for the review, goes round again if master moved meanwhile, merges with a
+merge commit, and checks master has the commit. It stops without merging on
+red CI, a blocking review or a rebase conflict. Forgejo has no merge queue;
+run it for one pull request after another.
+
+**Batch by area.** One pull request per issue costs one CI run and one
+review each, in series. Fixes in one area go in one pull request, one commit
+per issue, each commit and the description carrying its own `Closes #N`
+line.
+
 ## Integration tests
 
 Live under `crates/nlink/tests/integration/` and require root +
@@ -141,7 +172,7 @@ to both the guard step and `NLINK_TEST_STRICT_MODULES` in
 | Binaries | `bins/{ip,tc,ss,nft,wifi,devlink}` | CLI demos consuming the library |
 | Recipes | `docs/recipes/` | End-to-end markdown walkthroughs |
 | Examples | `crates/nlink/examples/` | Runnable demos per subsystem |
-| Plans | GitHub issues + `CHANGELOG.md ## [Unreleased]` | In-flight work + roadmap (a per-cycle `plans/` dir is recreated when a cycle opens and deleted at cut) |
+| Plans | Forge issues + `changelog.d/` | In-flight work + roadmap (a per-cycle `plans/` dir is recreated when a cycle opens and deleted at cut) |
 
 Inside `crates/nlink/src/`:
 - `netlink/` — the core protocol stack (always built). Submodules
@@ -1188,9 +1219,9 @@ is-empty assertion; `unchanged_declared_qdiscs_are_not_replaced_on_reapply`
 existed and could only exercise kernel defaults for three of its kinds,
 because nothing could set a value. Both bugs sat behind a green suite.
 
-**The next cycle is open on `master`** — new work lands in
-`CHANGELOG.md ## [Unreleased]` and is promoted to the next `## [X.Y.0]` at
-cut time. The workspace version stays at the last release until a cycle's
+**The next cycle is open on `master`** — new work lands as a fragment under
+`changelog.d/` (see "Landing a change") and is promoted to the next
+`## [X.Y.0]` at cut time. The workspace version stays at the last release until a cycle's
 first breaking PR bumps it (the cargo-semver-checks convention).
 
 0.27.0 was the declarative-configuration cycle, and its lesson is narrower
@@ -1260,12 +1291,12 @@ checks and prints every command without changing anything (#358). It walks the
 flow the 0.27–0.29 cuts used, on this Forgejo forge with `fj`:
 
 1. Pre-flight: `fj` signed in, clean tree on an up-to-date master, workspace
-   version == X.Y.Z, no tag yet, a non-empty `[Unreleased]`, the migration
+   version == X.Y.Z, no tag yet, fragments or a non-empty `[Unreleased]`, the migration
    guide for a minor release (and its row in the guides' README), README in
    sync.
-2. A `release/X.Y.Z` branch with one commit `X.Y.Z`: `[Unreleased]` promoted
-   to `[X.Y.Z] - date`, plus the CLAUDE.md "Active work" update, made while
-   the script waits.
+2. A `release/X.Y.Z` branch with one commit `X.Y.Z`: the `changelog.d/`
+   fragments folded into `[Unreleased]`, that promoted to `[X.Y.Z] - date`,
+   plus the CLAUDE.md "Active work" update, made while the script waits.
 3. `cargo publish -p nlink-macros --dry-run` (see the gotcha below).
 4. Push, open "release: X.Y.Z", wait until every check passes (`--from 4`
    resumes a wait cut short).

@@ -119,6 +119,22 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
+        with:
+          # The changelog check diffs against the merge base.
+          fetch-depth: 0
+      # One file per change under changelog.d/, so open pull requests do not
+      # conflict on CHANGELOG.md. A pull request that changes source owes a
+      # fragment (changelog.d/README.md).
+      - name: Changelog fragments
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            python3 scripts/changelog.py check --base "origin/$BASE_REF"
+          else
+            python3 scripts/changelog.py check
+          fi
+      - run: bash scripts/test-changelog.sh
       - run: bash scripts/audit-example-features.sh
       - run: bash scripts/check-readme.sh
       - run: bash scripts/audit-example-registration.sh
