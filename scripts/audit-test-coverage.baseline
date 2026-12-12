@@ -72,8 +72,6 @@ crates/nlink/src/netlink/connection.rs::dump_typed
 crates/nlink/src/netlink/connection.rs::get_bond_info
 crates/nlink/src/netlink/connection.rs::get_bond_slaves
 crates/nlink/src/netlink/connection.rs::get_family_id
-crates/nlink/src/netlink/connection.rs::get_filters
-crates/nlink/src/netlink/connection.rs::get_filters_by_parent
 crates/nlink/src/netlink/connection.rs::get_interface_names
 crates/nlink/src/netlink/connection.rs::get_neighbors_by_name
 crates/nlink/src/netlink/connection.rs::get_netem_by_index
@@ -133,16 +131,10 @@ crates/nlink/src/netlink/fib_lookup.rs::lookup_with_options
 crates/nlink/src/netlink/filter.rs::add_filter_by_index
 crates/nlink/src/netlink/filter.rs::attach_bpf
 crates/nlink/src/netlink/filter.rs::attach_bpf_by_index
-crates/nlink/src/netlink/filter.rs::change_filter
-crates/nlink/src/netlink/filter.rs::change_filter_by_index
 crates/nlink/src/netlink/filter.rs::change_filter_by_index_full
 crates/nlink/src/netlink/filter.rs::del_filter_in_chain_by_index
-crates/nlink/src/netlink/filter.rs::detach_bpf
-crates/nlink/src/netlink/filter.rs::detach_bpf_by_index
 crates/nlink/src/netlink/filter.rs::flush_filters_by_index
-crates/nlink/src/netlink/filter.rs::list_bpf_programs
 crates/nlink/src/netlink/filter.rs::list_bpf_programs_by_index
-crates/nlink/src/netlink/filter.rs::replace_filter_by_index
 crates/nlink/src/netlink/filter.rs::replace_filter_by_index_full
 crates/nlink/src/netlink/genl/devlink/connection.rs::add_rate
 crates/nlink/src/netlink/genl/devlink/connection.rs::del_rate
