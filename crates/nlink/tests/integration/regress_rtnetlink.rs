@@ -60,8 +60,7 @@ async fn a_rule_prefix_that_does_not_parse_does_not_become_from_all() -> nlink::
     let from_all = rules(&ns)
         .iter()
         .any(|r| text(&r["table"]) == "100" && text(&r["src"]) == "all");
-    known_bug!(
-        926,
+    assert!(
         added.is_err() || !from_all,
         "a rule whose prefix does not parse is refused, not installed as `from all lookup 100`"
     );
@@ -101,13 +100,27 @@ async fn a_rule_delete_that_names_nothing_is_refused() -> nlink::Result<()> {
         .await;
 
     assert!(has(100), "the seeded rule is not what the delete named");
-    known_bug!(
-        926,
+    assert!(
         deleted.is_err() && has(0),
         "a delete that names nothing is refused and the local rule stays (got {}, local rule present: {})",
         said(&deleted),
         has(0)
     );
+
+    // With no bad address either: nothing named at all, in each form.
+    let bare = conn.del_rule(RuleBuilder::v4()).await;
+    let bare_if_exists = conn.del_rule_if_exists(RuleBuilder::v4().invert()).await;
+    assert!(
+        bare.is_err() && bare_if_exists.is_err() && has(0) && has(100),
+        "an empty delete is refused (got {} and {}): {:?}",
+        said(&bare),
+        said(&bare_if_exists),
+        rules(&ns)
+    );
+    // A delete that names the seeded rule's selector still removes it, and
+    // only it.
+    conn.del_rule(RuleBuilder::v4().from_prefix("10.1.0.0", 16)).await?;
+    assert!(!has(100) && has(0), "{:?}", rules(&ns));
     Ok(())
 }
 

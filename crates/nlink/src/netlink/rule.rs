@@ -6,6 +6,8 @@
 //!
 //! ```no_run
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::net::Ipv4Addr;
+//!
 //! use nlink::netlink::{Connection, Route};
 //! use nlink::netlink::rule::RuleBuilder;
 //!
@@ -15,7 +17,7 @@
 //! conn.add_rule(
 //!     RuleBuilder::v4()
 //!         .priority(100)
-//!         .from_prefix("10.0.0.0", 8)
+//!         .from_v4(Ipv4Addr::new(10, 0, 0, 0), 8)
 //!         .table(100)
 //! ).await?;
 //!
@@ -23,7 +25,7 @@
 //! conn.add_rule(
 //!     RuleBuilder::v4()
 //!         .priority(200)
-//!         .to_prefix("192.168.99.0", 24)
+//!         .to_v4(Ipv4Addr::new(192, 168, 99, 0), 24)
 //!         .blackhole()
 //! ).await?;
 //!
@@ -35,12 +37,27 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Deletes
+//!
+//! The kernel reads every field a delete leaves out as "any", and removes
+//! the first rule that matches what is left. A delete that names nothing
+//! would therefore remove the first rule there is, which is `0: from all
+//! lookup local`. [`RuleBuilder::build_delete`] refuses one (#926), as `ip
+//! rule del` does:
+//!
+//! ```
+//! use nlink::netlink::rule::RuleBuilder;
+//!
+//! assert!(RuleBuilder::v4().build_delete().is_err());
+//! assert!(RuleBuilder::v4().priority(100).build_delete().is_ok());
+//! ```
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::{
     builder::MessageBuilder,
-    error::Result,
+    error::{Error, Result},
     message::{NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NlMsgType},
     types::rule::{FibRuleAction, FibRuleHdr, FraAttr},
 };
@@ -78,6 +95,10 @@ pub struct RuleBuilder {
     protocol: Option<u8>,
     invert: bool,
     suppress_prefixlen: Option<u32>,
+    /// What a string setter could not parse. The message is not built
+    /// while this is set: a selector that was dropped left a rule that
+    /// matches everything (#926).
+    invalid: Option<String>,
 }
 
 impl RuleBuilder {
@@ -102,6 +123,7 @@ impl RuleBuilder {
             protocol: None,
             invert: false,
             suppress_prefixlen: None,
+            invalid: None,
         }
     }
 
@@ -129,11 +151,27 @@ impl RuleBuilder {
     }
 
     /// Set the source prefix from a string address and prefix length.
+    ///
+    /// The address is an IP address alone (`"10.0.0.0"`, not
+    /// `"10.0.0.0/8"`). One that does not parse makes
+    /// [`build`](Self::build) and [`build_delete`](Self::build_delete)
+    /// fail, and so every call that takes this builder. Until 0.34 it was
+    /// dropped, and the rule went out with no source at all: an add
+    /// installed `from all`, and a delete removed the first rule that
+    /// matched the rest (#926). [`from_addr`](Self::from_addr),
+    /// [`from_v4`](Self::from_v4) and [`from_v6`](Self::from_v6) take an
+    /// address that cannot be wrong.
+    ///
+    /// ```
+    /// use nlink::netlink::rule::RuleBuilder;
+    ///
+    /// let rule = RuleBuilder::v4().from_prefix("10.0.0.0/8", 8).table(100);
+    /// assert!(rule.build().is_err());
+    /// ```
     pub fn from_prefix(self, addr: &str, prefix_len: u8) -> Self {
-        if let Ok(ip) = addr.parse::<IpAddr>() {
-            self.from_addr(ip, prefix_len)
-        } else {
-            self
+        match addr.parse::<IpAddr>() {
+            Ok(ip) => self.from_addr(ip, prefix_len),
+            Err(_) => self.invalid_address("source", addr),
         }
     }
 
@@ -159,12 +197,43 @@ impl RuleBuilder {
     }
 
     /// Set the destination prefix from a string address and prefix length.
+    ///
+    /// As [`from_prefix`](Self::from_prefix): an address that does not
+    /// parse fails the build (#926).
     pub fn to_prefix(self, addr: &str, prefix_len: u8) -> Self {
-        if let Ok(ip) = addr.parse::<IpAddr>() {
-            self.to_addr(ip, prefix_len)
-        } else {
-            self
+        match addr.parse::<IpAddr>() {
+            Ok(ip) => self.to_addr(ip, prefix_len),
+            Err(_) => self.invalid_address("destination", addr),
         }
+    }
+
+    /// Remember the first address a string setter could not parse.
+    fn invalid_address(mut self, which: &str, addr: &str) -> Self {
+        self.invalid.get_or_insert_with(|| {
+            format!(
+                "rule: invalid {which} address `{addr}` (expected an IP address; the prefix \
+                 length is the second argument)"
+            )
+        });
+        self
+    }
+
+    /// Whether a delete built from this names anything the kernel matches
+    /// a rule by.
+    fn names_a_rule(&self) -> bool {
+        self.priority.is_some()
+            || self.src.is_some()
+            || self.dst.is_some()
+            || self.iif.is_some()
+            || self.oif.is_some()
+            || self.fwmark.is_some()
+            || self.table.is_some()
+            || self.action.is_some()
+            || self.ipproto.is_some()
+            || self.sport.is_some()
+            || self.dport.is_some()
+            || self.protocol.is_some()
+            || self.suppress_prefixlen.is_some()
     }
 
     /// Set the IPv4 destination prefix.
@@ -295,6 +364,11 @@ impl RuleBuilder {
     }
 
     /// Build the netlink message for adding this rule.
+    ///
+    /// # Errors
+    ///
+    /// An address given to [`from_prefix`](Self::from_prefix) or
+    /// [`to_prefix`](Self::to_prefix) did not parse (#926).
     pub fn build(&self) -> Result<MessageBuilder> {
         self.build_internal(NlMsgType::RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL)
     }
@@ -307,11 +381,29 @@ impl RuleBuilder {
     }
 
     /// Build the netlink message for deleting this rule.
+    ///
+    /// # Errors
+    ///
+    /// - An address given to [`from_prefix`](Self::from_prefix) or
+    ///   [`to_prefix`](Self::to_prefix) did not parse.
+    /// - The builder names nothing: no priority, selector, table or action.
+    ///   The kernel reads each field a delete leaves out as "any", so that
+    ///   request removed the first rule of the family, `0: from all lookup
+    ///   local` (#926). `ip rule del` refuses it too.
     pub fn build_delete(&self) -> Result<MessageBuilder> {
+        if self.invalid.is_none() && !self.names_a_rule() {
+            return Err(Error::invalid_message(
+                "rule: a delete that names no priority, selector, table or action would \
+                 remove the first rule there is (`0: from all lookup local`)",
+            ));
+        }
         self.build_internal(NlMsgType::RTM_DELRULE, 0)
     }
 
     fn build_internal(&self, msg_type: u16, create_flags: u16) -> Result<MessageBuilder> {
+        if let Some(invalid) = &self.invalid {
+            return Err(Error::invalid_message(invalid.clone()));
+        }
         let flags = NLM_F_REQUEST | NLM_F_ACK | create_flags;
 
         let mut builder = MessageBuilder::new(msg_type, flags);
@@ -463,5 +555,55 @@ mod tests {
         assert_eq!(del(RuleBuilder::v4().priority(1)), (0, 0));
         assert_eq!(del(RuleBuilder::v4().table(100)), (FibRuleAction::ToTbl as u8, 100));
         assert_eq!(del(RuleBuilder::v4().blackhole()), (FibRuleAction::Blackhole as u8, 0));
+    }
+
+    /// #926: an address that does not parse fails the build. It used to be
+    /// dropped, which left a rule with no selector.
+    #[test]
+    fn an_address_that_does_not_parse_fails_the_build() {
+        for bad in ["10.0.0.0/8", "10.0.0.o", "", " 10.0.0.0"] {
+            let from = RuleBuilder::v4().priority(100).from_prefix(bad, 8).table(100);
+            let to = RuleBuilder::v4().priority(100).to_prefix(bad, 8).table(100);
+            for (which, rule) in [("source", from), ("destination", to)] {
+                for built in [rule.build(), rule.build_alongside(), rule.build_delete()] {
+                    let message = built.expect_err("refused").to_string();
+                    assert!(
+                        message.contains(&format!("rule: invalid {which} address `{bad}`")),
+                        "{message}"
+                    );
+                }
+            }
+        }
+        // The first one is the one reported, and a good address still builds.
+        let both = RuleBuilder::v4().from_prefix("a", 8).to_prefix("b", 8).build();
+        assert!(both.expect_err("refused").to_string().contains("source address `a`"));
+        assert!(RuleBuilder::v6().from_prefix("fd00::", 8).to_prefix("::1", 128).build().is_ok());
+    }
+
+    /// #926: a delete that names nothing is refused; one that names anything
+    /// the kernel matches by is not.
+    #[test]
+    fn a_delete_names_something() {
+        let message = RuleBuilder::v4().build_delete().expect_err("refused").to_string();
+        assert!(message.contains("rule: a delete that names no priority"), "{message}");
+        assert!(RuleBuilder::v6().invert().build_delete().is_err(), "`not` alone names nothing");
+        let v4 = Ipv4Addr::new(10, 0, 0, 0);
+        for named in [
+            RuleBuilder::v4().priority(0),
+            RuleBuilder::v4().from_v4(v4, 8),
+            RuleBuilder::v4().to_v4(v4, 8),
+            RuleBuilder::v4().iif("eth0"),
+            RuleBuilder::v4().oif("eth0"),
+            RuleBuilder::v4().fwmark(1),
+            RuleBuilder::v4().table(100),
+            RuleBuilder::v4().blackhole(),
+            RuleBuilder::v4().tcp(),
+            RuleBuilder::v4().sport_eq(53),
+            RuleBuilder::v4().dport_eq(53),
+            RuleBuilder::v4().protocol(4),
+            RuleBuilder::v4().suppress_prefixlen(0),
+        ] {
+            assert!(named.build_delete().is_ok(), "{named:?}");
+        }
     }
 }
