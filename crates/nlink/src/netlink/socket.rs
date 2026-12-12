@@ -329,6 +329,14 @@ impl NetlinkSocket {
                 "nlink: a netlink socket needs a tokio runtime; create it inside one",
             )));
         }
+        // tokio 1.53.3 deprecates `AsyncFd::new` for the `unsafe`
+        // `AsyncFd::register` (RUSTSEC-2026-0386): safe code could give it a
+        // type whose `as_raw_fd` names a descriptor it does not own. This
+        // call is sound: `Socket` owns its descriptor, and the `AsyncFd`
+        // owns the `Socket` until both drop. `register` is not in tokio
+        // before 1.51.6, so calling it raises the crate's tokio requirement:
+        // that waits for a minor release (#923).
+        #[allow(deprecated)]
         let fd = AsyncFd::new(socket)?;
 
         Ok(Self {
