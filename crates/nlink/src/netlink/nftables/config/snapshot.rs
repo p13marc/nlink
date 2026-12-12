@@ -120,7 +120,7 @@ impl RulesetSnapshot {
                     name: chain.name().to_string(),
                     family,
                     hook: chain.hook().map(|h| h.number(family)),
-                    priority: chain.priority().map(|p| p.to_i32()),
+                    priority: chain.priority().map(|p| p.number(family)),
                     chain_type: chain.chain_type(),
                     device: chain.device().map(str::to_string),
                     devices: chain.devices().to_vec(),

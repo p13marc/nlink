@@ -345,8 +345,6 @@ crates/nlink/src/netlink/nftables/connection.rs::add_table_with_comment
 crates/nlink/src/netlink/nftables/connection.rs::add_table_with_flags
 crates/nlink/src/netlink/nftables/connection.rs::del_chain
 crates/nlink/src/netlink/nftables/connection.rs::del_chain_if_exists
-crates/nlink/src/netlink/nftables/connection.rs::del_object
-crates/nlink/src/netlink/nftables/connection.rs::del_set_elements
 crates/nlink/src/netlink/nftables/connection.rs::del_set_if_exists
 crates/nlink/src/netlink/nftables/connection.rs::flush_ruleset
 crates/nlink/src/netlink/nftables/connection.rs::list_objects

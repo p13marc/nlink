@@ -290,7 +290,14 @@ impl ChainType {
 
 /// Chain priority (determines ordering).
 ///
-/// Two priorities are equal when they are the same number:
+/// A name is the number nft gives it in the table's family
+/// ([`number`](Self::number)): `Filter` is 0 in an ip, ip6, inet, arp or
+/// netdev table and -200 in a bridge table, where `DstNat` is -300 and
+/// `SrcNat` 300. Until 0.34 every family got the ip numbers, so a bridge
+/// chain declared `Priority::Filter` sat at 0, after the chains nft calls
+/// `filter` there (#989).
+///
+/// Two priorities are equal when they are the same number in an ip table:
 /// `Priority::Custom(0) == Priority::Filter`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -308,6 +315,42 @@ pub enum Priority {
 }
 
 impl Priority {
+    /// The number this priority has in a `family` table, as nft names
+    /// them. Only the bridge family has numbers of its own: `dstnat` -300,
+    /// `filter` -200, `srcnat` 300. The names it does not have (`raw`,
+    /// `mangle`, `security`) keep their ip numbers there.
+    ///
+    /// ```
+    /// use nlink::netlink::nftables::{Family, Priority};
+    ///
+    /// assert_eq!(Priority::Filter.number(Family::Inet), 0);
+    /// assert_eq!(Priority::Filter.number(Family::Bridge), -200);
+    /// assert_eq!(Priority::named(-200, Family::Bridge), Priority::Filter);
+    /// ```
+    pub fn number(self, family: Family) -> i32 {
+        match (family, self) {
+            (Family::Bridge, Self::DstNat) => -300,
+            (Family::Bridge, Self::Filter) => -200,
+            (Family::Bridge, Self::SrcNat) => 300,
+            _ => self.to_i32(),
+        }
+    }
+
+    /// The priority numbered `n` in a `family` table, by the name nft
+    /// gives that number there when it has one: the inverse of
+    /// [`number`](Self::number), and what [`ChainInfo::kind`] reads back.
+    pub fn named(n: i32, family: Family) -> Self {
+        match (family, n) {
+            (Family::Bridge, -300) => Self::DstNat,
+            (Family::Bridge, -200) => Self::Filter,
+            (Family::Bridge, 300) => Self::SrcNat,
+            (Family::Bridge, n) => Self::Custom(n),
+            (_, n) => Self::from_i32(n),
+        }
+    }
+
+    /// The number this priority has in an ip, ip6 or inet table. For the
+    /// number in a table of any family, [`number`](Self::number).
     pub fn to_i32(self) -> i32 {
         match self {
             Self::Raw => -300,
@@ -320,8 +363,8 @@ impl Priority {
         }
     }
 
-    /// The priority numbered `n`, by its name when it has one: what
-    /// [`ChainInfo::kind`] reads back.
+    /// The priority numbered `n` in an ip, ip6 or inet table, by its name
+    /// when it has one. For a table of any family, [`named`](Self::named).
     pub fn from_i32(n: i32) -> Self {
         match n {
             -300 => Self::Raw,
@@ -2675,7 +2718,7 @@ impl ChainInfo {
             chain_type: self.chain_type?,
             hook: Hook::from_number(self.family, number)?,
             devices,
-            priority: Priority::from_i32(self.priority.unwrap_or(0)),
+            priority: Priority::named(self.priority.unwrap_or(0), self.family),
             policy: self.policy.and_then(Policy::from_u32),
         }))
     }
@@ -5077,8 +5120,11 @@ impl SetElement {
             };
             // A host-order key compares as the number it is (#703).
             let (key, end) = if set.swaps_range_keys() {
+                // The swap drops an end equal to its start: a range of
+                // one value, which ends where it starts (#989).
                 let wire = self.host_to_wire();
-                (wire.key, wire.key_end.unwrap_or_default())
+                let end = wire.key_end.unwrap_or_else(|| wire.key.clone());
+                (wire.key, end)
             } else {
                 (self.key.clone(), end.clone())
             };

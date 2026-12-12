@@ -478,7 +478,9 @@ pub struct ObjectInfo {
 }
 
 impl ObjectInfo {
-    /// The object type, if nlink models it.
+    /// The object type, if nlink models it. A notification that names the
+    /// type and carries no data, as a delete may, still has its type: its
+    /// state is [`ObjectState::Other`] with nothing in it (#989).
     pub fn object_type(&self) -> Option<ObjectType> {
         match &self.state {
             ObjectState::Counter { .. } => Some(ObjectType::Counter),
@@ -487,7 +489,16 @@ impl ObjectInfo {
             ObjectState::CtHelper(_) => Some(ObjectType::CtHelper),
             ObjectState::CtTimeout(_) => Some(ObjectType::CtTimeout),
             ObjectState::Secmark(_) => Some(ObjectType::Secmark),
-            ObjectState::Other { .. } => None,
+            ObjectState::Other { object_type, .. } => ObjectType::from_u32(*object_type),
+        }
+    }
+
+    /// The object's `NFT_OBJECT_*` type as the kernel numbers it, modelled
+    /// or not.
+    pub fn type_number(&self) -> u32 {
+        match &self.state {
+            ObjectState::Other { object_type, .. } => *object_type,
+            _ => self.object_type().map_or(0, |ty| ty as u32),
         }
     }
 }
@@ -790,6 +801,44 @@ mod tests {
             let state = parse_state(ObjectType::CtTimeout as u32, &data, family).unwrap();
             assert_eq!(state.config(), Some(config));
         }
+    }
+
+    /// #989: a notification that names an object's type and carries no
+    /// data, as a delete may, is still an object of that type, and its
+    /// event has the key its creation had.
+    #[test]
+    fn an_object_notification_without_data_keeps_its_type() {
+        use crate::netlink::nftables::NftablesEvent;
+        let notification = |with_data: bool| {
+            let mut b = MessageBuilder::new(0, 0);
+            b.append_attr_str(NFTA_OBJ_TABLE, "t");
+            b.append_attr_str(NFTA_OBJ_NAME, "c");
+            b.append_attr_u32_be(NFTA_OBJ_TYPE, ObjectType::Counter as u32);
+            b.append_attr_u64_be(NFTA_OBJ_HANDLE, 4);
+            if with_data {
+                let data = b.nest_start(NFTA_OBJ_DATA | 0x8000);
+                b.append_attr_u64_be(NFTA_COUNTER_PACKETS, 3);
+                b.append_attr_u64_be(NFTA_COUNTER_BYTES, 180);
+                b.nest_end(data);
+            }
+            parse_object(&b.as_bytes()[16..], Family::Ip).expect("an object")
+        };
+        let (created, deleted) = (notification(true), notification(false));
+        assert!(matches!(created.state, ObjectState::Counter { packets: 3, bytes: 180 }));
+        assert!(matches!(deleted.state, ObjectState::Other { object_type: 1, .. }));
+        assert_eq!(deleted.object_type(), Some(ObjectType::Counter));
+        assert_eq!((created.type_number(), deleted.type_number()), (1, 1));
+        assert_eq!(
+            NftablesEvent::DelObject(deleted).object_key(),
+            NftablesEvent::NewObject(created).object_key()
+        );
+        // A type nlink does not model has its number, and no name.
+        let mut b = MessageBuilder::new(0, 0);
+        b.append_attr_str(NFTA_OBJ_TABLE, "t");
+        b.append_attr_str(NFTA_OBJ_NAME, "x");
+        b.append_attr_u32_be(NFTA_OBJ_TYPE, 250);
+        let unknown = parse_object(&b.as_bytes()[16..], Family::Ip).expect("an object");
+        assert_eq!((unknown.object_type(), unknown.type_number()), (None, 250));
     }
 
     /// An `l3proto` that names the table's own family is kept, and read

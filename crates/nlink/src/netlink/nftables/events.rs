@@ -140,9 +140,11 @@ impl NftablesEvent {
             Self::NewFlowtable(f) | Self::DelFlowtable(f) => {
                 ObjectKey::new("flowtable", format!("{} {} {}", f.family, f.table, f.name))
             }
+            // By the type's number: a delete notification may carry no
+            // data, and a type nlink does not model has no name (#989).
             Self::NewObject(o) | Self::DelObject(o) => ObjectKey::new(
                 "object",
-                format!("{} {} {} {:?}", o.family, o.table, o.name, o.object_type()),
+                format!("{} {} {} {}", o.family, o.table, o.name, o.type_number()),
             ),
             _ => return None,
         };

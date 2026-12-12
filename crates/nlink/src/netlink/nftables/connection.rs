@@ -602,6 +602,7 @@ impl Connection<Nftables> {
                 set.name.len(),
             )));
         }
+        check_set_timers(&set)?;
 
         let mut builder = MessageBuilder::new(
             nft_msg_type(NFT_MSG_NEWSET),
@@ -860,12 +861,7 @@ impl Connection<Nftables> {
         set: &str,
         family: Family,
     ) -> Result<Vec<SetElement>> {
-        let builder = build_list_set_elements_request(family as u8, table, set);
-        let responses = self.nft_dump(builder).await?;
-        let mut elements = Vec::new();
-        for (_family_byte, payload) in &responses {
-            parse_set_elements(payload, &mut elements);
-        }
+        let mut elements = self.list_set_elements_wire(table, set, family).await?;
         // An interval set of concatenated keys (`NFT_SET_CONCAT`) holds each
         // range in one element already; another interval set holds starts
         // and end-plus-ones to pair.
@@ -881,6 +877,27 @@ impl Connection<Nftables> {
             if host_order {
                 elements = elements.iter().map(SetElement::wire_to_host).collect();
             }
+        }
+        Ok(elements)
+    }
+
+    /// A set's elements as the kernel dumps them, and as a
+    /// `NewSetElements` event carries them: an interval set's ranges as
+    /// start and end-plus-one elements, every key in network order. What
+    /// [`list_set_elements`](Self::list_set_elements) pairs and swaps; a
+    /// resync snapshot must not, or a mirror cannot match its elements
+    /// against the events that follow (#989).
+    pub(crate) async fn list_set_elements_wire(
+        &self,
+        table: &str,
+        set: &str,
+        family: Family,
+    ) -> Result<Vec<SetElement>> {
+        let builder = build_list_set_elements_request(family as u8, table, set);
+        let responses = self.nft_dump(builder).await?;
+        let mut elements = Vec::new();
+        for (_family_byte, payload) in &responses {
+            parse_set_elements(payload, &mut elements);
         }
         Ok(elements)
     }
@@ -2698,6 +2715,9 @@ impl Transaction {
     }
 
     fn push_newset(mut self, set: Set, flags: u16) -> Self {
+        if let Err(e) = check_set_timers(&set) {
+            self.defer(e);
+        }
         let set_id = self.next_set_id();
         let mut builder = MessageBuilder::new(nft_msg_type(NFT_MSG_NEWSET), flags);
         let nfgenmsg = NfGenMsg::new(set.family);
@@ -3001,6 +3021,7 @@ fn append_set_data_type(builder: &mut MessageBuilder, set: &Set) {
 }
 
 /// Append the set's default element timeout and GC interval, if any.
+/// [`check_set_timers`] has refused a GC interval that does not fit.
 fn append_set_timeouts(builder: &mut MessageBuilder, set: &Set) {
     if let Some(timeout) = set.timeout {
         builder.append_attr_u64_be(NFTA_SET_TIMEOUT, super::expr::millis(timeout));
@@ -3008,6 +3029,21 @@ fn append_set_timeouts(builder: &mut MessageBuilder, set: &Set) {
     if let Some(gc) = set.gc_interval {
         let ms = u32::try_from(gc.as_millis()).unwrap_or(u32::MAX);
         builder.append_attr_u32_be(NFTA_SET_GC_INTERVAL, ms);
+    }
+}
+
+/// A set's GC interval is 32 bits of milliseconds on the wire
+/// (`NFTA_SET_GC_INTERVAL`), 49 days and 17 hours at most. A longer one
+/// was sent as that maximum without a word, and a declared one then never
+/// matched what the kernel read back (#989). Its timeout is 64 bits.
+pub(crate) fn check_set_timers(set: &Set) -> Result<()> {
+    match set.gc_interval {
+        Some(gc) if u32::try_from(gc.as_millis()).is_err() => Err(Error::invalid_message(format!(
+            "set {}: a gc interval of {gc:?} does not fit the 32 bits of milliseconds the kernel \
+             keeps it in (49 days 17 hours at most)",
+            set.name
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -3289,7 +3325,8 @@ fn append_chain_kind(builder: &mut MessageBuilder, family: Family, kind: &ChainK
     builder.append_attr_str(NFTA_CHAIN_TYPE, base.chain_type().as_str());
     let hook_nest = builder.nest_start(NFTA_CHAIN_HOOK | 0x8000);
     builder.append_attr_u32_be(NFTA_HOOK_HOOKNUM, base.hook().number(family));
-    builder.append_attr_u32_be(NFTA_HOOK_PRIORITY, base.priority().to_i32() as u32);
+    // A priority's name is its number in this family (#989).
+    builder.append_attr_u32_be(NFTA_HOOK_PRIORITY, base.priority().number(family) as u32);
     append_hook_devices(builder, base.devices());
     builder.nest_end(hook_nest);
     if let Some(policy) = base.default_policy() {

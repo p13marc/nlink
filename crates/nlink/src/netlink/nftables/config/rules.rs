@@ -287,6 +287,9 @@ impl super::types::NftablesConfig {
                 })?;
             }
             for set in table.sets() {
+                crate::netlink::nftables::connection::check_set_timers(
+                    &set.to_set(table.name(), table.family()),
+                )?;
                 crate::netlink::nftables::connection::check_elements(
                     &set.to_set(table.name(), table.family()),
                     set.elements(),

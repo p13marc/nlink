@@ -1067,6 +1067,23 @@ impl Lowering {
     fn raw_check(expr: &Expr) -> std::result::Result<(), String> {
         match expr {
             Expr::Log(log) => log.check(),
+            Expr::Queue(queue) => queue.check(),
+            // The kernel takes ip or ip6 here and nothing else
+            // (`EAFNOSUPPORT`). The encoder asserted it, so a debug build
+            // panicked in `add_rule` and in a diff (#989).
+            Expr::Nat(nat) if !matches!(nat.family, Family::Ip | Family::Ip6) => Err(format!(
+                "nat: the family of a NAT expression is ip or ip6, the addresses it rewrites, \
+                 not {}",
+                nat.family
+            )),
+            // `nft_socket_init` refuses the key without a level (`EINVAL`),
+            // and `Expr::Socket` carries none (#989).
+            Expr::Socket {
+                key: SocketKey::Cgroupv2,
+                ..
+            } => Err("socket: cgroupv2 is not modelled by Expr::Socket: the kernel needs the \
+                      cgroup's level with it (NFTA_SOCKET_LEVEL)"
+                .to_string()),
             _ => Ok(()),
         }
     }
@@ -1637,7 +1654,10 @@ impl Lowering {
             Stmt::FlowOffload(flowtable) => self.out.push(Expr::FlowOffload {
                 flowtable: flowtable.clone(),
             }),
-            Stmt::Queue(queue) => self.out.push(Expr::Queue(queue.clone())),
+            Stmt::Queue(queue) => {
+                queue.check()?;
+                self.out.push(Expr::Queue(queue.clone()));
+            }
             Stmt::Synproxy(synproxy) => self.out.push(Expr::Synproxy(synproxy.clone())),
         }
         Ok(())
@@ -1945,6 +1965,43 @@ mod tests {
 
     fn refused(item: impl Into<Item>) -> String {
         RuleSpec::new().then(item).lower_items().unwrap_err()
+    }
+
+    /// #989: what the kernel can never take does not reach it, and does
+    /// not panic on the way: a queue range of all 65536 queues, a NAT
+    /// expression for a family without addresses, `socket cgroupv2`
+    /// without the level it needs.
+    #[test]
+    fn what_the_kernel_cannot_take_is_refused() {
+        use super::super::types::{NatExpr, Register};
+        let every_queue = QueueExpr::range(0, 65535);
+        let said = "queue: a range holds 65535 queues at most (0-65534 or 1-65535): the kernel \
+                    counts them in 16 bits";
+        assert_eq!(refused(Stmt::Queue(every_queue.clone())), said);
+        assert_eq!(refused(Expr::Queue(every_queue)), said);
+        let mut past = QueueExpr::num(65535);
+        past.total = 2;
+        assert_eq!(refused(Expr::Queue(past)), "queue: 2 queues from 65535 end past queue 65535");
+        for fits in [QueueExpr::range(0, 65534), QueueExpr::range(65535, 1), QueueExpr::num(65535)] {
+            assert_eq!((fits.total > 0, fits.check()), (true, Ok(())), "{fits:?}");
+        }
+        assert_eq!(QueueExpr::range(65535, 1).total, 65535);
+        assert_eq!(QueueExpr::register(Register::R1).check(), Ok(()));
+
+        assert_eq!(
+            refused(Expr::Nat(NatExpr::snat(Family::Inet))),
+            "nat: the family of a NAT expression is ip or ip6, the addresses it rewrites, not inet"
+        );
+        for family in [Family::Ip, Family::Ip6] {
+            let lowered = RuleSpec::new().then(Expr::Nat(NatExpr::snat(family))).lower_items();
+            assert!(lowered.is_ok(), "{family}: {lowered:?}");
+        }
+
+        let cgroup = Expr::Socket {
+            dreg: Register::R1,
+            key: SocketKey::Cgroupv2,
+        };
+        assert!(refused(cgroup).starts_with("socket: cgroupv2 is not modelled"));
     }
 
     /// A value the field cannot hold, an operator its value does not take,

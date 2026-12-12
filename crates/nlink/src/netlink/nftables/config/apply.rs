@@ -201,9 +201,9 @@ impl NftablesDiff {
             }
         }
 
-        // 2b. Undeclared verdict maps that may jump to a chain recreated in
-        //     step 3: emptied here, deleted with the other sets in step 12
-        //     (#985).
+        // 2b. Undeclared maps that may jump to a chain, or name an object,
+        //     recreated in step 3: emptied here, deleted with the other
+        //     sets in step 12 (#985, #989).
         for (table, family, name) in &self.sets_to_empty_first {
             tx = tx.empty_set(table, name, *family);
         }

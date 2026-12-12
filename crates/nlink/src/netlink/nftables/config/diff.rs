@@ -643,10 +643,12 @@ pub struct NftablesDiff {
     pub generation: Option<u32>,
     /// Sets among [`Self::sets_to_delete`] to empty before anything is
     /// deleted, `(table, family, name)`: a verdict map nobody declared
-    /// whose elements may jump to a chain this diff recreates. Its own
+    /// whose elements may jump to a chain this diff recreates, or an
+    /// object map whose elements may name an object it recreates. Its own
     /// delete comes last, after the rules that use it, and the chain's
-    /// `DELCHAIN` before that would be `EBUSY` (#985). Not a change of its
-    /// own: the set goes, and its elements with it.
+    /// `DELCHAIN` or the object's `DELOBJ` before that would be `EBUSY`
+    /// (#985, #989). Not a change of its own: the set goes, and its
+    /// elements with it.
     #[cfg_attr(feature = "serde", serde(skip))]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     pub(crate) sets_to_empty_first: Vec<(String, Family, String)>,
@@ -851,12 +853,12 @@ fn chain_change(declared: &DeclaredChain, current: &ChainInfo, comments: bool) -
             why.push(format!("type {have} -> {}", t.as_str()));
         }
         if let Some(p) = declared.priority()
-            && current.priority != Some(p.to_i32())
+            && current.priority != Some(p.number(current.family))
         {
             let have = current
                 .priority
                 .map_or("none".to_string(), |p| p.to_string());
-            why.push(format!("priority {have} -> {}", p.to_i32()));
+            why.push(format!("priority {have} -> {}", p.number(current.family)));
         }
         // A chain bound to several devices dumps `NFTA_HOOK_DEVS` without
         // `NFTA_HOOK_DEV`. An update only adds devices, so a different set
@@ -2316,13 +2318,14 @@ impl NftablesConfig {
                         s.name.clone(),
                     ));
                     // Its elements may jump to a chain this diff recreates,
-                    // and the set is deleted only after the rules that use
-                    // it: emptied first, it lets go of the chain (#985). A
-                    // constant set bound to a rule cannot be emptied.
-                    if s.data_type == Some(super::super::NFT_DATA_VERDICT)
-                        && !recreated_chains.is_empty()
-                        && !s.flags.contains(SetFlags::CONSTANT)
-                    {
+                    // or name an object it recreates, and the set is
+                    // deleted only after the rules that use it: emptied
+                    // first, it lets go of them (#985, #989). A constant
+                    // set bound to a rule cannot be emptied.
+                    let holds_chains = s.data_type == Some(super::super::NFT_DATA_VERDICT)
+                        && !recreated_chains.is_empty();
+                    let holds_objects = s.object_type.is_some() && !recreated_objects.is_empty();
+                    if (holds_chains || holds_objects) && !s.flags.contains(SetFlags::CONSTANT) {
                         diff.sets_to_empty_first.push((
                             declared.name().to_string(),
                             declared.family(),

@@ -1,9 +1,12 @@
 //! Regression tests for the nftables findings of the 2026-12-12
 //! pre-release review (#1019).
 //!
-//! Each test states what should hold; the assertion a known bug breaks is a
-//! `known_bug!` naming its issue. Rulesets are installed and read back
-//! through `nft`, which is 1.0.6 in CI and newer on a developer's host.
+//! Each test states what should hold, and names the issue it was written
+//! for (#980 to #989). They were `known_bug!` markers, or failed against
+//! the code as it was, until the fix; #987's finding did not reproduce,
+//! and its test says what holds instead. Rulesets are installed and read
+//! back through `nft`, which is 1.0.6 in CI and newer on a developer's
+//! host.
 
 use std::net::Ipv4Addr;
 
@@ -898,5 +901,297 @@ async fn a_dynset_repeating_its_sets_statements_converges() -> nlink::Result<()>
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// #989: the smaller findings. Each was read in the code, not run; each
+// test here failed before its fix unless it says otherwise.
+// ---------------------------------------------------------------------
+
+/// #989: a range of one mark is an element. `mark_range(7, 7)` was refused
+/// ("range end [] is not at or after its start"): the host-order swap
+/// drops an end equal to its start, and the check then compared with an
+/// empty end.
+#[tokio::test]
+async fn a_range_of_one_mark_goes_into_an_interval_set() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let (ns, nft) = ruleset(
+        "rg-nftmarkone",
+        "table ip t {\n set m { type mark; flags interval; }\n}\n",
+    )?;
+    let set = Set::new("t", "m").family(Family::Ip).key_type(SetKeyType::Mark).interval();
+
+    nft.add_set_elements(&set, &[SetElement::mark_range(7, 7), SetElement::mark_range(0x10, 0x20)])
+        .await?;
+
+    let listed = ns.exec("nft", &["list", "set", "ip", "t", "m"])?;
+    assert!(
+        listed.contains("elements = { 0x00000007, 0x00000010-0x00000020 }"),
+        "{listed}"
+    );
+    assert_eq!(
+        nft.list_set_elements("t", "m", Family::Ip).await?,
+        [SetElement::mark(7), SetElement::mark_range(0x10, 0x20)]
+    );
+    nft.del_set_elements(&set, &[SetElement::mark_range(7, 7)]).await?;
+    assert_eq!(
+        nft.list_set_elements("t", "m", Family::Ip).await?,
+        [SetElement::mark_range(0x10, 0x20)]
+    );
+    Ok(())
+}
+
+/// #989: a deleted object's event has the key its creation had. The
+/// kernel's delete notification carries the object's type and no data, so
+/// the event's object had no type nlink knew, and its key matched nothing.
+#[tokio::test]
+async fn a_deleted_objects_event_has_the_key_of_its_creation() -> nlink::Result<()> {
+    use nlink::netlink::nftables::object::{Object, ObjectType};
+    use nlink::netlink::nftables::NftablesEvent;
+    use std::time::Duration;
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let (ns, nft) = ruleset("rg-nftdelobjkey", "table ip t {\n}\n")?;
+    let watcher: Connection<Nftables> = Connection::new_in(ns.name())?;
+    watcher.subscribe_all()?;
+    let mut events = watcher.events().await;
+
+    nft.add_object(&Object::counter("t", "c").family(Family::Ip)).await?;
+    nft.del_object("t", "c", ObjectType::Counter, Family::Ip).await?;
+
+    let wait = Duration::from_secs(5);
+    let created = crate::common::events::expect_event(&mut events, wait, "the counter's NewObject", |e| {
+        matches!(e, NftablesEvent::NewObject(o) if o.name == "c")
+    })
+    .await?;
+    let deleted = crate::common::events::expect_event(&mut events, wait, "the counter's DelObject", |e| {
+        matches!(e, NftablesEvent::DelObject(o) if o.name == "c")
+    })
+    .await?;
+    let NftablesEvent::DelObject(object) = &deleted else { unreachable!() };
+    assert_eq!(object.object_type(), Some(ObjectType::Counter), "{object:?}");
+    assert!(created.object_key().is_some());
+    assert_eq!(deleted.object_key(), created.object_key());
+    Ok(())
+}
+
+/// #989: an object is recreated while a map nobody declared still names
+/// it. The apply deletes the map, but after the object, whose delete was
+/// `EBUSY`. The map is emptied first.
+#[tokio::test]
+async fn an_object_held_by_an_undeclared_map_is_recreated() -> nlink::Result<()> {
+    use nlink::netlink::nftables::config::NftablesConfig;
+    use nlink::netlink::nftables::object::ObjectConfig;
+    use nlink::netlink::nftables::{LimitExpr, LimitUnit};
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_limit");
+    let ns = TestNamespace::new("rg-nftobjheld")?;
+    let nft: Connection<Nftables> = Connection::new_in(ns.name())?;
+    let declared = |rate| {
+        NftablesConfig::new().table("t", Family::Inet, move |t| {
+            t.object("lim", ObjectConfig::Limit(LimitExpr::packets(rate, LimitUnit::Second)))
+        })
+    };
+    declared(10).diff(&nft).await?.apply(&nft).await?;
+    ns.exec("nft", &["add", "map", "inet", "t", "theirs", "{ type ipv4_addr : limit; }"])?;
+    ns.exec("nft", &["add", "element", "inet", "t", "theirs", "{ 1.1.1.1 : \"lim\" }"])?;
+
+    let faster = declared(20);
+    let diff = faster.diff(&nft).await?;
+    diff.apply(&nft)
+        .await
+        .unwrap_or_else(|e| panic!("the apply failed: {e}\n{diff}"));
+    assert!(faster.diff(&nft).await?.is_empty());
+    let listed = ns.exec("nft", &["list", "table", "inet", "t"])?;
+    assert!(listed.contains("rate 20/second") && !listed.contains("theirs"), "{listed}");
+    Ok(())
+}
+
+/// #989: a resync snapshot's set elements are the ones a live event
+/// carries. The snapshot paired an interval set's elements into ranges and
+/// put a mark set's keys in host order; a live event has the elements as
+/// the kernel sends them. A mirror could not match one against the other.
+#[tokio::test]
+async fn a_snapshots_set_elements_are_what_live_events_carry() -> nlink::Result<()> {
+    use nlink::netlink::nftables::{nftables_snapshot, NftablesEvent};
+    use std::time::Duration;
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let (ns, nft) = ruleset(
+        "rg-nftsnapelems",
+        "table ip t {\n set r { type ipv4_addr; flags interval; }\n set m { type mark; }\n}\n",
+    )?;
+    let watcher: Connection<Nftables> = Connection::new_in(ns.name())?;
+    watcher.subscribe_all()?;
+    let mut events = watcher.events().await;
+
+    let r = Set::new("t", "r").family(Family::Ip).interval();
+    let m = Set::new("t", "m").family(Family::Ip).key_type(SetKeyType::Mark);
+    let range = SetElement::ipv4_range(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255));
+    nft.add_set_elements(&r, &[range]).await?;
+    nft.add_set_elements(&m, &[SetElement::mark(7)]).await?;
+
+    let sorted = |mut elements: Vec<SetElement>| {
+        elements.sort_by(|a, b| a.key().cmp(b.key()));
+        elements
+    };
+    for set in ["r", "m"] {
+        let snapshot = nftables_snapshot(&nft).await?;
+        let resynced = snapshot
+            .into_iter()
+            .find_map(|e| match e {
+                NftablesEvent::NewSetElements(e) if e.set == set => Some(e),
+                _ => None,
+            })
+            .expect("the snapshot has the set's elements");
+        // The kernel announces a range's two elements one event each.
+        let mut live = Vec::new();
+        while live.len() < resynced.elements.len() {
+            let event = crate::common::events::expect_event(
+                &mut events,
+                Duration::from_secs(5),
+                "the set's NewSetElements",
+                |e| matches!(e, NftablesEvent::NewSetElements(e) if e.set == set),
+            )
+            .await?;
+            let NftablesEvent::NewSetElements(event) = event else { unreachable!() };
+            live.extend(event.elements);
+        }
+        assert_eq!(resynced.elements.len(), if set == "r" { 2 } else { 1 });
+        assert_eq!(
+            sorted(resynced.elements),
+            sorted(live),
+            "set {set}: the snapshot's elements against the live event's"
+        );
+    }
+    Ok(())
+}
+
+/// #989: a refused `destroy` says what it was destroying. The describer
+/// knew the `DEL*` messages only: "message type 27 inet t", no object on
+/// the error and no word on what `EBUSY` means.
+#[tokio::test]
+async fn a_refused_destroy_names_what_it_was_destroying() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    if !nlink::netlink::nftables::connection::kernel_has_destroy() {
+        eprintln!("Skipping test: NFT_MSG_DESTROY* needs kernel 6.3");
+        return Ok(());
+    }
+    let (_ns, nft) = ruleset(
+        "rg-nftdestroymsg",
+        "table inet t {\n chain c { }\n chain d { jump c\n }\n}\n",
+    )?;
+
+    let refused = nft
+        .transaction()
+        .destroy_chain("t", "c", Family::Inet)
+        .commit(&nft)
+        .await
+        .expect_err("a chain a rule jumps to cannot be destroyed");
+
+    let said = refused.to_string();
+    assert!(refused.is_busy(), "{said}");
+    assert!(said.contains("destroy chain inet t/c"), "{said}");
+    assert!(said.contains("something still uses it"), "{said}");
+    assert!(
+        matches!(refused.object(), Some(nlink::ErrorObject::NftChain { name, .. }) if name == "c"),
+        "{:?}",
+        refused.object()
+    );
+    Ok(())
+}
+
+/// #989: a priority's name is the number nft gives it in that family. In a
+/// bridge table `filter` is -200, `dstnat` -300 and `srcnat` 300; nlink
+/// sent the ip numbers (0, -100, 100) whatever the family, so a bridge
+/// chain declared `Priority::Filter` ran after the ones nft calls filter.
+#[tokio::test]
+async fn a_priority_name_is_its_familys_number() -> nlink::Result<()> {
+    use nlink::netlink::nftables::config::NftablesConfig;
+    use nlink::netlink::nftables::FilterHook;
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let ns = TestNamespace::new("rg-nftpriofam")?;
+    let nft: Connection<Nftables> = Connection::new_in(ns.name())?;
+    let chains = [
+        ("pre", FilterHook::Prerouting, Priority::DstNat, "dstnat"),
+        ("in", FilterHook::Input, Priority::Filter, "filter"),
+        ("post", FilterHook::Postrouting, Priority::SrcNat, "srcnat"),
+    ];
+    for family in [Family::Bridge, Family::Ip] {
+        nft.add_table("p", family).await?;
+        for (name, hook, priority, _) in chains.clone() {
+            let base = BaseChain::filter(hook, priority);
+            nft.add_chain(Chain::new("p", name)?.family(family).base(base)).await?;
+        }
+        let listed = ns.exec("nft", &["list", "table", &family.to_string(), "p"])?;
+        for (name, _, _, word) in &chains {
+            assert!(
+                listed.contains(&format!("priority {word};")),
+                "{family} {name}: nft does not list `priority {word}`:\n{listed}"
+            );
+        }
+    }
+    // And it is read back by that name, and declared, it converges.
+    let read = nft.list_chains_in("p", Family::Bridge).await?;
+    let input = read.iter().find(|c| c.name == "in").expect("the chain");
+    assert_eq!(input.priority, Some(-200));
+    let declared = NftablesConfig::new().table("q", Family::Bridge, |t| {
+        t.chain("in", |c| c.base(BaseChain::filter(FilterHook::Input, Priority::Filter)))
+    });
+    crate::common::converge::converges(&nft, &declared, false)
+        .await
+        .map_err(nlink::Error::invalid_message)?;
+    // The number nft calls `filter` there is the same chain.
+    let numbered = NftablesConfig::new().table("q", Family::Bridge, |t| {
+        t.chain("in", |c| c.base(BaseChain::filter(FilterHook::Input, Priority::Custom(-200))))
+    });
+    assert!(numbered.diff(&nft).await?.is_empty());
+    Ok(())
+}
+
+/// #989: what the kernel could never take is refused when the rule or the
+/// set is built into a message, with a reason, not sent as something else:
+/// a queue range of all 65536 queues (whose count wrapped to "queue 0"), a
+/// NAT expression for a family that has no addresses (a debug build
+/// panicked), a `socket cgroupv2` with no level, and a set's GC interval
+/// past the 32 bits of milliseconds it is sent in (sent as 49.7 days).
+#[tokio::test]
+async fn what_the_kernel_cannot_take_is_refused_with_a_reason() -> nlink::Result<()> {
+    use nlink::netlink::nftables::{Expr, NatExpr, QueueExpr, Register, SocketKey};
+    use std::time::Duration;
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let (ns, nft) = ruleset(
+        "rg-nftrefused",
+        "table inet t {\n chain c { type filter hook output priority 0;\n }\n}\n",
+    )?;
+    let rule = || Rule::new("t", "c").family(Family::Inet);
+    let refused = |outcome: nlink::Result<()>, what: &str| {
+        let e = outcome.expect_err(what);
+        assert!(e.to_string().contains(what), "{what}: {e}");
+    };
+
+    refused(nft.add_rule(rule().expr(QueueExpr::range(0, 65535))).await, "queue");
+    refused(nft.add_rule(rule().expr(Expr::Nat(NatExpr::snat(Family::Inet)))).await, "nat");
+    let cgroup = Expr::Socket {
+        dreg: Register::R1,
+        key: SocketKey::Cgroupv2,
+    };
+    refused(nft.add_rule(rule().expr(cgroup)).await, "cgroupv2");
+    let days = |n: u64| Duration::from_secs(n * 86_400);
+    let set = |gc| Set::new("t", "s").family(Family::Inet).timeout(days(1)).gc_interval(gc);
+    refused(nft.add_set(set(days(50))).await, "gc interval");
+    let listed = ns.exec("nft", &["list", "table", "inet", "t"])?;
+    assert!(!listed.contains("queue") && !listed.contains("set s"), "nothing was installed:\n{listed}");
+
+    // The widest of each that fits is installed.
+    nft.add_rule(rule().expr(QueueExpr::range(1, 65535))).await?;
+    nft.add_set(set(days(49))).await?;
+    let listed = ns.exec("nft", &["list", "table", "inet", "t"])?;
+    assert!(listed.contains("1-65535") && listed.contains("gc-interval 49d"), "{listed}");
     Ok(())
 }

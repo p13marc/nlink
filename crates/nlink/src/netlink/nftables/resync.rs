@@ -71,6 +71,16 @@ use crate::{Connection, Result};
 /// Walk the full ruleset on a freshly-opened connection,
 /// returning everything as `NewX(...)` events.
 ///
+/// A set's elements come as the kernel dumps them, which is how a live
+/// `NewSetElements` or `DelSetElements` carries them: an interval set's
+/// range is a start element and an end-plus-one flagged
+/// [`is_interval_end`](super::SetElement::is_interval_end), and every key
+/// is in network order. Until 0.34 they were paired into ranges, with
+/// mark keys in host order, as
+/// [`list_set_elements`](Connection::list_set_elements) returns them, so a
+/// mirror could not match a snapshot's elements against the events after
+/// it (#989).
+///
 /// The walk order is: tables → chains → flowtables → named objects →
 /// sets → set elements → rules, per table — what a rule or a map element
 /// names comes before it. Named objects and set elements were missing:
@@ -135,7 +145,8 @@ async fn walk_ruleset(conn: &Connection<Nftables>) -> Result<Vec<NftablesEvent>>
             out.push(NftablesEvent::NewObject(o));
         }
         for s in conn.list_sets_in(&t.name, t.family).await? {
-            let elements = conn.list_set_elements(&t.name, &s.name, t.family).await?;
+            // As a live event carries them, not paired into ranges (#989).
+            let elements = conn.list_set_elements_wire(&t.name, &s.name, t.family).await?;
             let set_name = s.name.clone();
             out.push(NftablesEvent::NewSet(s));
             if !elements.is_empty() {
