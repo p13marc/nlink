@@ -304,7 +304,6 @@ async fn a_filter_can_move_off_a_class_the_same_apply_removes() -> nlink::Result
     require_root!();
     nlink::require_modules!("dummy", "sch_htb", "cls_matchall");
     let ns = TestNamespace::new("rg-repoint")?;
-    let conn = ns.connection()?;
     let class = || HtbClassConfig::new(Rate::mbit(1));
     let v1 = htb_base().tc("d0", |t| {
         t.class(h(1, 0), h(1, 0x10), class())
@@ -324,24 +323,22 @@ async fn a_filter_can_move_off_a_class_the_same_apply_removes() -> nlink::Result
             MatchallFilter::new().classid(h(1, 0x10)),
         )
     });
-    assert!(v1.apply(&conn).await?.is_success(), "v1 applies");
-    let has_class = |id: &str| tc_show(&ns, "class", "d0").contains(&format!("class htb {id} "));
-    assert!(
-        has_class("1:10") && has_class("1:20"),
-        "v1's classes are in the kernel"
-    );
-
-    let second = v2.apply(&conn).await;
-
-    assert!(has_class("1:10"), "the class v2 keeps is still there");
-    known_bug!(
-        951,
-        matches!(&second, Ok(r) if r.is_success()) && !has_class("1:20"),
-        "v2 applies and class 1:20 is gone (apply: {}, 1:20 present: {})",
-        applied(&second),
-        has_class("1:20")
-    );
-    Ok(())
+    assert_transition(&ns, &[v1, v2], false, async |i, _conn| {
+        let has_class =
+            |id: &str| tc_show(&ns, "class", "d0").contains(&format!("class htb {id} "));
+        let target = word_after(&tc_show(&ns, "filter", "d0"), "flowid");
+        let (gone, selects) = if i == 0 { (false, "1:20") } else { (true, "1:10") };
+        if !has_class("1:10") || has_class("1:20") == gone || target.as_deref() != Some(selects) {
+            return Err(format!(
+                "1:10 present: {}, 1:20 present: {} (want {}), the filter selects {target:?} (want {selects})",
+                has_class("1:10"),
+                has_class("1:20"),
+                !gone
+            ));
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// #952: a declared u32 filter converges. The diff compared the declared

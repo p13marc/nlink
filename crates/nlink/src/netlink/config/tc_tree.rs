@@ -1493,7 +1493,8 @@ pub(crate) async fn apply_declared(
 }
 
 /// Apply one device's tree diff: removals children first, then the
-/// classes parent first, the leaves, and the filters.
+/// classes parent first, the leaves, and the filters. A filter that is set
+/// again is unbound before any class is removed.
 async fn apply_tree(
     conn: &Connection<Route>,
     ifindex: u32,
@@ -1534,6 +1535,24 @@ async fn apply_tree(
                 .with_object(filter(k.parent, k.priority, k.protocol))
         })?;
         changes += 1;
+    }
+    // A filter that is set over a live one is deleted first, below. When a
+    // class goes in the same apply, that delete comes here: the kernel
+    // counts a filter as a user of the class it selects, and refuses to
+    // delete the class (EBUSY) while the old filter still points at it
+    // (#951).
+    let unbound_early = !diff.classes_to_remove.is_empty();
+    if unbound_early {
+        for f in &diff.filters_to_set {
+            gone_is_ok(
+                conn.del_filter_in_chain_by_index(ifindex, f.parent, f.spec.chain(), f.protocol, f.priority)
+                    .await,
+            )
+            .map_err(|e| {
+                e.with_context(format!("tc {}: remove filter", diff.dev))
+                    .with_object(filter(f.parent, f.priority, f.protocol))
+            })?;
+        }
     }
     for (class, _) in &diff.leaves_to_remove {
         gone_is_ok(conn.del_qdisc_by_index(ifindex, *class).await)
@@ -1622,11 +1641,13 @@ async fn apply_tree(
         // A filter of the same name that differs goes first: the kernel
         // refuses another kind at a priority and protocol, and a replace
         // keeps what it is not sent.
-        gone_is_ok(
-            conn.del_filter_in_chain_by_index(ifindex, f.parent, f.spec.chain(), f.protocol, f.priority)
-                .await,
-        )
-        .map_err(|e| e.with_object(filter(f.parent, f.priority, f.protocol)))?;
+        if !unbound_early {
+            gone_is_ok(
+                conn.del_filter_in_chain_by_index(ifindex, f.parent, f.spec.chain(), f.protocol, f.priority)
+                    .await,
+            )
+            .map_err(|e| e.with_object(filter(f.parent, f.priority, f.protocol)))?;
+        }
         cfg.install(conn, ifindex, f.parent, f.protocol, f.priority)
             .await
             .map_err(|e| {
