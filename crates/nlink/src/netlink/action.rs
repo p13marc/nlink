@@ -1044,7 +1044,7 @@ impl PoliceAction {
         // m_police.c: "When the TB policer is used, burst is required".
         // Without one the action installed `burst 0b`, a bucket every
         // packet exceeds (#959).
-        if act.rate != 0 && act.burst == 0 && act.avrate.is_none() {
+        if act.rate != 0 && act.burst == 0 {
             return Err(Error::invalid_message(
                 "police: `rate` requires `burst` (a token bucket of 0 bytes passes nothing)",
             ));
@@ -8273,8 +8273,6 @@ mod tests {
 
     // ---- PoliceAction ----
 
-    /// #800: what a line leaves out is what tc(8) leaves out: an mtu of 0,
-    /// for the kernel to pick, and `reclassify` for what exceeds.
     /// #959: a police `rate` needs a `burst`, as tc has it ("When the TB
     /// policer is used, burst is required"). Without one the action
     /// installed `burst 0b`, a bucket every packet exceeds.
@@ -8285,8 +8283,12 @@ mod tests {
         // An average rate alone is the estimator's, and needs none.
         PoliceAction::parse_params(&["avrate", "1mbit"]).unwrap();
         PoliceAction::parse_params(&["rate", "1mbit", "burst", "32k"]).unwrap();
+        // tc refuses a rate with no burst whether or not it has an avrate.
+        PoliceAction::parse_params(&["rate", "1mbit", "avrate", "500kbit"]).unwrap_err();
     }
 
+    /// #800: what a line leaves out is what tc(8) leaves out: an mtu of 0,
+    /// for the kernel to pick, and `reclassify` for what exceeds.
     #[test]
     fn police_parse_params_rate_and_burst() {
         let a = PoliceAction::parse_params(&["rate", "1mbit", "burst", "32k"]).unwrap();
