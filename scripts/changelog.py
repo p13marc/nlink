@@ -9,7 +9,7 @@ pull requests never edit the same lines of CHANGELOG.md.
 
 `check` validates every fragment. With `--base`, it also fails when the
 commits since the merge base change library or binary source and add no
-fragment. `assemble` prints the sections the fragments make; `--write` moves
+fragment (editing one that is already there does not count). `assemble` prints the sections the fragments make; `--write` moves
 them into CHANGELOG.md's [Unreleased] and deletes the fragment files, which
 is what scripts/cut-release.sh does before it promotes the section.
 
@@ -119,7 +119,8 @@ def cmd_check(args):
         source = [p for s, p in changed if SOURCE.match(p)]
         announced = [
             p for s, p in changed
-            if s in ("A", "M") and (p == "CHANGELOG.md" or re.match(r"^changelog\.d/[^/]+/[^/]+\.md$", p))
+            if (s in ("A", "M") and p == "CHANGELOG.md")
+            or (s == "A" and re.match(r"^changelog\.d/[^/]+/[^/]+\.md$", p))
         ]
         if source and not announced:
             shown = "".join(f"\n    {p}" for p in source[:5])
@@ -151,8 +152,9 @@ def sections():
 def merged(changelog, new):
     """`changelog` with `new` (heading -> entries) folded into [Unreleased].
 
-    Entries join a `### Heading` the section already has; a heading it does
-    not have is added at the section's end, in release order.
+    Entries join a `### Heading` the section already has. A heading it does
+    not have goes in release order: before the first heading there that a
+    release lists later, or at the section's end.
     """
     lines = changelog.split("\n")
     try:
@@ -164,6 +166,7 @@ def merged(changelog, new):
     while body and not body[-1].strip():
         body.pop()
 
+    order = [heading for heading in CATEGORIES.values() if heading]
     for heading, entries in new.items():
         title = f"### {heading}"
         if title in body:
@@ -173,7 +176,13 @@ def merged(changelog, new):
                 stop -= 1
             body[stop:stop] = [line for entry in entries for line in entry.split("\n")]
         else:
-            body += ["", title, ""] + [line for entry in entries for line in entry.split("\n")]
+            block = [title, ""] + [line for entry in entries for line in entry.split("\n")]
+            later = [f"### {h}" for h in order[order.index(heading) + 1:]]
+            at = next((i for i, line in enumerate(body) if line in later), None)
+            if at is None:
+                body += [""] + block
+            else:
+                body[at:at] = block + [""]
     return "\n".join(lines[:start + 1] + body + [""] + lines[end:])
 
 

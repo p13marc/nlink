@@ -48,6 +48,8 @@ git add -A && git commit -qm fragments
 git switch -qc no-fragment master
 echo 'pub fn b() {}' >> crates/nlink/src/lib.rs && git commit -qam src
 expect_fail "source changed, no fragment" cl check --base master
+printf -- '- **A feature.** Reworded.\n' > changelog.d/added/feature.md && git commit -qam reword
+expect_fail "editing another change's fragment is not an announcement" cl check --base master
 printf -- '- **b.**\n' > changelog.d/added/b.md && git add -A && git commit -qm frag
 expect_pass "source changed, fragment added" cl check --base master
 git switch -qc internal master
@@ -61,6 +63,10 @@ expect_pass "no source changed, nothing owed" cl check --base master
 git switch -q master
 
 echo "assembly"
+mkdir -p changelog.d/breaking changelog.d/internal
+echo 'A rename; nothing public moved.' > changelog.d/internal/rename.md
+printf -- '- **A break.**\n' > changelog.d/breaking/1-break.md
+[[ "$(cl count)" == 4 ]] && ok "count leaves internal fragments out" || bad "count: $(cl count)"
 out=$(cl assemble)
 [[ "$out" == *"### Fixed"*"First fix"*"Second fix"*"### Added"*"A feature"* ]] \
     && ok "sections in release order, entries in issue order" || bad "assemble order: $out"
@@ -69,6 +75,9 @@ cl assemble --write >/dev/null
 body=$(awk '/^## \[Unreleased\]$/{f=1; next} f && /^## \[/{exit} f' CHANGELOG.md)
 [[ "$body" == *"An older fix."*"First fix"*"Second fix"*"### Added"* ]] \
     && ok "entries join an existing heading; a new heading is appended" || bad "merged body: $body"
+[[ "$body" == *"### Breaking Changes"*"A break."*"### Fixed"* ]] \
+    && ok "a new heading goes before the ones a release lists later" || bad "heading order: $body"
+[[ "$body" != *"rename"* ]] && ok "an internal fragment is dropped, not written" || bad "internal written"
 [[ "$body" == *"old way"* ]] && ok "what was already there stays" || bad "old entry lost"
 grep -q '^## \[0.1.0\]' CHANGELOG.md && ok "earlier releases untouched" || bad "release heading lost"
 [[ -z "$(find changelog.d -name '*.md' ! -name README.md 2>/dev/null)" ]] && ok "fragments are removed" || bad "fragments left"
