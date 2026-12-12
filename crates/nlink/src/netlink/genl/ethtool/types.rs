@@ -378,13 +378,21 @@ impl LinkModesBuilder {
         self
     }
 
-    /// Advertise a specific link mode.
+    /// Advertise a link mode, by the kernel's name for it
+    /// (`1000baseT/Full`; [`LinkModes::supported_modes`] lists a
+    /// device's).
+    ///
+    /// The modes named in one request become the advertised set, as with
+    /// `ethtool -s dev advertise <mask>`: a mode that was advertised and
+    /// is not named is withdrawn. Until 0.34 it stayed, and a second mode
+    /// in one request was `EINVAL` (#974).
     pub fn advertise(mut self, mode: &str) -> Self {
         self.advertised.push(mode.to_string());
         self
     }
 
-    /// Advertise multiple link modes.
+    /// Advertise several link modes: [`advertise`](Self::advertise) for
+    /// each.
     pub fn advertise_modes(mut self, modes: &[&str]) -> Self {
         for mode in modes {
             self.advertised.push((*mode).to_string());
@@ -999,10 +1007,16 @@ pub struct Fec {
 /// (`ethtool --set-fec`).
 ///
 /// FEC mode names are the kernel-labelled bitset names — the same
-/// strings [`Fec::modes`] reports for the device (e.g. `None`, `RS`,
-/// `BASER`, `LLRS`, `Off`). Passing the names `get_fec` returns is
-/// correct by construction; common lowercase spellings (`off`, `none`,
-/// `rs`, `baser`, `llrs`) are normalised to the canonical forms.
+/// strings [`Fec::modes`] reports for the device: `None`, `RS`, `BASER`
+/// and `LLRS`. Passing the names `get_fec` returns is correct by
+/// construction; `ethtool`'s spellings (`off`, `none`, `rs`, `baser`,
+/// `llrs`, in any case) are normalised to them. `off` is `None`: the
+/// kernel has no encoding named "Off", and until 0.34 answered the one
+/// nlink sent with "bit name not found" (#974).
+///
+/// The modes named become the configured set, as with `ethtool
+/// --set-fec dev encoding <names>`: one that was configured and is not
+/// named is removed.
 #[derive(Debug, Clone, Default)]
 #[must_use = "builders do nothing unless used"]
 pub struct FecBuilder {
@@ -1018,8 +1032,8 @@ impl FecBuilder {
 
     /// Request a FEC mode by name. May be called multiple times to
     /// enable several encodings; names are normalised
-    /// (`off`→`Off`, `rs`→`RS`, `baser`→`BASER`, `llrs`→`LLRS`,
-    /// `none`→`None`) and otherwise passed through verbatim so device
+    /// (`off` and `none`→`None`, `rs`→`RS`, `baser`→`BASER`,
+    /// `llrs`→`LLRS`) and otherwise passed through verbatim so device
     /// reported names always work.
     pub fn mode(mut self, name: &str) -> Self {
         self.modes.push(Self::normalise_mode(name));
@@ -1034,8 +1048,7 @@ impl FecBuilder {
 
     fn normalise_mode(name: &str) -> String {
         match name.to_ascii_lowercase().as_str() {
-            "off" => "Off".to_string(),
-            "none" => "None".to_string(),
+            "off" | "none" => "None".to_string(),
             "rs" => "RS".to_string(),
             "baser" => "BASER".to_string(),
             "llrs" => "LLRS".to_string(),

@@ -10,6 +10,10 @@
 
 use std::collections::HashMap;
 
+/// The one attribute `ETHTOOL_A_BITSET_BITS` nests, once per bit. Not an
+/// array index: `ethnl_update_bitset` refuses any other type (#974).
+const ETHTOOL_A_BITSET_BITS_BIT: u16 = 1;
+
 use super::{EthtoolBitsetAttr, EthtoolBitsetBitAttr};
 use crate::netlink::{
     attr::{AttrIter, NLA_F_NESTED},
@@ -289,33 +293,29 @@ impl EthtoolBitset {
         }
     }
 
-    /// Encode this bitset as a nested netlink attribute using the
-    /// **bit-by-bit format** (the format ethtool SET requests use to
-    /// convey, for example, `ETHTOOL_A_FEATURES_WANTED`).
-    ///
-    /// The outer attribute is `attr_type` (with `NLA_F_NESTED`); the
-    /// inner structure is one `EthtoolBitsetBitAttr::Name` (+
-    /// optional `EthtoolBitsetBitAttr::Value` flag) per set/cleared
-    /// bit. List entries use sequential 1-based attr-type indices,
-    /// matching what `parse_bits` reads back.
-    ///
-    /// Kernel semantics for SET requests:
-    /// - Bits **present** in the list = "I'm changing this bit".
-    /// - Bits with the `Value` flag = set to **true**.
-    /// - Bits without the `Value` flag = set to **false**.
-    /// - Bits **absent** from the list = untouched.
-    ///
-    /// So `enable("rx-gro")` on an empty bitset writes `(name=rx-gro,
-    /// VALUE flag set)`, and `disable("rx-gro")` writes `(name=rx-gro,
-    /// no VALUE flag)`.
-    ///
-    /// `pub(crate)` rather than `pub`: only the ethtool connection
-    /// helpers need to encode bitsets; downstream users hit it
-    /// through `set_features` / `set_link_modes` etc. Promoting to
-    /// `pub` is a semver-minor change and so out of scope for a
-    /// patch release; the right venue for that is 0.16.
+    /// Write the bitset as a **change**: every bit it holds is in the
+    /// mask, set or cleared as its value says, and the kernel leaves every
+    /// other bit as it is. This is what `ethtool -K dev <feature> on|off`
+    /// sends.
     pub(crate) fn write_to(&self, builder: &mut MessageBuilder, attr_type: u16) {
+        self.write(builder, attr_type, false);
+    }
+
+    /// Write the bitset as a **list**, with `ETHTOOL_A_BITSET_NOMASK`:
+    /// the bits it holds as set become the whole value, and the kernel
+    /// clears every other one. This is what `ethtool -s dev advertise
+    /// <mask>` and `ethtool --set-fec dev encoding <names>` send. A
+    /// change (`write_to`) of the same bits adds them and removes
+    /// nothing (#974).
+    pub(crate) fn write_list_to(&self, builder: &mut MessageBuilder, attr_type: u16) {
+        self.write(builder, attr_type, true);
+    }
+
+    fn write(&self, builder: &mut MessageBuilder, attr_type: u16, list: bool) {
         let outer = builder.nest_start(attr_type | NLA_F_NESTED);
+        if list {
+            builder.append_attr(EthtoolBitsetAttr::Nomask as u16, &[]);
+        }
         let bits = builder.nest_start(EthtoolBitsetAttr::Bits as u16 | NLA_F_NESTED);
         // Walk in deterministic name order so encoded bytes are
         // reproducible (HashMap iteration order is otherwise
@@ -327,11 +327,15 @@ impl EthtoolBitset {
         // unique within a bitset by construction); the unstable variant
         // is the right choice.
         entries.sort_unstable_by_key(|(_, name)| name.as_str());
-        for (i, (idx, name)) in entries.iter().enumerate() {
-            let entry_id = (i as u16) + 1;
-            let entry = builder.nest_start(entry_id | NLA_F_NESTED);
+        for (idx, name) in &entries {
+            let set = self.values.get(*idx).copied().unwrap_or(false);
+            // A list names the bits that are set, and nothing else.
+            if list && !set {
+                continue;
+            }
+            let entry = builder.nest_start(ETHTOOL_A_BITSET_BITS_BIT | NLA_F_NESTED);
             builder.append_attr_str(EthtoolBitsetBitAttr::Name as u16, name);
-            if self.values.get(*idx).copied().unwrap_or(false) {
+            if set && !list {
                 builder.append_attr(EthtoolBitsetBitAttr::Value as u16, &[]);
             }
             builder.nest_end(entry);
@@ -344,6 +348,7 @@ impl EthtoolBitset {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::netlink::builder::MessageBuilder;
 
     #[test]
     fn test_bitset_set_get() {
@@ -453,6 +458,70 @@ mod tests {
     }
 
     /// Emit a netlink attribute (TLV, 4-byte aligned) into `buf`.
+    /// The types of the entries nested in a bitset's `BITS`, and whether
+    /// the bitset carries `NOMASK`.
+    fn entry_types(bytes: &[u8], attr: u16) -> (Vec<u16>, bool) {
+        use crate::netlink::attr::NLA_TYPE_MASK;
+        let (s, e) = find_attr_payload(bytes, attr).expect("the bitset");
+        let mut types = Vec::new();
+        let mut nomask = false;
+        for (kind, payload) in AttrIter::new(&bytes[s..e]) {
+            if kind == EthtoolBitsetAttr::Nomask as u16 {
+                nomask = true;
+            } else if kind == EthtoolBitsetAttr::Bits as u16 {
+                let mut cursor = 0;
+                while cursor + 4 <= payload.len() {
+                    let len = u16::from_ne_bytes([payload[cursor], payload[cursor + 1]]) as usize;
+                    let kind = u16::from_ne_bytes([payload[cursor + 2], payload[cursor + 3]]);
+                    types.push(kind & NLA_TYPE_MASK);
+                    cursor += (len.max(4) + 3) & !3;
+                }
+            }
+        }
+        (types, nomask)
+    }
+
+    /// #974: every entry of `ETHTOOL_A_BITSET_BITS` is an
+    /// `ETHTOOL_A_BITSET_BITS_BIT` (1). They were numbered 1, 2, 3…, as
+    /// the entries of an array attribute are, and `ethnl_update_bitset`
+    /// refuses the second: "only ETHTOOL_A_BITSET_BITS_BIT allowed in
+    /// ETHTOOL_A_BITSET_BITS". (`ethnl_parse_bitset`, which reads a
+    /// features request, does not check, so `set_features` worked.)
+    #[test]
+    fn every_entry_of_a_written_bitset_is_a_bits_bit() {
+        let mut bs = EthtoolBitset::new();
+        bs.set("magic", true);
+        bs.set("phy", true);
+        bs.set("ucast", false);
+        let mut builder = MessageBuilder::new(0, 0);
+        bs.write_to(&mut builder, 2);
+        let (types, nomask) = entry_types(&builder.finish(), 2);
+        assert_eq!(types, [1, 1, 1]);
+        assert!(!nomask, "a bitset with values is a masked change");
+    }
+
+    /// #974: a list carries `NOMASK` and the bits that are set, each a
+    /// bare name; it reads back as those bits set.
+    #[test]
+    fn a_list_bitset_carries_nomask_and_its_set_bits() {
+        let mut bs = EthtoolBitset::new();
+        bs.set("1000baseT/Full", true);
+        bs.set("100baseT/Full", true);
+        bs.set("10baseT/Full", false);
+        let mut builder = MessageBuilder::new(0, 0);
+        bs.write_list_to(&mut builder, 3);
+        let bytes = builder.finish();
+
+        let (types, nomask) = entry_types(&bytes, 3);
+        assert!(nomask, "ETHTOOL_A_BITSET_NOMASK");
+        assert_eq!(types, [1, 1], "the two set bits, each a BITS_BIT");
+        let (s, e) = find_attr_payload(&bytes, 3).expect("the bitset");
+        let parsed = EthtoolBitset::parse(&bytes[s..e]).expect("parse");
+        let mut active = parsed.active_names();
+        active.sort_unstable();
+        assert_eq!(active, ["1000baseT/Full", "100baseT/Full"]);
+    }
+
     fn push_attr(buf: &mut Vec<u8>, atype: u16, payload: &[u8]) {
         let len = 4 + payload.len();
         buf.extend_from_slice(&(len as u16).to_ne_bytes());

@@ -327,6 +327,116 @@ async fn a_veths_mdix_status_is_unknown_as_ethtool_prints_it() -> nlink::Result<
     Ok(())
 }
 
+/// The link modes a device advertises, as the legacy ioctl reports them
+/// (`ETHTOOL_GLINKSETTINGS`): the first 64 bits of the bitmap. Call it
+/// inside the device's namespace.
+///
+/// Netlink cannot be the oracle here: `LINKMODES_GET` reports the
+/// advertised bits masked by the supported ones, and a tap supports none.
+fn advertised_by_ioctl(ifname: &str) -> u64 {
+    const SIOCETHTOOL: libc::c_ulong = 0x8946;
+    const ETHTOOL_GLINKSETTINGS: u32 = 0x4c;
+    // struct ethtool_link_settings is 48 bytes, 12 words, then three
+    // bitmaps of `link_mode_masks_nwords` words each. That count is the
+    // last byte of the fourth word.
+    const HEADER_WORDS: usize = 12;
+    #[repr(C)]
+    struct IfReq {
+        name: [u8; 16],
+        data: *mut u32,
+        pad: [u8; 16],
+    }
+    let mut name = [0u8; 16];
+    name[..ifname.len()].copy_from_slice(ifname.as_bytes());
+
+    // SAFETY: an ioctl on a socket this function owns, with a request
+    // that points at a buffer of the size the kernel is told.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let ask = |buf: &mut Vec<u32>| {
+            let mut req = IfReq {
+                name,
+                data: buf.as_mut_ptr(),
+                pad: [0; 16],
+            };
+            let rc = libc::ioctl(fd, SIOCETHTOOL, &raw mut req);
+            assert_eq!(rc, 0, "ETHTOOL_GLINKSETTINGS: {}", std::io::Error::last_os_error());
+        };
+        // Asked with no words, the kernel answers with minus the count.
+        let mut probe = vec![0u32; HEADER_WORDS];
+        probe[0] = ETHTOOL_GLINKSETTINGS;
+        ask(&mut probe);
+        let words = -(probe[3].to_ne_bytes()[3] as i8);
+        assert!(words >= 2, "the kernel has {words} words of link modes");
+        let words = words as usize;
+
+        let mut buf = vec![0u32; HEADER_WORDS + 3 * words];
+        buf[0] = ETHTOOL_GLINKSETTINGS;
+        buf[3] = u32::from_ne_bytes([0, 0, 0, words as u8]);
+        ask(&mut buf);
+        libc::close(fd);
+        // supported, then advertising, then the peer's.
+        let advertising = &buf[HEADER_WORDS + words..];
+        u64::from(advertising[0]) | u64::from(advertising[1]) << 32
+    }
+}
+
+/// #974: the link modes `advertise` names become the advertised set, as
+/// `ethtool -s dev advertise <mask>` makes them. Two things were wrong:
+///
+/// - the entries of the bitset were numbered 1, 2, 3…, and the kernel
+///   takes one type only there (`ETHTOOL_A_BITSET_BITS_BIT`): a second
+///   mode was `EINVAL`, "only ETHTOOL_A_BITSET_BITS_BIT allowed";
+/// - the bitset had no `ETHTOOL_A_BITSET_NOMASK`, so the kernel changed
+///   the bits it listed and kept the rest: a mode once advertised stayed.
+///
+/// A tap is the one device here whose driver takes link settings. It
+/// needs `/dev/net/tun`, which a rootless container may not have, so the
+/// test asks for host root: the CI lane skips it, on record.
+#[tokio::test]
+async fn advertised_link_modes_become_the_advertised_set() -> nlink::Result<()> {
+    use nlink::netlink::Ethtool;
+
+    use crate::common::traffic::in_ns;
+
+    require_root!();
+    nlink::require_host_root!();
+    nlink::require_modules!("tun");
+    let ns = TestNamespace::new("rg-advertise")?;
+    ns.exec("ip", &["tuntap", "add", "dev", "tap0", "mode", "tap"])?;
+    let ethtool: Connection<Ethtool> = Connection::new_in_async(ns.name()).await?;
+    let advertised = || in_ns(&ns, || advertised_by_ioctl("tap0"));
+    // ETHTOOL_LINK_MODE_10baseT_Full_BIT, 100baseT_Full, 1000baseT_Full.
+    let (m10, m100, m1000) = (1u64 << 1, 1u64 << 3, 1u64 << 5);
+    assert_eq!(advertised(), 0, "a new tap advertises nothing");
+
+    let two = ethtool
+        .set_link_modes("tap0", |m| m.advertise_modes(&["1000baseT/Full", "100baseT/Full"]))
+        .await;
+    assert!(
+        two.is_ok() && advertised() == m1000 | m100,
+        "two modes are advertised (got {}, and {:#x})",
+        said(&two),
+        advertised()
+    );
+
+    ethtool.set_link_modes("tap0", |m| m.advertise("10baseT/Full")).await?;
+    assert_eq!(
+        advertised(),
+        m10,
+        "the modes named are the advertised set: the two from before are gone"
+    );
+
+    let err = ethtool
+        .set_link_modes("tap0", |m| m.advertise("11baseT/Full"))
+        .await
+        .expect_err("a mode the kernel does not know");
+    assert!(err.to_string().contains("bit name not found"), "{err}");
+    assert_eq!(advertised(), m10, "and nothing changed");
+    Ok(())
+}
+
 const SRC: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 const DST: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
 

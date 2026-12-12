@@ -35,6 +35,7 @@ ovpn::ovpn_key_swap_atomically_promotes_secondary	module ovpn
 ovpn::ovpn_peer_del_removes_peer	module ovpn
 ovpn::ovpn_peer_dump_on_fresh_interface_is_empty	module ovpn
 psched_ticks::police_with_a_rate_installs	host root
+regress_sockets::advertised_link_modes_become_the_advertised_set	host root
 stack_plan::a_layer_planned_before_its_wireguard_link_existed_is_planned_again	host root
 tc::a_declared_bpf_action_is_compared_by_its_program	host root
 tc::a_pinned_bpf_program_attaches_as_filter_and_action	host root

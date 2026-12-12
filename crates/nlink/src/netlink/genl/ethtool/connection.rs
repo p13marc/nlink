@@ -387,9 +387,11 @@ impl Connection<Ethtool> {
     }
 
     async fn apply_link_modes(&self, ifname: &str, config: &LinkModesBuilder) -> Result<()> {
-        // Only the named modes are advertised; a mode present in the
-        // bitset with the VALUE flag is "advertise this", which is what
-        // `ethtool -s dev advertise` means.
+        // The named modes become the advertised set, which is what
+        // `ethtool -s dev advertise <mask>` means: the bitset goes out as
+        // a list (`ETHTOOL_A_BITSET_NOMASK`), so the kernel clears every
+        // mode it does not name. As a masked change it only added modes,
+        // and one advertised before stayed advertised (#974).
         let mut ours = EthtoolBitset::new();
         for name in &config.advertised {
             ours.set(name, true);
@@ -422,7 +424,7 @@ impl Connection<Ethtool> {
             // advertisement and concluded the NIC had ignored them
             // (#275).
             if !ours.is_empty() {
-                ours.write_to(builder, EthtoolLinkmodesAttr::Ours as u16);
+                ours.write_list_to(builder, EthtoolLinkmodesAttr::Ours as u16);
             }
         })
         .await
@@ -1720,14 +1722,16 @@ impl Connection<Ethtool> {
         let config = configure(FecBuilder::new());
         self.ethtool_set(EthtoolCmd::FecSet, ifname, move |builder| {
             if !config.modes.is_empty() {
-                // The requested encodings become the active set: present +
-                // Value flag = enable; the kernel leaves unlisted bits
-                // untouched, so list only what we want enabled.
+                // The requested encodings become the configured set: a
+                // list (`ETHTOOL_A_BITSET_NOMASK`), as `ethtool --set-fec`
+                // sends. As a masked change the kernel kept every
+                // encoding already configured, so `rs` after `baser`
+                // asked for both (#974).
                 let mut bs = EthtoolBitset::new();
-                for (idx, name) in config.modes.iter().enumerate() {
-                    bs.add(idx as u32, name, true);
+                for name in &config.modes {
+                    bs.set(name, true);
                 }
-                bs.write_to(builder, EthtoolFecAttr::Modes as u16);
+                bs.write_list_to(builder, EthtoolFecAttr::Modes as u16);
             }
             if let Some(auto) = config.auto {
                 builder.append_attr_u8(EthtoolFecAttr::Auto as u16, auto as u8);
@@ -2272,7 +2276,7 @@ mod fec_builder_tests {
             .mode("baser")
             .mode("FancyVendorName")
             .auto(true);
-        assert_eq!(f.modes, vec!["RS", "Off", "BASER", "FancyVendorName"]);
+        assert_eq!(f.modes, vec!["RS", "None", "BASER", "FancyVendorName"]);
         assert_eq!(f.auto, Some(true));
     }
 
@@ -2327,22 +2331,40 @@ mod fec_builder_tests {
         assert_eq!(rss.hash_key, vec![0xde, 0xad, 0xbe, 0xef]);
     }
 
+    /// #974: the kernel's names for the FEC encodings are `None`, `RS`,
+    /// `BASER` and `LLRS` (what `ethtool -s dev advertise <name> on`
+    /// accepts). `off` was sent as `Off`, which it answers "bit name not
+    /// found".
+    #[test]
+    fn fec_mode_names_are_the_kernels() {
+        let fec = FecBuilder::new()
+            .mode("off")
+            .mode("none")
+            .mode("rs")
+            .mode("BaseR")
+            .mode("llrs")
+            .mode("Vendor");
+        assert_eq!(fec.modes, ["None", "None", "RS", "BASER", "LLRS", "Vendor"]);
+    }
+
     #[test]
     fn fec_set_request_encodes_modes_bitset() {
-        // The bitset write path must round-trip the requested modes.
+        // The requested modes go out as a list and read back as set.
         let mut bs = EthtoolBitset::new();
-        bs.add(0, "RS", true);
-        bs.add(1, "Off", false);
+        bs.set("RS", true);
         let mut b = MessageBuilder::new(0, 0);
-        bs.write_to(&mut b, EthtoolFecAttr::Modes as u16);
-        // Re-parse the nested Modes attr and confirm RS is active.
+        bs.write_list_to(&mut b, EthtoolFecAttr::Modes as u16);
+        let mut seen = false;
         for (attr_type, payload) in AttrIter::new(&b.as_bytes()[16..]) {
             if attr_type == EthtoolFecAttr::Modes as u16 {
                 let parsed = EthtoolBitset::parse(payload).expect("parse modes");
                 assert!(parsed.is_set("RS"));
-                assert!(!parsed.is_set("Off"));
+                assert!(!parsed.is_set("None"));
+                assert_eq!(parsed.active_names(), ["RS"]);
+                seen = true;
             }
         }
+        assert!(seen, "the request carries ETHTOOL_A_FEC_MODES");
     }
 }
 
