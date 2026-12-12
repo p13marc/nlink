@@ -5,9 +5,11 @@
 # confirmation at every irreversible step:
 #
 #   1. Pre-flight: tools, `fj` signed in, clean tree, master == origin/master,
-#      workspace version == X.Y.Z, no tag yet, a non-empty [Unreleased], the
+#      workspace version == X.Y.Z, no tag yet, something to release (changelog.d/
+#      fragments or a non-empty [Unreleased]), the
 #      migration guide for a minor release, README in sync.
-#   2. Release branch `release/X.Y.Z` with one commit `X.Y.Z`: CHANGELOG
+#   2. Release branch `release/X.Y.Z` with one commit `X.Y.Z`: the changelog.d/
+#      fragments folded into CHANGELOG [Unreleased] (scripts/changelog.py), then
 #      [Unreleased] promoted to [X.Y.Z] - date (a fresh empty [Unreleased]
 #      above it), plus whatever you edit while the script waits (the
 #      CLAUDE.md "Active work" narrative).
@@ -161,9 +163,16 @@ preflight() {
 
     grep -q '^## \[Unreleased\]$' CHANGELOG.md || fail "CHANGELOG.md has no '## [Unreleased]' line"
     ! grep -q "^## \[$VERSION\]" CHANGELOG.md || fail "CHANGELOG.md already has '## [$VERSION]'"
-    local unreleased_lines
+    # What the release announces: the fragments under changelog.d/ (one file
+    # per change, so open pull requests never conflict on CHANGELOG.md) plus
+    # anything written into [Unreleased] directly. Phase 2 folds the first
+    # into the second.
+    python3 scripts/changelog.py check || fail "changelog.d/ has a malformed fragment"
+    local unreleased_lines fragment_count
     unreleased_lines=$(awk '/^## \[Unreleased\]$/{f=1; next} f && /^## \[/{exit} f && NF' CHANGELOG.md | wc -l)
-    (( unreleased_lines > 0 )) || fail "CHANGELOG.md's [Unreleased] section is empty"
+    fragment_count=$(python3 scripts/changelog.py count)
+    (( unreleased_lines + fragment_count > 0 )) \
+        || fail "nothing to release: [Unreleased] is empty and changelog.d/ has no fragment"
 
     local prev
     prev=$(previous_release)
@@ -190,27 +199,37 @@ preflight() {
 promote_changelog() {
     # The [Unreleased] contents move under `## [X.Y.Z] - date`; an empty
     # [Unreleased] stays on top for the next cycle.
-    local out=$1
+    local out=$1 from=${2:-CHANGELOG.md}
     awk -v v="$VERSION" -v d="$(date +%Y-%m-%d)" '
         /^## \[Unreleased\]$/ { print; print ""; print "## [" v "] - " d; next }
         { print }
-    ' CHANGELOG.md > "$out"
+    ' "$from" > "$out"
 }
 
 release_commit() {
     step "Phase 2 — Release branch and the $VERSION commit"
     local promoted
     promoted=$(mktemp)
-    promote_changelog "$promoted"
-    diff -u CHANGELOG.md "$promoted" | head -20 || true
     if (( DRY_RUN )); then
+        # Nothing may change: show what the fragments would add, and the
+        # promotion of the section as it stands.
+        echo "  [dry-run] changelog.d/ would add to [Unreleased]:"
+        python3 scripts/changelog.py assemble | sed 's/^/    /' | head -40
+        promote_changelog "$promoted"
+        diff -u CHANGELOG.md "$promoted" | head -20 || true
         rm -f "$promoted"
         run git switch -c "$BRANCH"
+        run python3 scripts/changelog.py assemble --write
         echo "  [dry-run] would write the promoted CHANGELOG.md shown above"
         run git commit -am "$VERSION"
         return
     fi
     git switch -c "$BRANCH"
+    # Fragments first, so they land under the release heading; the files are
+    # `git rm`ed, and the commit below takes that with the rest.
+    python3 scripts/changelog.py assemble --write
+    promote_changelog "$promoted"
+    diff -u CHANGELOG.md "$promoted" | head -20 || true
     mv "$promoted" CHANGELOG.md
     echo
     echo "Now update CLAUDE.md's 'Active work' (this cycle shipped, its lessons)"
