@@ -375,7 +375,9 @@ impl FdbEntryBuilder {
         self
     }
 
-    /// Set the master bridge device by name.
+    /// Set the master bridge device by name. An entry goes to the bridge
+    /// its device is a port of anyway; with [`self_`](Self::self_) too, it
+    /// goes to both tables, as `bridge fdb add … master self`.
     pub fn master(mut self, master: impl Into<String>) -> Self {
         self.master = Some(InterfaceRef::Name(master.into()));
         self
@@ -420,8 +422,8 @@ impl FdbEntryBuilder {
     /// Add to interface's own FDB (sets NTF_SELF flag).
     ///
     /// A VXLAN device's remotes go here. Without it the entry goes to the
-    /// bridge the device is a port of, and a device that is not one fails
-    /// with `EOPNOTSUPP` (#663).
+    /// bridge the device is a port of (`NTF_MASTER`), and a device that is
+    /// not one fails with `EOPNOTSUPP` (#663).
     pub fn self_(mut self) -> Self {
         self.self_flag = true;
         self
@@ -463,16 +465,9 @@ impl FdbEntryBuilder {
         ifindex: u32,
         master_idx: Option<u32>,
     ) {
-        let state = match self.state {
-            EntryState::Permanent => nud::PERMANENT,
-            EntryState::Static => nud::NOARP,
-            EntryState::Dynamic => nud::REACHABLE,
-        };
+        let state = self.nud_state();
 
-        let mut ntf_flags: u8 = 0;
-        if self.self_flag {
-            ntf_flags |= ntf::SELF;
-        }
+        let mut ntf_flags: u8 = self.table_flags();
         if self.extern_learn {
             ntf_flags |= ntf::EXT_LEARNED;
         }
@@ -522,14 +517,44 @@ impl FdbEntryBuilder {
         }
     }
 
+    /// Which table the entry is in: the bridge's the device is a port of
+    /// (`NTF_MASTER`), the device's own with [`self_`](Self::self_)
+    /// (`NTF_SELF`), or both when `self_` and a [`master`](Self::master)
+    /// are named, as `bridge fdb add … master self`.
+    ///
+    /// The kernel takes flags of 0 for the bridge's too, but only 0: with
+    /// `sticky` or `extern_learn` set and neither table named, the request
+    /// went nowhere and was `EOPNOTSUPP` (#936).
+    fn table_flags(&self) -> u8 {
+        match (self.self_flag, self.master.is_some()) {
+            (false, _) => ntf::MASTER,
+            (true, false) => ntf::SELF,
+            (true, true) => ntf::SELF | ntf::MASTER,
+        }
+    }
+
+    /// The entry's state, as `ndm_state`.
+    fn nud_state(&self) -> u16 {
+        match self.state {
+            EntryState::Permanent => nud::PERMANENT,
+            EntryState::Static => nud::NOARP,
+            EntryState::Dynamic => nud::REACHABLE,
+        }
+    }
+
     /// Write a delete of exactly this entry: in the device's own table
-    /// with [`self_`](Self::self_), and only its remote with
-    /// [`dst`](Self::dst).
+    /// with [`self_`](Self::self_), in the bridge's without, and only its
+    /// remote with [`dst`](Self::dst).
+    ///
+    /// The state goes with it, as `bridge fdb del` sends it: a bridge and
+    /// a VXLAN device ignore it, and the table of any other device
+    /// (`ndo_dflt_fdb_del`) refuses a delete that is not `permanent`.
     pub(crate) fn write_delete_exact(&self, builder: &mut MessageBuilder, ifindex: u32) {
-        let flags = if self.self_flag { ntf::SELF } else { 0 };
+        let flags = self.table_flags();
         let ndmsg = NdMsg::new()
             .with_family(AF_BRIDGE)
             .with_ifindex(ifindex as i32)
+            .with_state(self.nud_state())
             .with_flags(flags);
         builder.append(&ndmsg);
         builder.append_attr(NdaAttr::Lladdr as u16, &self.mac);
@@ -990,7 +1015,27 @@ mod tests {
             .router()
             .write_add(&mut builder, 5, None);
         let bytes = builder.finish();
-        assert_eq!(bytes[16 + 10], ntf::STICKY | ntf::ROUTER);
+        assert_eq!(bytes[16 + 10], ntf::MASTER | ntf::STICKY | ntf::ROUTER);
+    }
+
+    /// #936: an entry names its table: the bridge's by default, the
+    /// device's own with `self_`, both with `self_` and a master.
+    #[test]
+    fn an_entry_names_the_table_it_is_in() {
+        let flags = |entry: FdbEntryBuilder| {
+            let mut add = MessageBuilder::new(NlMsgType::RTM_NEWNEIGH, 0);
+            entry.write_add(&mut add, 5, None);
+            let mut del = MessageBuilder::new(NlMsgType::RTM_DELNEIGH, 0);
+            entry.write_delete_exact(&mut del, 5);
+            (add.finish()[16 + 10], del.finish()[16 + 10])
+        };
+        let entry = || FdbEntryBuilder::new([0xaa; 6]);
+        assert_eq!(flags(entry()), (ntf::MASTER, ntf::MASTER));
+        assert_eq!(flags(entry().master("br0")), (ntf::MASTER, ntf::MASTER));
+        assert_eq!(flags(entry().self_()), (ntf::SELF, ntf::SELF));
+        let both = ntf::SELF | ntf::MASTER;
+        assert_eq!(flags(entry().self_().master("br0")), (both, both));
+        assert_eq!(flags(entry().sticky()), (ntf::MASTER | ntf::STICKY, ntf::MASTER));
     }
 
     #[test]

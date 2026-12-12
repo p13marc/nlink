@@ -1474,17 +1474,22 @@ impl Connection<Route> {
         &self,
         ifindex: u32,
     ) -> Result<Vec<BridgeVlanTunnelEntry>> {
-        // Request link with BRVLAN filter (tunnel info is included)
-        let mut builder = MessageBuilder::new(NlMsgType::RTM_GETLINK, NLM_F_REQUEST);
-
-        let ifinfo = IfInfoMsg::new()
-            .with_family(libc::AF_BRIDGE as u8)
-            .with_index(ifindex as i32);
-        builder.append(&ifinfo);
-        builder.append_attr_u32(IflaAttr::ExtMask as u16, rtext_filter::BRVLAN);
-
-        let response = self.send_request(builder).await?;
-        parse_tunnel_entries(&response, ifindex)
+        // The `AF_BRIDGE` link dump, as for a port's VLANs (#516): a
+        // single-link `RTM_GETLINK` is answered by the generic handler,
+        // whose reply has no bridge `IFLA_AF_SPEC`. This sent one, and
+        // then read the reply's `ifinfomsg` as attributes, so it returned
+        // nothing for every port (#936). The compressed form keeps a port
+        // with thousands of VLANs in one message; the tunnel mappings are
+        // ranges either way.
+        let mut builder = MessageBuilder::new(NlMsgType::RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP);
+        builder.append(&IfInfoMsg::new().with_family(libc::AF_BRIDGE as u8));
+        builder.append_attr_u32(IflaAttr::ExtMask as u16, rtext_filter::BRVLAN_COMPRESSED);
+        let responses = self.send_dump(builder).await?;
+        let mut entries = Vec::new();
+        for response in responses {
+            entries.extend(parse_tunnel_entries_from_dump(&response, ifindex));
+        }
+        Ok(entries)
     }
 
     /// Add VLAN-to-tunnel ID mapping.
@@ -1900,25 +1905,26 @@ fn parse_af_spec_vlans(data: &[u8], ifindex: u32, entries: &mut Vec<BridgeVlanEn
 // Tunnel Parsing Helpers
 // ============================================================================
 
-/// Parse tunnel entries from a single netlink response.
-fn parse_tunnel_entries(data: &[u8], ifindex: u32) -> Result<Vec<BridgeVlanTunnelEntry>> {
+/// The tunnel mappings of the link `ifindex` in a dump response, which
+/// may hold several messages, each with its `nlmsghdr`.
+fn parse_tunnel_entries_from_dump(data: &[u8], ifindex: u32) -> Vec<BridgeVlanTunnelEntry> {
     let mut entries = Vec::new();
 
-    // Skip ifinfomsg header
-    if data.len() < IfInfoMsg::SIZE {
-        return Ok(entries);
-    }
-    let attrs_data = &data[IfInfoMsg::SIZE..];
-
-    // Look for IFLA_AF_SPEC
-    for (attr_type, payload) in AttrIter::new(attrs_data) {
-        if attr_type == IflaAttr::AfSpec as u16 {
-            // Parse nested attributes inside AF_SPEC
-            parse_af_spec_tunnels(payload, ifindex, &mut entries);
+    for (_header, payload) in MessageIter::new(data).flatten() {
+        let Ok(ifinfo) = IfInfoMsg::from_bytes(payload) else {
+            continue;
+        };
+        if ifinfo.ifi_index as u32 != ifindex {
+            continue;
+        }
+        for (attr_type, attr_payload) in AttrIter::new(&payload[IfInfoMsg::SIZE..]) {
+            if attr_type == IflaAttr::AfSpec as u16 {
+                parse_af_spec_tunnels(attr_payload, ifindex, &mut entries);
+            }
         }
     }
 
-    Ok(entries)
+    entries
 }
 
 /// Parse tunnel info from IFLA_AF_SPEC payload.

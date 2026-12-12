@@ -1327,3 +1327,345 @@ async fn an_inline_seg6_encap_carries_the_slots_ip_sends() -> nlink::Result<()> 
     assert!(compared >= 2, "ip installed {compared} of the three modes");
     Ok(())
 }
+
+/// #936: `get_vlan_tunnels` reads a port's VLAN-to-VNI mappings. It sent a
+/// single-link `RTM_GETLINK`, whose reply has no bridge `IFLA_AF_SPEC`,
+/// and walked the reply's `ifinfomsg` as attributes: always `[]`.
+#[tokio::test]
+async fn a_ports_vlan_tunnel_mappings_are_read_back() -> nlink::Result<()> {
+    use nlink::netlink::bridge_vlan::BridgeVlanTunnelBuilder;
+    require_root!();
+    nlink::require_modules!("bridge", "vxlan", "dummy");
+    let ns = TestNamespace::new("rg-vtun")?;
+    let conn = ns.connection()?;
+    ip_all(
+        &ns,
+        &[
+            &["link", "add", "br0", "type", "bridge", "vlan_filtering", "1"],
+            &["link", "add", "vx0", "type", "vxlan", "external", "dstport", "4789"],
+            &["link", "set", "vx0", "master", "br0"],
+            &["link", "set", "vx0", "type", "bridge_slave", "vlan_tunnel", "on"],
+            &["link", "add", "d0", "type", "dummy"],
+            &["link", "set", "d0", "master", "br0"],
+        ],
+    )?;
+    for vid in ["10", "20-22"] {
+        ns.exec("bridge", &["vlan", "add", "dev", "vx0", "vid", vid])?;
+    }
+    // One mapping through `bridge`, a range through nlink.
+    ns.exec(
+        "bridge",
+        &["vlan", "add", "dev", "vx0", "vid", "10", "tunnel_info", "id", "1010"],
+    )?;
+    conn.add_vlan_tunnel(BridgeVlanTunnelBuilder::new(20, 2020).dev("vx0").range(22))
+        .await?;
+    let shown = ns.exec("bridge", &["vlan", "tunnelshow", "dev", "vx0"])?;
+    assert!(
+        shown.contains("1010") && shown.contains("2020-2022"),
+        "bridge shows both mappings: {shown}"
+    );
+
+    let mut read: Vec<(u16, u32)> = conn
+        .get_vlan_tunnels("vx0")
+        .await?
+        .iter()
+        .map(|t| (t.vid, t.tunnel_id))
+        .collect();
+    read.sort_unstable();
+    assert_eq!(
+        read,
+        [(10, 1010), (20, 2020), (21, 2021), (22, 2022)],
+        "get_vlan_tunnels reads the mappings `bridge vlan tunnelshow` shows"
+    );
+    let vx0 = conn.get_link_by_name("vx0").await?.expect("vx0 exists").ifindex();
+    let by_index = conn.get_vlan_tunnels_by_index(vx0).await?;
+    assert_eq!(by_index.len(), 4);
+    assert!(by_index.iter().all(|t| t.ifindex == vx0));
+    // Another port's are not this port's.
+    assert!(conn.get_vlan_tunnels("d0").await?.is_empty());
+
+    conn.del_vlan_tunnel("vx0", 10).await?;
+    let left: Vec<u16> = conn.get_vlan_tunnels("vx0").await?.iter().map(|t| t.vid).collect();
+    assert_eq!(left, [20, 21, 22]);
+    Ok(())
+}
+
+/// The FDB entries `bridge -j fdb show dev` lists for `mac`: each as its
+/// master (or `-`), its state and its flags. The bridge keeps one per VLAN
+/// the port is in; they are listed once.
+fn fdb_of(ns: &TestNamespace, dev: &str, mac: &str) -> Vec<String> {
+    let shown = ns
+        .exec("bridge", &["-j", "fdb", "show", "dev", dev])
+        .expect("bridge fdb show");
+    let shown: Value = serde_json::from_str(&shown).expect("bridge prints JSON");
+    let mut entries: Vec<String> = items(&shown)
+        .iter()
+        .filter(|e| text(&e["mac"]) == mac)
+        .map(|e| {
+            let flags: Vec<String> = items(&e["flags"]).iter().map(text).collect();
+            let master = e.get("master").map_or_else(|| "-".to_string(), text);
+            format!("{master} {} [{}]", text(&e["state"]), flags.join(","))
+        })
+        .collect();
+    entries.sort();
+    entries.dedup();
+    entries
+}
+
+/// #936: an FDB entry for a bridge port goes to the bridge whatever flags
+/// it has. `FdbEntryBuilder` never set `NTF_MASTER`: with `sticky` or
+/// `extern_learn` the flags were non-zero and named no table, which the
+/// kernel answers `EOPNOTSUPP`, and `.master("br0").self_()` reached the
+/// device's own table alone.
+#[tokio::test]
+async fn an_fdb_entry_with_a_flag_goes_to_the_ports_bridge() -> nlink::Result<()> {
+    use nlink::FdbEntryBuilder;
+    require_root!();
+    nlink::require_modules!("bridge", "dummy");
+    let ns = TestNamespace::new("rg-fdbmaster")?;
+    let conn = ns.connection()?;
+    ip_all(
+        &ns,
+        &[
+            &["link", "add", "br0", "type", "bridge"],
+            &["link", "add", "d0", "type", "dummy"],
+            &["link", "set", "d0", "master", "br0"],
+            &["link", "set", "br0", "up"],
+            &["link", "set", "d0", "up"],
+        ],
+    )?;
+    let mac = |n: u8| [0x02, 0, 0, 0, 0, n];
+    let name = |n: u8| format!("02:00:00:00:00:{n:02x}");
+
+    let sticky = conn.add_fdb(FdbEntryBuilder::new(mac(1)).dev("d0").static_().sticky()).await;
+    assert!(sticky.is_ok(), "a sticky entry on a port is added (got {})", said(&sticky));
+    assert_eq!(fdb_of(&ns, "d0", &name(1)), ["br0 static [sticky]"]);
+
+    let learned = conn
+        .add_fdb(FdbEntryBuilder::new(mac(2)).dev("d0").static_().extern_learn())
+        .await;
+    assert!(learned.is_ok(), "an externally learned entry is added (got {})", said(&learned));
+    // As `bridge` adds one: the kernel keeps no state for it.
+    ns.exec(
+        "bridge",
+        &["fdb", "add", &name(6), "dev", "d0", "master", "static", "extern_learn"],
+    )?;
+    assert_eq!(fdb_of(&ns, "d0", &name(2)), ["br0  [extern_learn]"]);
+    assert_eq!(fdb_of(&ns, "d0", &name(2)), fdb_of(&ns, "d0", &name(6)));
+
+    // With no flag at all, as before.
+    conn.add_fdb(FdbEntryBuilder::new(mac(3)).dev("d0").static_()).await?;
+    assert_eq!(fdb_of(&ns, "d0", &name(3)), ["br0 static []"]);
+
+    // Both tables, as `bridge fdb add … master self`.
+    conn.add_fdb(FdbEntryBuilder::new(mac(4)).dev("d0").master("br0").self_()).await?;
+    assert_eq!(fdb_of(&ns, "d0", &name(4)), ["- permanent [self]", "br0 permanent []"]);
+    // The device's own table alone.
+    conn.add_fdb(FdbEntryBuilder::new(mac(5)).dev("d0").self_()).await?;
+    assert_eq!(fdb_of(&ns, "d0", &name(5)), ["- permanent [self]"]);
+
+    // And a delete takes what the same builder added, and nothing else.
+    conn.del_fdb_entry(FdbEntryBuilder::new(mac(4)).dev("d0").master("br0").self_()).await?;
+    assert!(fdb_of(&ns, "d0", &name(4)).is_empty(), "{:?}", fdb_of(&ns, "d0", &name(4)));
+    conn.del_fdb_entry(FdbEntryBuilder::new(mac(1)).dev("d0").sticky()).await?;
+    assert!(fdb_of(&ns, "d0", &name(1)).is_empty());
+    assert_eq!(fdb_of(&ns, "d0", &name(3)), ["br0 static []"], "the entry no delete named");
+    assert_eq!(fdb_of(&ns, "d0", &name(5)), ["- permanent [self]"]);
+    Ok(())
+}
+
+/// #936: a resilient group's timers read back in seconds, as they are set
+/// and as `ip nexthop` shows them. They are written in USER_HZ ticks and
+/// were read raw: 120 s read 12000.
+#[tokio::test]
+async fn a_resilient_groups_timers_read_back_in_seconds() -> nlink::Result<()> {
+    use nlink::netlink::nexthop::NexthopGroupBuilder;
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-nhres")?;
+    let conn = ns.connection()?;
+    ip_all(
+        &ns,
+        &[
+            &["link", "add", "d0", "type", "dummy"],
+            &["link", "set", "d0", "up"],
+            &["addr", "add", "192.0.2.1/24", "dev", "d0"],
+            &["nexthop", "add", "id", "1", "via", "192.0.2.2", "dev", "d0"],
+            &["nexthop", "add", "id", "2", "via", "192.0.2.3", "dev", "d0"],
+            &[
+                "nexthop", "add", "id", "20", "group", "1/2", "type", "resilient", "buckets", "8", "idle_timer",
+                "90", "unbalanced_timer", "45",
+            ],
+        ],
+    )?;
+    conn.add_nexthop_group(
+        NexthopGroupBuilder::new(10)
+            .resilient()
+            .member(1, 1)
+            .member(2, 1)
+            .buckets(8)
+            .idle_timer(120)
+            .unbalanced_timer(30),
+    )
+    .await?;
+
+    let by_ip = |id: &str| {
+        let shown = ip_json(&ns, &["-d", "nexthop", "show", "id", id]).expect("ip nexthop show");
+        let args = &items(&shown)[0]["resilient_args"];
+        (args["idle_timer"].as_f64(), args["unbalanced_timer"].as_f64())
+    };
+    assert_eq!(by_ip("10"), (Some(120.0), Some(30.0)), "what nlink set, as ip shows it");
+
+    for (id, idle, unbalanced) in [(10, 120, 30), (20, 90, 45)] {
+        let group = conn.get_nexthop(id).await?.expect("the group exists");
+        let params = group.resilient().expect("a resilient group");
+        assert_eq!(
+            (params.buckets, params.idle_timer, params.unbalanced_timer),
+            (8, idle, unbalanced),
+            "group {id}'s timers read back in seconds"
+        );
+    }
+    Ok(())
+}
+
+/// #936: removing a rule removes that rule. The kernel deletes the first
+/// rule that has what the request names, and compares neither `not` nor
+/// what the request leaves out; so with a kept rule ahead of the removed
+/// one that has the same priority, source and table, plus an `iif`, the
+/// plan's delete took the kept rule.
+#[tokio::test]
+async fn removing_a_rule_leaves_the_rule_ahead_of_it_that_also_matches() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-ruledel")?;
+    ns.exec("ip", &["link", "add", "d0", "type", "dummy"])?;
+    let net = Ipv4Addr::new(10, 0, 0, 0);
+    let kept = |c: NetworkConfig| {
+        c.rule(100, |r| r.from(net, 8).iif("d0").table(100))
+            .rule(100, |r| r.from(net, 8).iif("d0").oif("d0").table(100))
+    };
+    let steps = [
+        // The kept rules first, so the kernel lists them first.
+        kept(NetworkConfig::new()).rule(100, |r| r.from(net, 8).invert().table(100)),
+        kept(NetworkConfig::new()),
+        // And back, and away again: the rule is put where it was asked.
+        kept(NetworkConfig::new()).rule(100, |r| r.from(net, 8).invert().table(100)),
+        NetworkConfig::new().rule(100, |r| r.from(net, 8).iif("d0").oif("d0").table(100)),
+    ];
+    crate::common::converge::assert_transition_with_previous(&ns, &steps, async |i, _conn| {
+        let mut at: Vec<String> = rules(&ns)
+            .iter()
+            .filter(|r| r["priority"] == 100)
+            .map(|r| {
+                let not = if r.get("not").is_some() { "not " } else { "" };
+                let dev = |key: &str| r.get(key).map_or_else(String::new, |d| format!(" {key} {}", text(d)));
+                format!("{not}from {}{}{}", text(&r["src"]), dev("iif"), dev("oif"))
+            })
+            .collect();
+        at.sort();
+        let want: &[&str] = match i {
+            0 | 2 => &["from 10.0.0.0 iif d0", "from 10.0.0.0 iif d0 oif d0", "not from 10.0.0.0"],
+            1 => &["from 10.0.0.0 iif d0", "from 10.0.0.0 iif d0 oif d0"],
+            _ => &["from 10.0.0.0 iif d0 oif d0"],
+        };
+        if at != want {
+            return Err(format!("step {}: the rules at pref 100 are {at:?}, not {want:?}", i + 1));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// #936: a bridge timer that is an odd number of centiseconds converges.
+/// The kernel keeps it in jiffies, and at HZ=250 an odd value comes back
+/// one lower (125 cs is 312 jiffies is 124 cs), so the diff sent it again
+/// on every apply.
+#[tokio::test]
+async fn a_bridge_timer_of_odd_centiseconds_converges() -> nlink::Result<()> {
+    use std::time::Duration;
+    require_root!();
+    nlink::require_modules!("bridge");
+    let ns = TestNamespace::new("rg-brtimer")?;
+    let step = |hello: u64, delay: u64, age: u64, ageing: u64| {
+        NetworkConfig::new().link("br0", move |l| {
+            l.bridge().bridge_options(|b| {
+                b.hello_time(Duration::from_millis(hello))
+                    .forward_delay(Duration::from_millis(delay))
+                    .max_age(Duration::from_millis(age))
+                    .ageing_time(Duration::from_millis(ageing))
+            })
+        })
+    };
+    let steps = [
+        step(1250, 4010, 6050, 30_010),
+        // A real change of one centisecond up is still a change …
+        step(1260, 4020, 6060, 30_020),
+        // … and so is an odd one from an even one.
+        step(1270, 4030, 6070, 30_030),
+    ];
+    crate::common::converge::assert_transition(&ns, &steps, false, async |i, _conn| {
+        let br = &items(&ip_json(&ns, &["-d", "link", "show", "br0"])?)[0]["linkinfo"]["info_data"];
+        let read = [br["hello_time"].as_u64(), br["forward_delay"].as_u64(), br["max_age"].as_u64()];
+        // What the kernel reports for each step's values at any HZ: the
+        // value, or one centisecond less.
+        let want: [u64; 3] = [[125, 401, 605], [126, 402, 606], [127, 403, 607]][i];
+        for (read, want) in read.iter().zip(want) {
+            if !matches!(read, Some(r) if *r == want || *r + 1 == want) {
+                return Err(format!("step {}: ip reads {read:?} for a declared {want} cs", i + 1));
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// #936: a snapshot keeps every qdisc of a multiqueue device. The default
+/// qdiscs under an `mq` root all have handle 0, and the snapshot's key was
+/// (ifindex, handle): they collapsed into one entry.
+#[tokio::test]
+async fn a_stats_snapshot_keeps_each_default_qdisc_of_a_multiqueue_device() -> nlink::Result<()> {
+    use nlink::{StatsSnapshot, TcHandle};
+    require_root!();
+    nlink::require_modules!("veth", "ifb");
+    let ns = TestNamespace::new("rg-statsmq")?;
+    let conn = ns.connection()?;
+    // v0 with an `mq` that has a handle; v1, an ifb, with the `mq` the
+    // kernel attaches when a multiqueue device comes up, which has none.
+    ip_all(
+        &ns,
+        &[
+            &["link", "add", "v0", "numtxqueues", "4", "type", "veth", "peer", "name", "p0"],
+            &["link", "add", "v1", "numtxqueues", "4", "type", "ifb"],
+            &["link", "set", "v1", "up"],
+        ],
+    )?;
+    ns.exec("tc", &["qdisc", "replace", "dev", "v0", "root", "handle", "1:", "mq"])?;
+    let (v0, v1) = (
+        conn.get_link_by_name("v0").await?.expect("v0 exists").ifindex(),
+        conn.get_link_by_name("v1").await?.expect("v1 exists").ifindex(),
+    );
+
+    let qdiscs = conn.get_qdiscs().await?;
+    assert!(
+        qdiscs.iter().filter(|q| q.ifindex() == v1).all(|q| q.handle_raw() == 0),
+        "v1's qdiscs are the kernel's defaults, with no handle"
+    );
+    for (dev, ifindex) in [("v0", v0), ("v1", v1)] {
+        let live = qdiscs.iter().filter(|q| q.ifindex() == ifindex).count();
+        assert_eq!(live, 5, "{dev} has an mq root and a qdisc for each of its four queues");
+    }
+    let snapshot = StatsSnapshot::from_tc(&qdiscs, &[]);
+    for (dev, ifindex) in [("v0", v0), ("v1", v1)] {
+        let kept = snapshot.qdiscs.keys().filter(|(i, _)| *i == ifindex).count();
+        assert_eq!(kept, 5, "the snapshot keeps each of {dev}'s five qdiscs");
+    }
+    // A qdisc with a handle is under it; one without is under its parent,
+    // and the root one under 0.
+    assert!(snapshot.qdiscs.contains_key(&(v0, TcHandle::major_only(1).as_raw())));
+    assert!(snapshot.qdiscs.contains_key(&(v1, 0)));
+    for queue in 1..=4 {
+        assert!(snapshot.qdiscs.contains_key(&(v0, TcHandle::new(1, queue).as_raw())), "v0 queue {queue}");
+        assert!(snapshot.qdiscs.contains_key(&(v1, TcHandle::new(0, queue).as_raw())), "v1 queue {queue}");
+    }
+    Ok(())
+}

@@ -19,7 +19,7 @@ use crate::netlink::{
     connection::Connection,
     error::{Error, Result},
     link::{BondLink, BridgeLink, DummyLink, IfbLink, MacvlanLink, VethLink, VlanLink, VxlanLink},
-    messages::{AddressMessage, RouteMessage},
+    messages::{AddressMessage, RouteMessage, RuleMessage},
     protocol::Route,
     route::{Ipv4Route, Ipv6Route},
     tc_spec::QdiscSpec,
@@ -1109,10 +1109,9 @@ async fn run_step(
         }
         Step::DeleteRule(r) => {
             let protocol = u8::from(plan.routes_protocol.unwrap_or(RouteProtocol::Boot));
-            match conn.del_rule(rule_config(r, protocol)).await {
-                Ok(()) => Outcome::Changed(format!("Removed {r}"), 1),
-                Err(e) if e.is_not_found() => Outcome::Unchanged(Some(format!("{r} already absent"))),
-                Err(e) => return Err(e),
+            match del_rule_alone(conn, r, protocol).await? {
+                Some(put_back) => Outcome::Changed(format!("Removed {r}{put_back}"), 1),
+                None => Outcome::Unchanged(Some(format!("{r} already absent"))),
             }
         }
         Step::ChangeAddress(addr) => {
@@ -2509,6 +2508,146 @@ async fn secondaries_of(conn: &Connection<Route>, addr: &DeclaredAddress) -> Res
 
 /// Delete an address, and only it (#931).
 ///
+/// Whether a delete request for `rule` matches the kernel rule `live`: the
+/// kernel's `rule_find` and `fib4_rule_compare`, for what a declared rule
+/// can name. A selector the request leaves out matches anything, and `not`
+/// is not compared at all.
+fn rule_delete_matches(live: &RuleMessage, rule: &super::DeclaredRule) -> bool {
+    use crate::netlink::types::rule::FibRuleAction as A;
+    let prefix = |want: Option<(IpAddr, u8)>, addr: Option<IpAddr>, len: u8| {
+        want.filter(|(_, l)| *l != 0)
+            .is_none_or(|(a, l)| addr == Some(a) && len == l)
+    };
+    let ports = |want: Option<(u16, u16)>, have: Option<crate::netlink::types::rule::FibRulePortRange>| {
+        want.is_none_or(|want| have.map(|p| (p.start, p.end)) == Some(want))
+    };
+    let action = match rule.action {
+        super::RuleAction::Table(table) => live.action() == A::ToTbl && live.table_id() == table,
+        super::RuleAction::Blackhole => live.action() == A::Blackhole,
+        super::RuleAction::Unreachable => live.action() == A::Unreachable,
+        super::RuleAction::Prohibit => live.action() == A::Prohibit,
+    };
+    action
+        && live.priority() == rule.priority
+        && prefix(rule.from, live.source(), live.src_len())
+        && prefix(rule.to, live.destination(), live.dst_len())
+        && rule.iif.as_deref().is_none_or(|dev| live.iifname() == Some(dev))
+        && rule.oif.as_deref().is_none_or(|dev| live.oifname() == Some(dev))
+        && rule.fwmark.is_none_or(|mark| {
+            live.fwmark() == Some(mark)
+                && live.fwmask().unwrap_or(u32::MAX) == rule.fwmask.unwrap_or(u32::MAX)
+        })
+        && rule.ipproto.is_none_or(|proto| live.ip_proto() == Some(proto))
+        && ports(rule.sport, live.sport_range())
+        && ports(rule.dport, live.dport_range())
+        && rule.suppress_prefixlen.is_none_or(|len| live.suppress_prefixlen() == Some(len))
+}
+
+/// The first of `have` that `now` no longer has, as many times.
+fn first_missing(have: &[super::DeclaredRule], now: &[super::DeclaredRule]) -> Option<super::DeclaredRule> {
+    let mut now = now.to_vec();
+    for rule in have {
+        match now.iter().position(|n| n == rule) {
+            Some(i) => {
+                now.remove(i);
+            }
+            None => return Some(rule.clone()),
+        }
+    }
+    None
+}
+
+/// Delete `rule`, and only it (#936). `None` when the kernel has no such
+/// rule; otherwise what was put back, as the end of a summary line.
+///
+/// `RTM_DELRULE` removes the first rule that has what the request names:
+/// a selector the request leaves out matches anything, and `not` is not
+/// compared. So with `pref 100 from 10.0.0.0/8 iif eth0 lookup 100` listed
+/// ahead of `pref 100 not from 10.0.0.0/8 lookup 100`, a delete of the
+/// second took the first, and no request can say otherwise. The delete is
+/// therefore repeated until the rule that goes is the one meant, and the
+/// rules that went before it are added again, in their order. They end up
+/// after the other rules of their priority, and are absent in between.
+///
+/// A rule ahead that the delete would take and that a declaration cannot
+/// describe (one with a TOS, realms, a uid range) could not be put back,
+/// so the delete is refused instead.
+async fn del_rule_alone(
+    conn: &Connection<Route>,
+    rule: &super::DeclaredRule,
+    protocol: u8,
+) -> Result<Option<String>> {
+    let wanted = super::diff::normal_rule(rule);
+    let ours = |rules: Vec<RuleMessage>| -> Vec<RuleMessage> {
+        rules
+            .into_iter()
+            .filter(|r| r.protocol() == Some(protocol) && r.is_ipv6() == wanted.ipv6)
+            .collect()
+    };
+    let declared = |rules: &[RuleMessage]| -> Vec<super::DeclaredRule> {
+        rules.iter().filter_map(super::diff::rule_from_live).collect()
+    };
+
+    let live = ours(conn.get_rules().await?);
+    let Some(at) = live
+        .iter()
+        .position(|r| super::diff::rule_from_live(r).as_ref() == Some(&wanted))
+    else {
+        return Ok(None);
+    };
+    if let Some(other) = live[..at]
+        .iter()
+        .find(|r| rule_delete_matches(r, rule) && super::diff::rule_from_live(r).is_none())
+    {
+        return Err(Error::not_supported(format!(
+            "remove {rule}: the kernel would delete another rule first, one at priority {} with \
+             selectors a declaration has no word for, which could not be put back. Remove that \
+             rule, or give this one another priority.",
+            other.priority()
+        )));
+    }
+
+    let mut have = declared(&live);
+    let mut taken = Vec::new();
+    let mut outcome = Ok(false);
+    for _ in 0..live.len() {
+        if let Err(e) = conn.del_rule(rule_config(rule, protocol)).await {
+            outcome = Err(e);
+            break;
+        }
+        let now = declared(&ours(conn.get_rules().await?));
+        let gone = first_missing(&have, &now);
+        have = now;
+        match gone {
+            Some(gone) if gone == wanted => {
+                outcome = Ok(true);
+                break;
+            }
+            Some(gone) => taken.push(gone),
+            None => break,
+        }
+    }
+    // What the kernel took on the way is put back whatever happened.
+    for other in &taken {
+        conn.add_rule_alongside(rule_config(other, protocol)).await?;
+    }
+    match outcome {
+        Ok(true) if taken.is_empty() => Ok(Some(String::new())),
+        Ok(true) => {
+            let list: Vec<String> = taken.iter().map(ToString::to_string).collect();
+            Ok(Some(format!(
+                "; put back {}, which the kernel's delete matched first (it compares neither `not` nor what \
+                 a rule leaves out)",
+                list.join(", ")
+            )))
+        }
+        Ok(false) => Err(Error::not_supported(format!(
+            "remove {rule}: the kernel deleted something else each time it was asked"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
 /// The kernel deletes an IPv4 primary address together with its
 /// secondaries, the other addresses of its subnet on the device, unless
 /// `promote_secondaries` is on there. It is off by default; systemd turns

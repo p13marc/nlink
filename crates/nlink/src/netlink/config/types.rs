@@ -145,8 +145,10 @@ impl NetworkConfig {
             if let Some(why) = r.gateway_family_mismatch() {
                 errors.push(ValidationErrorInfo::new(at(), why));
             }
-            // `rtnh_hops` is a u8, the weight less one (#783).
-            if let Some(h) = r.attrs.multipath.iter().find(|h| h.weight > 256) {
+            // `rtnh_hops` is a u8, the weight less one (#783). The builder
+            // reads 0 as 1; JSON has to say it, or the 0 is sent as 1 and
+            // never matches what is read back (#936).
+            if let Some(h) = r.attrs.multipath.iter().find(|h| h.weight == 0 || h.weight > 256) {
                 errors.push(ValidationErrorInfo::new(
                     at(),
                     format!("a next hop's weight is 1 to 256, not {}", h.weight),
@@ -6998,6 +7000,40 @@ mod serde_roundtrip_tests {
             let err = cfg.validate().unwrap_err().to_string();
             assert!(err.contains(says), "{says}: {err}");
         }
+    }
+
+    /// #936: a hop's weight is 1 to 256 in JSON too. The builder turns 0
+    /// into 1; JSON kept the 0, which went out as 1 and never matched what
+    /// the kernel read back.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_json_hop_with_weight_zero_is_refused() {
+        let json = |weight: &str| {
+            format!(
+                r#"{{"routes":[{{"destination":"10.1.0.0/16","nexthops":[
+                    {{"gateway":"10.0.0.2","dev":"eth0"{weight}}},
+                    {{"gateway":"10.0.1.2","dev":"eth1"}}]}}]}}"#
+            )
+        };
+        for bad in ["0", "257"] {
+            let err = NetworkConfig::from_json_str(&json(&format!(r#","weight":{bad}"#)))
+                .expect_err("a weight out of range")
+                .to_string();
+            let says = format!("a next hop's weight is 1 to 256, not {bad}");
+            assert!(err.contains(&says), "{err}");
+        }
+        for good in ["", r#","weight":1"#, r#","weight":256"#] {
+            NetworkConfig::from_json_str(&json(good)).expect("a weight in range");
+        }
+        // The builder still reads 0 as 1.
+        let cfg = NetworkConfig::new()
+            .route("10.1.0.0/16", |r| {
+                r.nexthop(|h| h.via("10.0.0.2").dev("eth0").weight(0))
+                    .nexthop(|h| h.via("10.0.1.2").dev("eth1"))
+            })
+            .unwrap();
+        cfg.validate().expect("a valid config");
+        assert_eq!(cfg.routes()[0].attrs.multipath[0].weight, 1);
     }
 
     #[test]

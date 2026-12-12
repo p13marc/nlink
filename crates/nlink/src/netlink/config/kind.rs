@@ -1833,7 +1833,7 @@ pub(super) fn compare(declared: &DeclaredLink, live: &LinkMessage, names: &HashM
                     else {
                         continue;
                     };
-                    if data.u32(attr) != Some(want) {
+                    if !data.u32(attr).is_some_and(|live| is_bridge_time(live, want)) {
                         d.update("bridge", KindAttr::U32(attr, want), format!("{name} -> {want}cs"));
                     }
                 }
@@ -3278,8 +3278,46 @@ pub(crate) fn port_changes(
     (lines, config)
 }
 
+/// Whether a bridge timer the kernel reports as `live` centiseconds is the
+/// declared `want`.
+///
+/// The bridge keeps its timers in jiffies: `clock_t_to_jiffies` on the way
+/// in and `jiffies_to_clock_t` on the way out, each rounding down. At
+/// HZ=100, 300 and 1000 a centisecond is a whole number of jiffies and
+/// the value comes back as sent. At HZ=250 it is two and a half, so an odd
+/// value comes back one lower (125 cs is 312 jiffies is 124 cs), and a
+/// timer compared as sent was sent again on every apply (#936). The
+/// process cannot ask for HZ, so `live` is the timer if it is `want` after
+/// the round trip at any of the kernel's four.
+fn is_bridge_time(live: u32, want: u32) -> bool {
+    [100u64, 250, 300, 1000].iter().any(|hz| {
+        let jiffies = u64::from(want) * hz / 100;
+        jiffies * 100 / hz == u64::from(live)
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    /// #936: a bridge timer survives the kernel's jiffies as itself, or at
+    /// HZ=250 as one centisecond less when it is odd. Nothing else is it.
+    #[test]
+    fn a_bridge_timer_is_itself_after_the_kernels_jiffies() {
+        for want in [0u32, 1, 2, 124, 125, 200, 201, 3001, 30_000] {
+            assert!(super::is_bridge_time(want, want), "{want}");
+        }
+        // 125 cs is 312 jiffies at HZ=250, which is 124 cs.
+        assert!(super::is_bridge_time(124, 125));
+        assert!(super::is_bridge_time(200, 201));
+        assert!(super::is_bridge_time(3000, 3001));
+        // An even value comes back as sent at every HZ.
+        assert!(!super::is_bridge_time(123, 124));
+        assert!(!super::is_bridge_time(125, 126));
+        // And never higher, or two lower.
+        assert!(!super::is_bridge_time(126, 125));
+        assert!(!super::is_bridge_time(123, 125));
+        assert!(!super::is_bridge_time(0, 2));
+    }
+
     use super::*;
     use crate::netlink::messages::LinkInfo;
 
