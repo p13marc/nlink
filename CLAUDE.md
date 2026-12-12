@@ -32,6 +32,7 @@ cargo test -p nlink --lib                 # library unit tests
 
 # Lint and dep hygiene before any commit
 cargo clippy --workspace --all-targets --all-features -- --deny warnings
+cargo clippy -p nlink --all-targets -- --deny warnings   # no features: what a dependent builds (#916)
 cargo machete                             # no unused deps
 ```
 
@@ -131,6 +132,25 @@ instead; the privileged CI workflow sets it to the same list its guard
 step verifies. A list, not a flag — failing on genuinely optional
 features (`ovpn` needs 6.16) would just teach everyone to ignore the
 job.
+
+**Every skip in the privileged lane is on record.** The lane's log goes
+through `scripts/integration_report.py`, which holds each `Skipping test:`
+line to `crates/nlink/tests/integration/CI_SKIPS.txt`. A test that skips
+and is not listed fails the job, and so does a listed test that ran. A new
+test that cannot run there (it needs host root, or a module the runner's
+kernel lacks) adds its line, `<test><TAB><message>`, in the same pull
+request; `--print-ledger` prints the lines a log needs. The report also
+lists the `known_bug!` markers still present.
+
+**A public async fn has an integration test.**
+`scripts/audit_test_coverage.py` (in the `audits` job) fails on a
+`pub async fn` in `crates/nlink/src` that no file under
+`crates/nlink/tests/` names. The 2026-12 review found 65 bugs, most in
+methods no test called: 407 of 679 names. Those are listed in
+`scripts/audit-test-coverage.baseline`, which only shrinks: a line that is
+covered now also fails, until `--prune` removes it. New code gets its test;
+only what needs hardware is added there, with a `# reason`. `--report`
+prints the untested functions by file.
 
 For new examples, prefer the `--apply` runner pattern over assertions.
 

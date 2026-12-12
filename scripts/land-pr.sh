@@ -133,6 +133,8 @@ while :; do
     say "waiting for CI on ${head:0:10}"
     if ! wait_for_ci; then
         echo "land-pr: CI is not green. If review-bot's triage says infra, tell the owner; do not merge." >&2
+        echo "  the triage:  fj pr view '$REPO#$PR' comments" >&2
+        echo "  the review:  fj pr review '$REPO#$PR' list --all   (fix its findings in the same push)" >&2
         exit 1
     fi
 
@@ -141,7 +143,10 @@ while :; do
         rc=0
         pr-review-wait "$REPO" "$PR" || rc=$?
         case $rc in
-            0) ;;
+            0) # A review of an earlier head is not printed again, and its
+               # "should fix" items are still owed.
+               echo "land-pr: review clean. Its text, if this head was not the one reviewed:"
+               echo "  fj pr review '$REPO#$PR' list --all" ;;
             2) if (( REQUIRE_REVIEW )); then
                    echo "land-pr: no review (budget, error or timeout), and --require-review" >&2
                    exit 1

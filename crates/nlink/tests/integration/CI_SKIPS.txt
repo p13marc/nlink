@@ -1,0 +1,55 @@
+# Tests that skip in the privileged CI lane, and why.
+# scripts/integration_report.py holds the lane's log to this list: a test
+# that skips and is not here fails the job, and so does a line whose test
+# ran. `<test><TAB><reason>`; print the lines a log needs with
+#   scripts/integration_report.py <log> --print-ledger
+#
+# The lane is a rootless container (CLAUDE.md, "Integration tests"):
+#   host root            the kernel checks init_user_ns: the /etc overlay
+#                        and /sys remount of a spawned process, a TC police
+#                        rate table, a WireGuard device, loading BPF
+#   read-only /proc/sys  the container cannot write a sysctl
+#   module ovpn          needs Linux 6.16
+# A local run as host root covers the first two groups. Nothing in CI does:
+# every line here is a test this lane does not run.
+cycle_0_19_backfill::wg_private_key_readback_round_trips	host root
+events::a_sysctl_change_arrives_as_a_netconf_event	read-only /proc/sys
+events::an_event_says_which_group_and_namespace_it_came_from	host root
+genl_netdev::queue_statistics_are_the_drivers	host root
+link::the_macsec_genl_api_reads_and_writes_the_sci_as_the_kernel_does	host root
+namespace_spawn::namespace_spec_path_gets_the_etc_overlay_and_pid_does_not	host root
+namespace_spawn::spawn_as_runs_as_the_user_inside_the_namespace	host root
+namespace_spawn::spawn_with_etc_as_mounts_then_drops	host root
+namespace_spawn::test_spawn_with_etc_host_unaffected	host root
+namespace_spawn::test_spawn_with_etc_hosts	host root
+namespace_spawn::test_spawn_with_etc_sys_remount	host root
+netns::a_netns_reads_and_writes_its_own_sysctls	read-only /proc/sys
+netns::a_process_in_a_vrf_routes_through_its_table	host root
+netns::a_process_starts_in_its_cgroup	host root
+ovpn::ovpn_config_apply_creates_peer_visible_in_dump	module ovpn
+ovpn::ovpn_config_apply_removes_stale_peer	module ovpn
+ovpn::ovpn_config_apply_with_key_drives_full_lifecycle	module ovpn
+ovpn::ovpn_family_resolves_when_module_loaded	module ovpn
+ovpn::ovpn_key_install_then_get_metadata	module ovpn
+ovpn::ovpn_key_swap_atomically_promotes_secondary	module ovpn
+ovpn::ovpn_peer_del_removes_peer	module ovpn
+ovpn::ovpn_peer_dump_on_fresh_interface_is_empty	module ovpn
+psched_ticks::police_with_a_rate_installs	host root
+route::an_mpls_swap_route_is_added	read-only /proc/sys
+stack_plan::a_layer_planned_before_its_wireguard_link_existed_is_planned_again	host root
+sysctl::a_dotted_device_name_is_addressable	read-only /proc/sys
+sysctl::test_sysctl_set_many	read-only /proc/sys
+sysctl::test_sysctl_set_roundtrip	read-only /proc/sys
+tc::a_declared_bpf_action_is_compared_by_its_program	host root
+tc::a_pinned_bpf_program_attaches_as_filter_and_action	host root
+tc::flow_hash_lines_install_as_tcs	host root
+tc::police_conform_exceed_reads_as_tc_reads_it	host root
+transitions::ipv6_devconf_changes_in_place	read-only /proc/sys
+transitions::vrf_strict_mode_is_set_around_the_links	read-only /proc/sys
+wireguard_echo::a_large_peer_set_reaches_the_kernel_whole	host root
+wireguard_echo::a_prefix_on_two_peers_is_refused	host root
+wireguard_echo::a_sub_second_keepalive_is_one_second	host root
+wireguard_echo::an_allowed_ip_edit_probes_for_per_prefix_removal	host root
+wireguard_echo::an_initial_only_endpoint_lets_a_peer_roam	host root
+wireguard_echo::every_wireguard_shape_converges	host root
+wireguard_echo::wg_quick_profile_converges	host root
