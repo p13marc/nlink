@@ -226,13 +226,32 @@ async fn a_batched_device_route_is_installed() -> nlink::Result<()> {
 
     assert_eq!(results.len(), 10, "one result per operation");
     let installed = routes_under(&ns, "10.100.0.");
-    known_bug!(
-        939,
+    assert!(
         results.all_ok() && installed == 10,
         "ten batched device routes are installed ({} succeeded, ip lists {installed}; first error: {:?})",
         results.success_count(),
         results.errors().next().map(|(_, e)| e.to_string())
     );
+
+    // A delete names the device too, and a device given by name is that
+    // operation's error: a batch resolves no name.
+    let results = conn
+        .batch()
+        .del_route(Ipv4Route::new(Ipv4Addr::new(10, 100, 0, 0), 32).dev_index(dm0))
+        .add_route(Ipv4Route::new(Ipv4Addr::new(10, 100, 1, 0), 32).dev("dm0"))
+        .del_route(Ipv4Route::new(Ipv4Addr::new(10, 100, 0, 1), 32).dev("dm0"))
+        .add_route(Ipv4Route::new(Ipv4Addr::new(10, 100, 1, 1), 32).dev_index(dm0))
+        .execute()
+        .await?;
+    assert_eq!(results.len(), 4, "one result per operation");
+    let failed: Vec<(usize, String)> = results.errors().map(|(i, e)| (i, e.to_string())).collect();
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert!(
+        failed.iter().all(|(i, e)| [1, 2].contains(i) && e.contains("dev_index()")),
+        "the two operations with a device name say what to use: {failed:?}"
+    );
+    assert_eq!(routes_under(&ns, "10.100.0."), 9, "one route was deleted");
+    assert_eq!(routes_under(&ns, "10.100.1."), 1, "one route was added");
     Ok(())
 }
 

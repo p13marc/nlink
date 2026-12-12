@@ -35,7 +35,8 @@ use super::{
     },
     neigh::NeighborConfig,
     protocol::Route,
-    route::RouteConfig,
+    interface_ref::InterfaceRef,
+    route::{ResolvedRouteInterfaces, RouteConfig},
     tc::QdiscConfig,
     types::{
         link::IfInfoMsg,
@@ -98,6 +99,27 @@ struct BatchOp {
     msg: Vec<u8>,
 }
 
+
+/// A route's devices as indices, for a batch, which resolves no name
+/// (#939).
+fn route_interfaces<R: RouteConfig>(config: &R) -> Result<ResolvedRouteInterfaces> {
+    let index = |device: &InterfaceRef| match device {
+        InterfaceRef::Index(index) => Ok(*index),
+        InterfaceRef::Name(name) => Err(Error::invalid_message(format!(
+            "batch: route device `{name}` is a name, and a batch resolves none; \
+             look the index up first and use `dev_index()`"
+        ))),
+    };
+    Ok(ResolvedRouteInterfaces {
+        oif: config.device_ref().map(index).transpose()?,
+        multipath: config
+            .multipath_device_refs()
+            .into_iter()
+            .map(|device| device.map(index).transpose())
+            .collect::<Result<_>>()?,
+    })
+}
+
 #[nlink_macros::send_futures]
 impl<'a> Batch<'a> {
     pub(crate) fn new(conn: &'a Connection<Route>) -> Self {
@@ -113,21 +135,39 @@ impl<'a> Batch<'a> {
     ///
     /// Note: interface references must be pre-resolved to indices (use `dev_index()`
     /// instead of `dev()`) since batching cannot perform async name resolution.
+    ///
+    /// A device given by name is refused: the operation's result is an
+    /// error that says so, and nothing is sent for it. Until 0.34 the
+    /// device was dropped whatever it was, so every device route in a
+    /// batch failed `ENODEV` (#939).
     pub fn add_route<R: RouteConfig>(mut self, config: R) -> Self {
         let mut builder = MessageBuilder::new(
             NlMsgType::RTM_NEWROUTE,
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
         );
-        config.write_add(&mut builder, &Default::default());
-        self.push(builder);
+        match route_interfaces(&config) {
+            Ok(interfaces) => {
+                config.write_add(&mut builder, &interfaces);
+                self.push(builder);
+            }
+            Err(e) => self.push_encode_error(e),
+        }
         self
     }
 
     /// Delete a route in the batch.
+    ///
+    /// The route's devices have to be indices (`dev_index()`), as for
+    /// [`add_route`](Self::add_route).
     pub fn del_route<R: RouteConfig>(mut self, config: R) -> Self {
         let mut builder = MessageBuilder::new(NlMsgType::RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK);
-        config.write_delete(&mut builder);
-        self.push(builder);
+        match route_interfaces(&config) {
+            Ok(interfaces) => {
+                config.write_delete_with_interfaces(&mut builder, &interfaces);
+                self.push(builder);
+            }
+            Err(e) => self.push_encode_error(e),
+        }
         self
     }
 
