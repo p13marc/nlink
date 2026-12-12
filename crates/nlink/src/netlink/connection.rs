@@ -3240,7 +3240,11 @@ impl Connection<Route> {
         ifindex: u32,
         parent: TcHandle,
     ) -> Result<Vec<TcMessage>> {
-        self.dump_tc_for_index(NlMsgType::RTM_GETTFILTER, ifindex, Some(parent))
+        // A dump finds its qdisc by the parent's major, and `ROOT`'s is
+        // the ingress qdisc's (`ffff:`); no parent is how a dump says
+        // "the root qdisc".
+        let parent = (!parent.is_root()).then_some(parent);
+        self.dump_tc_for_index(NlMsgType::RTM_GETTFILTER, ifindex, parent)
             .await
     }
 

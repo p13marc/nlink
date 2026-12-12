@@ -342,7 +342,7 @@ fn a_vlan_push_without_an_id_is_refused() {
 #[tokio::test]
 async fn flush_filters_removes_the_filters_of_every_chain() -> nlink::Result<()> {
     require_root!();
-    nlink::require_modules!("dummy", "sch_ingress", "cls_matchall", "act_gact");
+    nlink::require_modules!("dummy", "sch_ingress", "sch_htb", "cls_matchall", "act_gact");
     let (ns, conn) = one_dummy("rg-flushchain")?;
     tc_all(
         &ns,
@@ -374,11 +374,45 @@ async fn flush_filters_removes_the_filters_of_every_chain() -> nlink::Result<()>
         "the egress filter is not what the flush named"
     );
     let left = filters(&ns, &["ingress"]);
-    known_bug!(
-        961,
+    assert!(
         left.is_empty(),
         "no filter is left on ingress after the flush (left: {left:?})"
     );
+
+    // A parent with nothing on it, and one that is not there, are `Ok`.
+    conn.flush_filters("d1", TcHandle::CLSACT_INGRESS).await?;
+    conn.flush_filters("d1", h(7, 0)).await?;
+
+    // The root qdisc's filters, by its handle and as `ROOT`; and a class's,
+    // which the interface-wide list does not reach.
+    tc_all(
+        &ns,
+        &[
+            &["qdisc", "add", "dev", "d1", "root", "handle", "1:", "htb"],
+            &["class", "add", "dev", "d1", "parent", "1:", "classid", "1:10", "htb", "rate", "1mbit"],
+            &["filter", "add", "dev", "d1", "parent", "1:", "prio", "1", "matchall", "classid", "1:10"],
+            &[
+                "filter", "add", "dev", "d1", "parent", "1:", "chain", "3", "prio", "2", "matchall",
+                "action", "drop",
+            ],
+            &["filter", "add", "dev", "d1", "parent", "1:10", "prio", "1", "matchall", "action", "drop"],
+        ],
+    )?;
+    assert_eq!(filters(&ns, &["parent", "1:"]).len(), 2, "two filters at the root qdisc");
+    assert_eq!(
+        conn.get_filters_by_parent("d1", TcHandle::ROOT).await?.len(),
+        2,
+        "and `ROOT` names the root qdisc"
+    );
+
+    conn.flush_filters("d1", h(1, 0x10)).await?;
+    assert!(filters(&ns, &["parent", "1:10"]).is_empty(), "the class's filter is gone");
+    assert_eq!(filters(&ns, &["parent", "1:"]).len(), 2, "the root qdisc's are not");
+
+    conn.flush_filters("d1", TcHandle::ROOT).await?;
+    let left = filters(&ns, &["parent", "1:"]);
+    assert!(left.is_empty(), "no filter is left at the root qdisc (left: {left:?})");
+    assert_eq!(filters(&ns, &["egress"]).len(), 1, "the egress filter is still there");
     Ok(())
 }
 

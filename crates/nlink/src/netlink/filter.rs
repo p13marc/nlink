@@ -6855,7 +6855,11 @@ impl Connection<Route> {
             .map_err(|e| e.with_context("del_filter"))
     }
 
-    /// Delete all filters from a parent qdisc.
+    /// Delete every filter at a parent: a qdisc, a class or a hook, in
+    /// every chain. Nothing there, or no such parent, is `Ok`.
+    /// [`TcHandle::ROOT`] is the root qdisc, whatever its handle.
+    ///
+    /// Other parents on the interface are left alone.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "flush_filters"))]
     pub async fn flush_filters(
         &self,
@@ -6866,29 +6870,42 @@ impl Connection<Route> {
         self.flush_filters_by_index(ifindex, parent).await
     }
 
-    /// Delete all filters from a parent qdisc by interface index.
+    /// Delete every filter at a parent by interface index. See
+    /// [`flush_filters`](Self::flush_filters).
+    ///
+    /// The parent's filters are listed to learn which chains hold any, and
+    /// each of those is emptied by the kernel's own flush: a delete that
+    /// names a chain and no priority. This used to delete filter by filter
+    /// with requests that named no chain; the kernel looked in chain 0,
+    /// answered "not found" for a filter anywhere else, and the flush
+    /// swallowed that and returned `Ok` (#961). It also listed the filters
+    /// of every interface in the namespace to find one parent's.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "flush_filters_by_index"))]
     pub async fn flush_filters_by_index(&self, ifindex: u32, parent: TcHandle) -> Result<()> {
-        // Get all filters
-        let filters = self.get_filters().await?;
+        let filters = match self.get_filters_by_parent_index(ifindex, parent).await {
+            Ok(filters) => filters,
+            // No qdisc at that parent: nothing to flush.
+            Err(e) if e.is_invalid_argument() || e.is_not_found() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut chains: Vec<u32> = filters.iter().map(|f| f.chain().unwrap_or(0)).collect();
+        chains.sort_unstable();
+        chains.dedup();
 
-        // Delete each filter that matches the parent and interface
-        for filter in filters {
-            if filter.ifindex() == ifindex && filter.parent() == parent {
-                let protocol = filter.protocol();
-                let priority = filter.priority();
-                if let Err(e) = self
-                    .del_filter_by_index(ifindex, parent, protocol, priority)
-                    .await
-                {
-                    // Ignore not found errors
-                    if !e.is_not_found() {
-                        return Err(e);
-                    }
-                }
-            }
+        // The kernel finds the qdisc by the parent's major, and `ROOT`'s
+        // is the ingress qdisc's; parent 0 is its word for the root qdisc.
+        let at = if parent.is_root() { 0 } else { parent.as_raw() };
+        for chain in chains {
+            // `tcm_info` 0, and no kind or handle: "flush this chain"
+            // (`tc_del_tfilter`). A chain made with `add_tc_chain` stays.
+            let tcmsg = TcMsg::new().with_ifindex(ifindex as i32).with_parent(at);
+            let mut builder = create_request(NlMsgType::RTM_DELTFILTER);
+            builder.append(&tcmsg);
+            builder.append_attr_u32(TcaAttr::Chain as u16, chain);
+            self.send_ack(builder)
+                .await
+                .map_err(|e| e.with_context(format!("flush_filters(chain {chain})")))?;
         }
-
         Ok(())
     }
 
