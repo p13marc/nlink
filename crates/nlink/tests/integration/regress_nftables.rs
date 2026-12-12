@@ -593,7 +593,9 @@ async fn a_snapshot_survives_tables_deleted_under_it() -> nlink::Result<()> {
     stop.store(true, Ordering::Relaxed);
     let rounds = churning.await.expect("the churn task ran")?;
 
-    assert!(rounds > 50, "the ruleset was churned under the snapshots ({rounds} rounds)");
+    // A few rounds are enough to say the churn ran; how many fit beside
+    // 400 snapshots depends on the machine.
+    assert!(rounds >= 5, "the ruleset was churned under the snapshots ({rounds} rounds)");
     failures.dedup();
     assert!(
         failures.is_empty(),

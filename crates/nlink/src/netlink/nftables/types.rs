@@ -298,7 +298,11 @@ impl ChainType {
 /// `filter` there (#989).
 ///
 /// Two priorities are equal when they are the same number in an ip table:
-/// `Priority::Custom(0) == Priority::Filter`.
+/// `Priority::Custom(0) == Priority::Filter`. A priority does not know its
+/// table, so `==` is wrong for a bridge table's three names: there
+/// `Filter` is -200 and still equals `Custom(0)`, and not `Custom(-200)`,
+/// which is the same chain. Compare [`number`](Self::number) of both
+/// sides, as the diff does.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
