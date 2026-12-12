@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use nlink::netlink::Connection;
 use nlink::netlink::Route;
-use nlink::netlink::config::{ApplyResult, NetworkConfig};
+use nlink::netlink::config::NetworkConfig;
 use nlink::netlink::filter::{FwFilter, MatchallFilter, U32Filter};
 use nlink::netlink::tc::{
     CakeConfig, ClsactConfig, DrrClassConfig, DrrConfig, EtfConfig, EtsConfig, FqPieConfig,
@@ -52,15 +52,6 @@ fn two_dummies(name: &str) -> nlink::Result<(TestNamespace, Connection<Route>)> 
     }
     let conn = ns.connection()?;
     Ok((ns, conn))
-}
-
-/// How a declarative apply ended, for a marker's message.
-fn applied(result: &nlink::Result<ApplyResult>) -> String {
-    match result {
-        Ok(r) if r.is_success() => format!("{} changes", r.changes_made),
-        Ok(r) => r.summary_text(),
-        Err(e) => format!("error: {e}"),
-    }
 }
 
 /// An HTB root on a dummy `d0`, the base of every declared tree here.
@@ -569,33 +560,45 @@ async fn an_ets_without_bands_gets_the_bands_tc_infers() -> nlink::Result<()> {
 
 /// #956: classes under a declared classful leaf are installed. Every class
 /// was added before any leaf was set, so a class whose qdisc is a leaf had
-/// no qdisc to go under.
+/// no qdisc to go under. The second step moves the class holding the leaf,
+/// which makes it again, and what is under the leaf has to come back.
 #[tokio::test]
 async fn classes_under_a_declared_classful_leaf_are_installed() -> nlink::Result<()> {
     require_root!();
-    nlink::require_modules!("dummy", "sch_htb");
+    nlink::require_modules!("dummy", "sch_htb", "cls_matchall");
     let ns = TestNamespace::new("rg-leafclass")?;
-    let conn = ns.connection()?;
-    let cfg = htb_base().tc("d0", |t| {
-        t.class(h(1, 0), h(1, 0x10), HtbClassConfig::new(Rate::mbit(1)))
+    let class = || HtbClassConfig::new(Rate::mbit(1));
+    let nested = |t: nlink::netlink::config::TcBuilder, under: TcHandle| {
+        t.class(under, h(1, 0x10), class())
             .leaf(h(1, 0x10), h(0x10, 0), HtbQdiscConfig::new())
-            .class(h(0x10, 0), h(0x10, 1), HtbClassConfig::new(Rate::mbit(1)))
-    });
-
-    let first = cfg.apply(&conn).await;
-
-    let classes = tc_show(&ns, "class", "d0");
-    assert!(
-        classes.contains("class htb 1:10 "),
-        "the root's class is in the kernel: {classes}"
-    );
-    known_bug!(
-        956,
-        matches!(&first, Ok(r) if r.is_success()) && classes.contains("class htb 10:1 "),
-        "the tree applies and class 10:1 is under the leaf (apply: {})",
-        applied(&first)
-    );
-    Ok(())
+            .class(h(0x10, 0), h(0x10, 1), class())
+            .class(h(0x10, 1), h(0x10, 2), class())
+            .filter(
+                h(0x10, 0),
+                FilterPriority::new(1),
+                EthProto::IP,
+                MatchallFilter::new().classid(h(0x10, 2)),
+            )
+    };
+    let flat = htb_base().tc("d0", |t| nested(t, h(1, 0)));
+    let moved = htb_base().tc("d0", |t| nested(t.class(h(1, 0), h(1, 1), class()), h(1, 1)));
+    assert_transition(&ns, &[flat, moved], false, async |i, _conn| {
+        let classes = tc_show(&ns, "class", "d0");
+        let filters = ns
+            .exec("tc", &["filter", "show", "dev", "d0", "parent", "10:"])
+            .map_err(|e| e.to_string())?;
+        let top = if i == 0 { "class htb 1:10 root " } else { "class htb 1:10 parent 1:1 " };
+        for want in [top, "class htb 10:1 root ", "class htb 10:2 parent 10:1 "] {
+            if !classes.contains(want) {
+                return Err(format!("no `{want}`: {classes}"));
+            }
+        }
+        if !filters.contains("matchall") {
+            return Err(format!("no matchall at 10: {filters}"));
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// #957: a cake replace that sets no bandwidth leaves none, as the field's

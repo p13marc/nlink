@@ -1324,8 +1324,14 @@ pub(crate) fn diff_tree(
     let mut i = 0;
     while i < recreated.len() {
         let h = recreated[i];
+        // The classes of the qdisc in it go with that qdisc (#956).
+        let in_its_leaf = |c: &DeclaredClass| {
+            tree.leaves
+                .iter()
+                .any(|l| l.class == h && l.handle.major() == c.id.major())
+        };
         for c in &tree.classes {
-            if c.parent == h
+            if (c.parent == h || in_its_leaf(c))
                 && !recreated.contains(&c.id)
                 && live_classes.iter().any(|l| l.handle() == c.id)
             {
@@ -1501,8 +1507,9 @@ pub(crate) async fn apply_declared(
 }
 
 /// Apply one device's tree diff: removals children first, then the
-/// classes parent first, the leaves, and the filters. A filter that is set
-/// again is unbound before any class is removed.
+/// classes parent first and the leaves, each class after the qdisc it
+/// belongs to, and the filters. A filter that is set again is unbound
+/// before any class is removed.
 async fn apply_tree(
     conn: &Connection<Route>,
     ifindex: u32,
@@ -1598,47 +1605,70 @@ async fn apply_tree(
         pending = next;
     }
 
-    // Parents before children.
+    // Parents before children, and a qdisc before its classes: a class
+    // whose qdisc is a leaf this apply sets waits for the leaf, which waits
+    // for its own class. Every class used to be added before any leaf was
+    // set, so a class under a declared classful leaf had no qdisc to go
+    // under, on every apply (#956).
     let mut to_add: Vec<&DeclaredClass> = diff.classes_to_add.iter().collect();
-    while !to_add.is_empty() {
-        let (ready, waiting): (Vec<&DeclaredClass>, Vec<&DeclaredClass>) = to_add
+    let mut leaves: Vec<&DeclaredLeaf> = diff.leaves_to_set.iter().collect();
+    let mut changed = false;
+    loop {
+        let (ready, waiting): (Vec<&DeclaredClass>, Vec<&DeclaredClass>) =
+            to_add.iter().partition(|c| {
+                !to_add.iter().any(|p| p.id == c.parent)
+                    && !leaves.iter().any(|l| l.handle.major() == c.id.major())
+            });
+        if !ready.is_empty() {
+            for c in &ready {
+                conn.add_class_by_index(ifindex, c.parent, c.id, c.spec.clone())
+                    .await
+                    .map_err(|e| {
+                        e.with_context(format!("tc {}: add class {}", diff.dev, c.id))
+                            .with_object(class(c.id))
+                    })?;
+                changes += 1;
+            }
+            to_add = waiting;
+            continue;
+        }
+        // The classes that were there, once: after the adds that wait for
+        // nothing, as before, and before any leaf.
+        if !changed {
+            changed = true;
+            for c in &diff.classes_to_change {
+                conn.change_class_by_index(ifindex, c.parent, c.id, c.spec.clone())
+                    .await
+                    .map_err(|e| {
+                        e.with_context(format!("tc {}: change class {}", diff.dev, c.id))
+                            .with_object(class(c.id))
+                    })?;
+                changes += 1;
+            }
+        }
+        let (set, later): (Vec<&DeclaredLeaf>, Vec<&DeclaredLeaf>) = leaves
             .iter()
-            .partition(|c| !to_add.iter().any(|p| p.id == c.parent));
-        if ready.is_empty() {
+            .partition(|l| !to_add.iter().any(|c| c.id == l.class));
+        if set.is_empty() {
+            if to_add.is_empty() {
+                break;
+            }
             return Err(Error::invalid_message(format!(
                 "tc {}: classes {:?} are each other's parents",
                 diff.dev,
-                waiting.iter().map(|c| c.id).collect::<Vec<_>>()
+                to_add.iter().map(|c| c.id).collect::<Vec<_>>()
             )));
         }
-        for c in &ready {
-            conn.add_class_by_index(ifindex, c.parent, c.id, c.spec.clone())
+        for l in &set {
+            conn.replace_qdisc_by_index_full(ifindex, l.class, Some(l.handle), l.spec.clone())
                 .await
                 .map_err(|e| {
-                    e.with_context(format!("tc {}: add class {}", diff.dev, c.id))
-                        .with_object(class(c.id))
+                    e.with_context(format!("tc {}: leaf in {}", diff.dev, l.class))
+                        .with_object(leaf(l.class, Some(l.spec.kind())))
                 })?;
             changes += 1;
         }
-        to_add = waiting;
-    }
-    for c in &diff.classes_to_change {
-        conn.change_class_by_index(ifindex, c.parent, c.id, c.spec.clone())
-            .await
-            .map_err(|e| {
-                e.with_context(format!("tc {}: change class {}", diff.dev, c.id))
-                    .with_object(class(c.id))
-            })?;
-        changes += 1;
-    }
-    for l in &diff.leaves_to_set {
-        conn.replace_qdisc_by_index_full(ifindex, l.class, Some(l.handle), l.spec.clone())
-            .await
-            .map_err(|e| {
-                e.with_context(format!("tc {}: leaf in {}", diff.dev, l.class))
-                    .with_object(leaf(l.class, Some(l.spec.kind())))
-            })?;
-        changes += 1;
+        leaves = later;
     }
 
     for f in &diff.filters_to_set {
