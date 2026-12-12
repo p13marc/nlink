@@ -81,6 +81,7 @@ RULES = [
     ("changelog.d/**", NONE),
     ("LICENSE*", NONE),
     (".gitignore", NONE),
+    (".gitattributes", NONE),
     ("renovate.json", NONE),
 ]
 
@@ -174,6 +175,7 @@ SELF_TEST = [
     (["CHANGELOG.md", "changelog.d/fixed/1-x.md", "docs/migration_guide/a.md"], NONE),
     (["scripts/land-pr.sh", "scripts/audit-uapi-constants.map"], NONE),
     (["third_party/ynl-specs/ovpn.yaml"], NONE),
+    ([".gitattributes"], NONE),
     (["scripts/integration_report.py"], {"integration"}),
     ([".config/nextest.toml"], {"integration"}),
     (["docs/recipes/bridge-vlan.md"], {"doctest"}),
