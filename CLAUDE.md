@@ -69,6 +69,20 @@ merge commit, and checks master has the commit. It stops without merging on
 red CI, a blocking review or a rebase conflict. Forgejo has no merge queue;
 run it for one pull request after another.
 
+**CI runs the jobs a change needs.** Both workflows start with a `changes`
+job: `scripts/ci_changes.py` maps the files a pull request touches to the
+jobs that read them, and every other job but `audits` has an `if:` on its
+own output. A change to a script or to prose runs `audits` alone; one under
+`bins/` skips the privileged suite, semver, rustdoc and the big-endian
+check; a recipe (any Markdown `src/recipe_doctests.rs` compiles) runs the
+doctests, which a path filter on the trigger used to skip altogether.
+Library source, a manifest, the lockfile, a workflow, or a file with no
+rule runs everything. A skipped job reports success, so nothing downstream
+changes. `python3 scripts/ci_changes.py --base origin/master --explain`
+says what a branch will run; a new job gets a line in the script's `JOBS`,
+an output in `changes`, and its `if:`. The filter does not pick tests
+inside a job: one crate with a shared core has no safe file-to-test map.
+
 **Batch by area.** One pull request per issue costs one CI run and one
 review each, in series. Fixes in one area go in one pull request, one commit
 per issue, each commit and the description carrying its own `Closes #N`
