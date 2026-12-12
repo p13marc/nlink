@@ -4,6 +4,50 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- **Conntrack timeout objects.** `ObjectConfig::CtTimeout(CtTimeoutObject)`
+  (`Object::ct_timeout`) declares `ct timeout <name> { protocol tcp;
+  [l3proto ip;] policy = { established: 3600, … }; }`, `TcpTimeout` and
+  `UdpTimeout` naming the states, and `Rule::set_ct_timeout(name)` assigns it
+  to a connection: per-connection timeouts with `CAP_NET_ADMIN` alone, where
+  the `nf_conntrack_*` sysctls need a writable `/proc/sys`. Both are written
+  as nft writes them and decode typed (`ObjectState::CtTimeout`). The kernel
+  reads back every state of the protocol, filling the undeclared ones from
+  the namespace, so the diff compares the declared ones
+  (`CtTimeoutObject::is_met_by`): a declared policy converges, and a changed
+  one is recreated with the rules that use it. `ObjectConfig::is_met_by`
+  checks any change's target against the kernel the same way. A state the
+  protocol does not have is refused for TCP and UDP: the kernel ignores the
+  attribute, and the object it creates never matches the declaration. Three
+  things to know before declaring one:
+  - **A changed policy reaches new connections only.** The kernel has no
+    update for this object type, and deleting the object, as a recreate
+    does, puts every connection that holds it back on the namespace's
+    timeouts from its next packet on. An established TCP connection under a
+    3600 s policy read 431999 s, the namespace's five days, after the policy
+    changed.
+  - **A timeout above `CtTimeoutObject::MAX_SECS` is refused** (2147483 s,
+    24 days). The kernel keeps it in 32-bit jiffies and reads them as signed:
+    it stores a longer one and reads it back as declared, and a connection
+    that takes it has expired by the time it is tracked.
+  - **A state that leaves a declaration keeps the value it had** (#921): the
+    diff cannot tell it from one the namespace filled in. Declare it with the
+    namespace's value to change it.
+
+  A `ct timeout` object is no longer an `ObjectState::Other`. One that a
+  declared table holds and the declaration does not have is deleted like any
+  other undeclared object (in a shared table, only if nlink created it),
+  where the diff reported it as `Blocked::UnmodelledObject`.
+- **An `l3proto` that names the table's own family converges.** `l3proto ip`
+  in an `ip` table, as nft(8)'s own `ct timeout` example writes it, reads
+  back as the table's family, which nlink reports as none. The diff compared
+  that with the declared `Some(2)`, so a conntrack helper declared that way
+  was deleted and created again by every apply. The declaration is compared
+  as the kernel keeps it now, for helpers and timeouts.
+- **A byte limit object's burst is compared as declared.** The diff read a
+  declared burst of 0 as 5 for every limit object; the kernel only does so
+  for a packet limit, so a byte limit declared with a burst of 5 over a
+  kernel one of 0 was left alone.
+
 ## [0.33.0] - 2026-10-23
 
 > **The stream-marker release: a conntrack delete that flushed the table,

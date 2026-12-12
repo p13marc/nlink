@@ -422,6 +422,10 @@ set_ct_helper inet: 5a507eaa2de5372a 5a507eaa2de5372a ct helper set "ftp"
 set_ct_helper ip: 5a507eaa2de5372a 5a507eaa2de5372a ct helper set "ftp"
 set_ct_helper ip6: 5a507eaa2de5372a 5a507eaa2de5372a ct helper set "ftp"
 set_ct_helper bridge: 5a507eaa2de5372a 5a507eaa2de5372a ct helper set "ftp"
+set_ct_timeout inet: f7f30d6e862a3bc5 f7f30d6e862a3bc5 ct timeout set "udp"
+set_ct_timeout ip: f7f30d6e862a3bc5 f7f30d6e862a3bc5 ct timeout set "udp"
+set_ct_timeout ip6: f7f30d6e862a3bc5 f7f30d6e862a3bc5 ct timeout set "udp"
+set_ct_timeout bridge: f7f30d6e862a3bc5 f7f30d6e862a3bc5 ct timeout set "udp"
 objref_from_map inet: 5ca12f0c76c2fb89 5ca12f0c76c2fb89 -
 objref_from_map ip: 88af17eb859cece9 88af17eb859cece9 -
 objref_from_map ip6: 5ca12f0c76c2fb89 5ca12f0c76c2fb89 -

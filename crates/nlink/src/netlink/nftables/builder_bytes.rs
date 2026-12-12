@@ -295,6 +295,7 @@ fn cases() -> Vec<(&'static str, Rule)> {
         ("limit_named", r().limit_named("l1")),
         ("set_secmark", r().set_secmark("sec")),
         ("set_ct_helper", r().set_ct_helper("ftp")),
+        ("set_ct_timeout", r().set_ct_timeout("udp")),
         (
             "objref_from_map",
             r().objref_from_map(PacketField::Ip4Saddr, "om"),

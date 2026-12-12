@@ -1,20 +1,22 @@
-//! Named stateful objects — counters, quotas, limits, conntrack helpers —
+//! Named stateful objects — counters, quotas, limits, conntrack helpers and
+//! timeouts —
 //! and object maps, checked on traffic; declared objects keep their live
 //! state across applies, a quota is updated in place and a changed limit is
 //! recreated without moving the rules that use it.
 
 use std::net::Ipv4Addr;
 
+use nlink::netlink::netfilter::IpProtocol;
 use nlink::netlink::nftables::config::{Change, NftablesConfig};
 use nlink::netlink::nftables::types::{
     BaseChain, Chain, CtState, Family, FilterHook, LimitUnit, PacketField, Priority, Rule, Set,
     SetDataType, SetElement,
 };
 use nlink::netlink::nftables::{
-    CtHelperObject, LimitExpr, NftablesEvent, Object, ObjectConfig, ObjectState, ObjectType,
-    QuotaExpr, RuleExpr,
+    CtHelperObject, CtTimeoutObject, LimitExpr, NftablesEvent, Object, ObjectConfig, ObjectState,
+    ObjectType, QuotaExpr, RuleExpr, TcpTimeout, UdpTimeout,
 };
-use nlink::netlink::{Connection, Nftables};
+use nlink::netlink::{Connection, Netfilter, Nftables};
 use tokio_stream::StreamExt;
 
 use crate::common::converge::assert_transition;
@@ -653,5 +655,315 @@ async fn a_declared_secmark_marks_packets() -> nlink::Result<()> {
     send_udp(&ns, &["127.0.0.1:9"], 3);
     assert_eq!(rule_packets(&conn, "t", Family::Inet, "out", 0).await?, 0);
     assert_eq!(rule_packets(&conn, "t", Family::Inet, "out", 2).await?, 3);
+    Ok(())
+}
+
+// ============================================================================
+// Conntrack timeout objects
+// ============================================================================
+
+/// ct timeout objects as nft writes them decode typed, with every state of
+/// their protocol, and nlink installs the same objects and rules: `nft`
+/// lists the two tables alike.
+#[tokio::test]
+async fn ct_timeouts_read_and_write_as_nft_does() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack");
+
+    let ns = TestNamespace::new("nft-cttimeout")?;
+    let script = "table inet a {
+ ct timeout tcp-short { protocol tcp; policy = { established: 3600, time_wait: 60 }; }
+ ct timeout udp4 { protocol udp; l3proto ip; policy = { unreplied: 60 }; }
+ chain pre {
+  type filter hook prerouting priority 0;
+  meta l4proto tcp ct timeout set \"tcp-short\"
+  meta l4proto udp ct timeout set \"udp4\"
+ }
+}
+";
+    let file = std::env::temp_dir().join(format!("nlink-cttimeout-{}.nft", std::process::id()));
+    std::fs::write(&file, script).map_err(nlink::Error::from)?;
+    let installed = ns.exec("nft", &["-f", file.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&file);
+    installed?;
+
+    let conn = ns.connection_for::<Nftables>()?;
+    let tcp = CtTimeoutObject::tcp([(TcpTimeout::Established, 3600), (TcpTimeout::TimeWait, 60)]);
+    let udp4 = CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(2);
+    conn.add_table("b", Family::Inet).await?;
+    conn.add_object(&Object::ct_timeout("b", "tcp-short", tcp.clone()).family(Family::Inet))
+        .await?;
+    conn.add_object(&Object::ct_timeout("b", "udp4", udp4.clone()).family(Family::Inet))
+        .await?;
+    conn.add_chain(
+        Chain::new("b", "pre")?
+            .family(Family::Inet)
+            .base(BaseChain::filter(FilterHook::Prerouting, Priority::Filter)),
+    )
+    .await?;
+    let rule = || Rule::new("b", "pre").family(Family::Inet);
+    conn.add_rule(rule().match_l4proto(6).set_ct_timeout("tcp-short"))
+        .await?;
+    conn.add_rule(rule().match_l4proto(17).set_ct_timeout("udp4"))
+        .await?;
+
+    let listed = |table: &str| -> nlink::Result<String> {
+        let out = ns.exec("nft", &["list", "table", "inet", table])?;
+        Ok(out.replacen(&format!("table inet {table}"), "table inet T", 1))
+    };
+    assert_eq!(listed("b")?, listed("a")?, "nlink's table b, nft's table a");
+
+    // nft's objects read back typed: what was declared, in every state of
+    // the protocol.
+    let read = conn.list_objects_in("a", Family::Inet).await?;
+    for (name, declared, states) in [("tcp-short", &tcp, 11), ("udp4", &udp4, 2)] {
+        let state = read.iter().find(|o| o.name == name).map(|o| &o.state);
+        let Some(ObjectState::CtTimeout(timeout)) = state else {
+            panic!("{name}: {state:?}");
+        };
+        assert!(declared.is_met_by(timeout), "{name}: {timeout:?}");
+        assert_eq!(timeout.timeouts.len(), states, "every state of {name}");
+    }
+    let unknown = conn
+        .list_rules("a", Family::Inet)
+        .await?
+        .iter()
+        .flat_map(|r| r.expressions())
+        .filter(|e| matches!(e, RuleExpr::Unknown { .. }))
+        .count();
+    assert_eq!(unknown, 0, "`ct timeout set` decodes typed");
+    Ok(())
+}
+
+/// An ip table whose output chain sets the UDP timeout policy `udp`, with
+/// `unreplied` seconds, on every new UDP flow.
+fn udp_timeout(unreplied: u32) -> NftablesConfig {
+    NftablesConfig::new().table("t", Family::Ip, move |t| {
+        t.chain("out", |c| {
+            c.base(BaseChain::filter(FilterHook::Output, Priority::Filter))
+        })
+        .object(
+            "udp",
+            ObjectConfig::CtTimeout(CtTimeoutObject::udp([(UdpTimeout::Unreplied, unreplied)])),
+        )
+        .rule_keyed("out", "udp", |r| r.match_l4proto(17).set_ct_timeout("udp"))
+    })
+}
+
+/// A declared ct timeout converges although the kernel reads back the
+/// states it did not declare, a new UDP flow gets its timeout instead of the
+/// namespace's 30 s, and a policy changed in place is recreated with its
+/// rule and applies to the next flow.
+#[tokio::test]
+async fn a_declared_ct_timeout_sets_the_timeout_of_new_flows() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!(
+        "nf_tables",
+        "nft_ct",
+        "nf_conntrack",
+        "nf_conntrack_netlink"
+    );
+
+    let ns = TestNamespace::new("nft-cttimeout-udp")?;
+    lo_up(&ns).await?;
+    let unreplied = [120, 600];
+    let steps = unreplied.map(udp_timeout);
+    assert_transition(&ns, &steps, false, async |i, _conn| {
+        let port = 40000 + u16::try_from(i).expect("few steps");
+        send_udp(&ns, &[(Ipv4Addr::LOCALHOST, port)], 1);
+        let nf: Connection<Netfilter> =
+            nlink::Connection::new_in(ns.name()).map_err(|e| e.to_string())?;
+        let entries = nf.get_conntrack().await.map_err(|e| e.to_string())?;
+        let timeout = entries
+            .iter()
+            .find(|e| e.proto == IpProtocol::Udp && e.orig.dst_port == Some(port))
+            .and_then(|e| e.timeout);
+        let expected = unreplied[i];
+        match timeout {
+            Some(t) if t + 5 >= expected && t <= expected => Ok(()),
+            other => Err(format!(
+                "step {}: timeout {other:?}, expected {expected} s",
+                i + 1
+            )),
+        }
+    })
+    .await
+}
+
+/// An `l3proto` that names the table's own family, as nft(8)'s own example
+/// writes it (`table ip filter { ct timeout … { l3proto ip; … } }`), reads
+/// back as the table's: the declaration converges instead of being recreated
+/// by every apply, a timeout and a helper alike.
+#[tokio::test]
+async fn an_l3proto_that_is_the_tables_own_family_converges() -> nlink::Result<()> {
+    use crate::common::converge::{assert_converges, case};
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack", "nf_conntrack_ftp");
+
+    let table = |family, object: ObjectConfig| {
+        NftablesConfig::new().table("t", family, move |t| t.object("o", object))
+    };
+    let timeout = |l3| {
+        ObjectConfig::CtTimeout(CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(l3))
+    };
+    let helper = |l3| ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6).family(l3));
+    let cases = vec![
+        case("timeout, l3proto ip in ip", vec![table(Family::Ip, timeout(2))]),
+        case("timeout, l3proto ip6 in ip6", vec![table(Family::Ip6, timeout(10))]),
+        case("helper, l3proto ip in ip", vec![table(Family::Ip, helper(2))]),
+        case("helper, l3proto ip6 in ip6", vec![table(Family::Ip6, helper(10))]),
+    ];
+    assert_converges("nft-l3proto", cases).await
+}
+
+/// The kernel ignores a state the protocol does not have and creates the
+/// object without it, so the declaration would be recreated by every apply:
+/// nlink refuses it before it is sent.
+#[tokio::test]
+async fn a_ct_timeout_state_its_protocol_does_not_have_is_refused() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack");
+
+    let ns = TestNamespace::new("nft-cttimeout-state")?;
+    let conn = ns.connection_for::<Nftables>()?;
+    conn.add_table("t", Family::Ip).await?;
+    for (protocol, state) in [(17, 3), (6, 12), (17, 0)] {
+        let policy = CtTimeoutObject::new(protocol, [(1, 60), (state, 5)]);
+        let refused = conn
+            .add_object(&Object::ct_timeout("t", "o", policy).family(Family::Ip))
+            .await
+            .expect_err("a state the protocol does not have");
+        assert!(
+            refused.to_string().contains(&format!("no state {state}")),
+            "protocol {protocol}: {refused}"
+        );
+    }
+    assert!(conn.list_objects_in("t", Family::Ip).await?.is_empty());
+    Ok(())
+}
+
+/// The kernel keeps a timeout in 32-bit jiffies and reads it as signed.
+/// Above `i32::MAX / HZ` seconds it stores the object and reads it back as
+/// declared, and a flow that takes it has expired by the time it is
+/// tracked. nlink refuses such a timeout before it is sent; the longest it
+/// sends reads back as declared and holds a flow.
+#[tokio::test]
+async fn a_ct_timeout_too_long_for_the_kernels_jiffies_is_refused() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!(
+        "nf_tables",
+        "nft_ct",
+        "nf_conntrack",
+        "nf_conntrack_netlink"
+    );
+
+    let ns = TestNamespace::new("nft-cttimeout-long")?;
+    lo_up(&ns).await?;
+    let conn = ns.connection_for::<Nftables>()?;
+    let max = CtTimeoutObject::MAX_SECS;
+
+    let too_long = udp_timeout(max + 1);
+    let refused = too_long
+        .diff(&conn)
+        .await?
+        .apply(&conn)
+        .await
+        .expect_err("a timeout the kernel's jiffies do not hold");
+    assert!(refused.to_string().contains("is above 2147483 s"), "{refused}");
+    assert!(conn.list_tables().await?.is_empty(), "nothing was committed");
+
+    let longest = udp_timeout(max);
+    longest.diff(&conn).await?.apply(&conn).await?;
+    let again = longest.diff(&conn).await?;
+    assert!(again.is_empty(), "the longest timeout converges: {again}");
+    send_udp(&ns, &[(Ipv4Addr::LOCALHOST, 40100)], 1);
+    let nf: Connection<Netfilter> = nlink::Connection::new_in(ns.name())?;
+    let flow = nf
+        .get_conntrack()
+        .await?
+        .iter()
+        .find(|e| e.proto == IpProtocol::Udp && e.orig.dst_port == Some(40100))
+        .and_then(|e| e.timeout);
+    assert!(
+        flow.is_some_and(|t| t + 5 >= max && t <= max),
+        "a flow under the longest timeout is tracked with it: {flow:?}"
+    );
+    Ok(())
+}
+
+/// A state that leaves the declaration keeps the value it had (#921). The
+/// kernel reads back every state, the ones it filled in from the namespace
+/// too, so the diff cannot tell a state that was declared before from one
+/// that never was, and a recreate would put every connection holding the
+/// object back on the namespace's timeouts. The same declaration on a new
+/// table gets the namespace's timeout.
+#[tokio::test]
+async fn a_ct_timeout_state_that_leaves_the_declaration_keeps_its_value() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack");
+
+    let ns = TestNamespace::new("nft-cttimeout-left")?;
+    let conn = ns.connection_for::<Nftables>()?;
+    let policy = |states: &[(UdpTimeout, u32)]| {
+        let timeout = CtTimeoutObject::udp(states.iter().copied());
+        NftablesConfig::new().table("t", Family::Ip, move |t| {
+            t.object("udp", ObjectConfig::CtTimeout(timeout))
+        })
+    };
+    let replied = async || -> nlink::Result<Option<u32>> {
+        Ok(match object(&conn, "udp").await? {
+            ObjectState::CtTimeout(timeout) => {
+                timeout.timeouts.get(&(UdpTimeout::Replied as u16)).copied()
+            }
+            other => panic!("not a ct timeout: {other:?}"),
+        })
+    };
+
+    let both = policy(&[(UdpTimeout::Unreplied, 60), (UdpTimeout::Replied, 300)]);
+    both.diff(&conn).await?.apply(&conn).await?;
+    assert_eq!(replied().await?, Some(300));
+
+    let one = policy(&[(UdpTimeout::Unreplied, 60)]);
+    let diff = one.diff(&conn).await?;
+    assert!(diff.is_empty(), "a state that left is not a change: {diff}");
+    assert_eq!(replied().await?, Some(300), "and keeps its value");
+
+    conn.del_table("t", Family::Ip).await?;
+    one.diff(&conn).await?.apply(&conn).await?;
+    // The namespace's: 120 s, or 180 s before Linux 5.0.
+    let fresh = replied().await?;
+    assert!(fresh.is_some_and(|secs| secs != 300), "on a new table: {fresh:?}");
+    Ok(())
+}
+
+/// A byte limit keeps a burst of 0, where a packet limit's reads back as 5:
+/// a declared burst of 5 over a kernel one of 0 is a change. The diff read
+/// both as 5 and left the kernel's 0 alone.
+#[tokio::test]
+async fn a_byte_limits_burst_of_zero_is_not_five() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_limit");
+
+    let ns = TestNamespace::new("nft-limit-burst")?;
+    let conn = ns.connection_for::<Nftables>()?;
+    let limit = |burst| {
+        let limit = LimitExpr::bytes(nlink::Bytes::new(1000), LimitUnit::Second).burst(burst);
+        NftablesConfig::new().table("t", Family::Ip, move |t| {
+            t.object("rate", ObjectConfig::Limit(limit))
+        })
+    };
+    let burst = async || -> nlink::Result<u32> {
+        Ok(match object(&conn, "rate").await? {
+            ObjectState::Limit(limit) => limit.burst,
+            other => panic!("not a limit: {other:?}"),
+        })
+    };
+    for declared in [0, 5, 0] {
+        let cfg = limit(declared);
+        cfg.diff(&conn).await?.apply(&conn).await?;
+        assert_eq!(burst().await?, declared, "a declared burst of {declared}");
+        let again = cfg.diff(&conn).await?;
+        assert!(again.is_empty(), "burst {declared} converges: {again}");
+    }
     Ok(())
 }

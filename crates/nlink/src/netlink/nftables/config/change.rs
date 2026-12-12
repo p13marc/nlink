@@ -219,7 +219,8 @@ pub struct NftElements {
     pub elements: Vec<SetElement>,
 }
 
-/// A named counter, quota, limit, conntrack helper or secmark.
+/// A named counter, quota, limit, conntrack helper, conntrack timeout or
+/// secmark.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]

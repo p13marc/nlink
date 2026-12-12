@@ -117,6 +117,8 @@ ExthdrOp = NFT_EXTHDR_OP
     TcpOpt -> TCPOPT
 DynsetOp = NFT_DYNSET_OP
 ObjectType = NFT_OBJECT
+TcpTimeout = CTA_TIMEOUT_TCP
+UdpTimeout = CTA_TIMEOUT_UDP
 SetPolicy = NFT_SET_POL
 MetaKey = NFT_META
     IifName -> IIFNAME

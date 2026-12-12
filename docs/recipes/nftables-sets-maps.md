@@ -366,7 +366,7 @@ How each piece reconciles:
 - **Elements a rule adds** (`add @set`) are not notified as events by the
   kernel; `NftablesEvent::NewSetElements` reports elements added through
   netlink.
-- **An object of a kind nlink does not model** (ct helper, synproxy, …)
+- **An object of a kind nlink does not model** (synproxy, ct expectation, …)
   reads back as `ObjectState::Other` and is left alone by the diff.
 - **The `nlink-nft` demo binary** parses intervals and `@set` lookups but not
   concatenations, maps or objects yet.

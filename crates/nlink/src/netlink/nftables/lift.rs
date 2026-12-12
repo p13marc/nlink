@@ -1513,6 +1513,7 @@ impl Lifter {
                     ObjectType::Quota => "quota name",
                     ObjectType::Limit => "limit name",
                     ObjectType::CtHelper => "ct helper set",
+                    ObjectType::CtTimeout => "ct timeout set",
                     ObjectType::Secmark => "meta secmark set",
                     #[allow(unreachable_patterns)]
                     _ => return None,
