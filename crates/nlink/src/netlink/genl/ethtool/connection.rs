@@ -1985,10 +1985,17 @@ impl Connection<Ethtool> {
     /// `None` for one that does not parse; an id with no event of its own
     /// is `Unknown`.
     pub(crate) fn parse_notification(cmd: u8, attrs: &[u8]) -> Option<EthtoolEvent> {
+        // A body that does not parse is skipped, as for any event; said
+        // at debug level, so a drop can be seen.
+        fn skipped(cmd: u8, parsed: Result<()>) -> Option<()> {
+            parsed
+                .inspect_err(|e| tracing::debug!(cmd, error = %e, "ethtool: a notification that does not parse is skipped"))
+                .ok()
+        }
         Some(match cmd {
             ETHTOOL_MSG_LINKINFO_NTF => {
                 let mut info = LinkInfo::default();
-                Self::parse_link_info(attrs, &mut info).ok()?;
+                skipped(cmd, Self::parse_link_info(attrs, &mut info))?;
                 EthtoolEvent::LinkInfoChanged {
                     ifname: info.ifname.clone(),
                     info,
@@ -1996,7 +2003,7 @@ impl Connection<Ethtool> {
             }
             ETHTOOL_MSG_LINKMODES_NTF => {
                 let mut modes = LinkModes::default();
-                Self::parse_link_modes(attrs, &mut modes).ok()?;
+                skipped(cmd, Self::parse_link_modes(attrs, &mut modes))?;
                 EthtoolEvent::LinkModesChanged {
                     ifname: modes.ifname.clone(),
                     modes,
@@ -2004,7 +2011,7 @@ impl Connection<Ethtool> {
             }
             ETHTOOL_MSG_FEATURES_NTF => {
                 let mut features = Features::default();
-                Self::parse_features(attrs, &mut features).ok()?;
+                skipped(cmd, Self::parse_features(attrs, &mut features))?;
                 EthtoolEvent::FeaturesChanged {
                     ifname: features.ifname.clone(),
                     features,
@@ -2012,7 +2019,7 @@ impl Connection<Ethtool> {
             }
             ETHTOOL_MSG_RINGS_NTF => {
                 let mut rings = Rings::default();
-                Self::parse_rings(attrs, &mut rings).ok()?;
+                skipped(cmd, Self::parse_rings(attrs, &mut rings))?;
                 EthtoolEvent::RingsChanged {
                     ifname: rings.ifname.clone(),
                     rings,
@@ -2020,7 +2027,7 @@ impl Connection<Ethtool> {
             }
             ETHTOOL_MSG_CHANNELS_NTF => {
                 let mut channels = Channels::default();
-                Self::parse_channels(attrs, &mut channels).ok()?;
+                skipped(cmd, Self::parse_channels(attrs, &mut channels))?;
                 EthtoolEvent::ChannelsChanged {
                     ifname: channels.ifname.clone(),
                     channels,
@@ -2028,7 +2035,7 @@ impl Connection<Ethtool> {
             }
             ETHTOOL_MSG_COALESCE_NTF => {
                 let mut coalesce = Coalesce::default();
-                Self::parse_coalesce(attrs, &mut coalesce).ok()?;
+                skipped(cmd, Self::parse_coalesce(attrs, &mut coalesce))?;
                 EthtoolEvent::CoalesceChanged {
                     ifname: coalesce.ifname.clone(),
                     coalesce,
@@ -2036,7 +2043,7 @@ impl Connection<Ethtool> {
             }
             ETHTOOL_MSG_PAUSE_NTF => {
                 let mut pause = Pause::default();
-                Self::parse_pause(attrs, &mut pause).ok()?;
+                skipped(cmd, Self::parse_pause(attrs, &mut pause))?;
                 EthtoolEvent::PauseChanged {
                     ifname: pause.ifname.clone(),
                     pause,

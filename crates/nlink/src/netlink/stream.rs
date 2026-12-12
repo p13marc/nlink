@@ -1745,10 +1745,14 @@ mod tests {
         for cmd in [11u8, 15] {
             assert!(matches!(one(cmd, &[]), E::Unknown { cmd: c } if c == cmd));
         }
-        // A notification whose body does not parse is skipped, not fatal:
-        // here a FEATURES_NTF with a bit set cut short.
+        // A bit set cut short is not fatal and not `Unknown`: the getter's
+        // parser reads it as empty, and the notification still says which
+        // kind of change it was.
         let events = Ethtool::parse_events(&frame(13, &[nla(4 | 0x8000, &[1, 0, 0])]));
-        assert!(events.iter().all(|e| !matches!(e, E::Unknown { .. })), "{events:?}");
+        assert!(
+            matches!(&events[..], [E::FeaturesChanged { features, .. }] if features.hw.is_empty()),
+            "{events:?}"
+        );
     }
 
     /// #979: a device notification's command is `DEVLINK_CMD_NEW` (3) or
