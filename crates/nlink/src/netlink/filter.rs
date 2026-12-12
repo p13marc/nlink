@@ -6552,6 +6552,10 @@ impl Connection<Route> {
     /// (`EEXIST` for a flower with the same match) and a handle-less
     /// `change_filter` could only fail (#963). Several filters there is an
     /// error: which one is meant cannot be told.
+    ///
+    /// The lookup and the request are two requests: a filter another
+    /// process adds or removes at that priority in between changes which
+    /// one is meant. Where that can happen, name the handle.
     #[allow(clippy::too_many_arguments)]
     async fn handle_of_the_filter_at(
         &self,

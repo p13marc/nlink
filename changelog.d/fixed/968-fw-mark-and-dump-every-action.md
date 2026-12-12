@@ -6,7 +6,8 @@
   `handle <mark>[/<mask>]`, and `to_params` writes it, so a tree in JSON
   keeps it. The declared tree compares the mark, and an fw filter declared
   without one says so instead of `EINVAL` (#968).
-- **`dump_actions("")` lists the actions of every kind.** It was documented
+- **`dump_actions("")` lists the actions of every kind nlink has a builder
+  for.** It was documented
   to, and returned nothing: the kernel dumps one kind at a time and answers
   a request that names none with an empty dump. It now asks once for each
   kind nlink has a builder for (#968).
