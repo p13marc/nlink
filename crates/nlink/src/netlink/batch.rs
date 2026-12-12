@@ -353,6 +353,12 @@ impl<'a> Batch<'a> {
     }
 
     fn push(&mut self, mut builder: MessageBuilder) {
+        // An attribute past what `nla_len` can say: refused here as every
+        // other send path refuses it (#500, #947).
+        if let Err(e) = builder.check_size() {
+            self.push_encode_error(e);
+            return;
+        }
         let seq = self.conn.socket().next_seq();
         builder.set_seq(seq);
         builder.set_pid(self.conn.socket().pid());

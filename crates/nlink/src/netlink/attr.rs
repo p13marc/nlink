@@ -34,22 +34,15 @@ pub const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | NLA_F_NET_BYTEORDER);
 impl NlAttr {
     /// Create a new attribute header.
     ///
-    /// # Panics
-    ///
-    /// Panics in debug builds if `NLA_HDRLEN + data_len` exceeds `u16::MAX`
-    /// — the kernel's `nla_len` field is a `u16` and any larger value would
-    /// silently truncate on the wire, producing a malformed (and undetectable
-    /// once flushed) netlink message. Release builds saturate to `u16::MAX`
-    /// so the kernel rejects the message at parse time rather than
-    /// misinterpreting a wrapped length.
+    /// The kernel's `nla_len` is a `u16`: when `NLA_HDRLEN + data_len`
+    /// exceeds `u16::MAX` the length saturates there, and a header written
+    /// in front of the whole payload then says less than follows it.
+    /// [`MessageBuilder::append_attr`](super::builder::MessageBuilder::append_attr)
+    /// records that, and nlink's send paths refuse the message. This used
+    /// to panic in debug builds only, so a release build sent the message
+    /// (#947).
     pub fn new(attr_type: u16, data_len: usize) -> Self {
         let total = NLA_HDRLEN + data_len;
-        debug_assert!(
-            total <= u16::MAX as usize,
-            "NlAttr::new: nla_len {total} exceeds u16::MAX (kernel wire limit) — \
-             attribute payload {data_len} bytes is too large; split it across \
-             multiple attributes"
-        );
         Self {
             nla_len: total.min(u16::MAX as usize) as u16,
             nla_type: attr_type,

@@ -3,7 +3,7 @@
 use zerocopy::{Immutable, IntoBytes};
 
 use super::{
-    attr::{NLA_F_NESTED, NlAttr, nla_align},
+    attr::{NLA_F_NESTED, NLA_HDRLEN, NlAttr, nla_align},
     message::{NLMSG_HDRLEN, NlMsgHdr, nlmsg_align},
 };
 
@@ -46,9 +46,10 @@ impl MessageBuilder {
         }
     }
 
-    /// The length of the largest nested attribute that exceeded the
-    /// 65535-byte `nla_len`, if one did (#500). Its header is clamped, which
-    /// the kernel would misparse; nlink's send paths refuse such a message.
+    /// The length of the largest attribute, nested or not, that exceeded
+    /// the 65535-byte `nla_len`, if one did (#500, #947). Its header is
+    /// clamped, which the kernel would misparse; nlink's send paths refuse
+    /// such a message.
     pub fn oversized_nest(&self) -> Option<usize> {
         self.oversized
     }
@@ -58,7 +59,7 @@ impl MessageBuilder {
         match self.oversized {
             None => Ok(()),
             Some(len) => Err(crate::Error::invalid_message(format!(
-                "netlink: a nested attribute of {len} bytes exceeds the 65535 an nla_len can say"
+                "netlink: an attribute of {len} bytes exceeds the 65535 an nla_len can say"
             ))),
         }
     }
@@ -90,7 +91,17 @@ impl MessageBuilder {
     }
 
     /// Append an attribute with the given type and data.
+    ///
+    /// A payload of more than 65531 bytes does not fit the 16-bit `nla_len`.
+    /// The header would say less than was appended and the kernel would read
+    /// the rest as attributes, so the message is marked
+    /// ([`oversized_nest`](Self::oversized_nest)) and nlink's send paths
+    /// refuse it (#947).
     pub fn append_attr(&mut self, attr_type: u16, data: &[u8]) {
+        let len = NLA_HDRLEN + data.len();
+        if len > u16::MAX as usize {
+            self.oversized = Some(self.oversized.map_or(len, |seen| seen.max(len)));
+        }
         let attr = NlAttr::new(attr_type, data.len());
         self.buf.extend_from_slice(attr.as_bytes());
         self.buf.extend_from_slice(data);
@@ -215,6 +226,25 @@ mod tests {
     use super::*;
     use crate::netlink::{attr::NLA_HDRLEN, message::NLM_F_REQUEST};
 
+    /// #947: an attribute whose payload does not fit the 16-bit `nla_len`
+    /// is refused by the send paths' size check. Its header was clamped
+    /// while every byte was appended, so the kernel read the rest of the
+    /// payload as attributes; debug builds panicked instead.
+    #[test]
+    fn an_attribute_past_what_nla_len_can_say_is_refused() {
+        let mut builder = MessageBuilder::new(16, NLM_F_REQUEST);
+        builder.append_attr(1, &[0u8; 100]);
+        assert!(builder.check_size().is_ok());
+        // The largest payload that fits.
+        builder.append_attr(2, &vec![0u8; u16::MAX as usize - NLA_HDRLEN]);
+        assert!(builder.check_size().is_ok(), "65531 bytes fit");
+
+        builder.append_attr(3, &vec![0u8; u16::MAX as usize - NLA_HDRLEN + 1]);
+        assert_eq!(builder.oversized_nest(), Some(u16::MAX as usize + 1));
+        let refused = builder.check_size().expect_err("65532 bytes do not");
+        assert!(refused.to_string().contains("65536 bytes"), "{refused}");
+    }
+
     #[test]
     fn test_simple_message() {
         let msg = MessageBuilder::new(16, NLM_F_REQUEST).finish();
@@ -277,15 +307,18 @@ mod tests {
         assert!(msg.len() > NLMSG_HDRLEN + 65_000);
     }
 
+    /// A nest past what `nla_len` can say is recorded for the send paths
+    /// to refuse, in every build. This test used to expect the debug-only
+    /// panic of the attribute inside it (#947).
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "exceeds u16::MAX")]
-    fn nest_end_over_u16_max_panics_in_debug() {
+    fn nest_end_over_u16_max_is_recorded() {
         let mut builder = MessageBuilder::new(16, NLM_F_REQUEST);
         let nest = builder.nest_start(1);
         // Force the nested region to exceed u16::MAX.
         let payload = vec![0u8; (u16::MAX as usize) + 8];
         builder.append_attr(2, &payload);
         builder.nest_end(nest);
+        assert!(builder.oversized_nest().is_some_and(|len| len > u16::MAX as usize));
+        assert!(builder.check_size().is_err());
     }
 }
