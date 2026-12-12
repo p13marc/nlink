@@ -135,6 +135,13 @@ jobs:
             fi
             echo "::warning::module $m unavailable; dependent tests will FAIL (strict mode)"
           done
+      # The suite runs under cargo-nextest (.config/nextest.toml): one
+      # process per test, so four run at once where `cargo test` needed
+      # `--test-threads=1`; every failure is reported, not the first; and a
+      # test that hangs is killed and named. A prebuilt binary.
+      - uses: https://github.com/taiki-e/install-action@v2.87.7
+        with:
+          tool: nextest@0.9
       - name: Build with lab feature
         shell: bash
         run: cargo build -p nlink --features lab,sockdiag,namespace_watcher,process,serde,replay --tests
@@ -188,10 +195,10 @@ jobs:
           # privileged trial reached the same conclusion. Set it to 1 on
           # a lane that does run as host root, and those skips become
           # failures.
-        run: |
-          set -o pipefail
-          cargo test -p nlink --features lab,sockdiag,namespace_watcher,process,serde,replay -- --test-threads=1 --nocapture 2>&1 \
-            | tee /tmp/integration.log
+        # Doctests are not run here (nextest has none): test-all-features
+        # compiles them, under every feature, for every change that reaches
+        # this job.
+        run: cargo nextest run -p nlink --profile ci --features lab,sockdiag,namespace_watcher,process,serde,replay
       # A skipped test reports `ok`. The strict lists above fail the skips
       # this lane must never have; this holds every other one to
       # tests/integration/CI_SKIPS.txt: a test that skips and is not listed
@@ -199,7 +206,7 @@ jobs:
       # `known_bug!` markers still present.
       - name: Every skip is on record
         shell: bash
-        run: python3 scripts/integration_report.py /tmp/integration.log
+        run: python3 scripts/integration_report.py target/nextest/ci/junit.xml
       - name: Library tests
         shell: bash
         run: cargo test -p nlink --lib
