@@ -538,6 +538,38 @@ fn a_detached_process_runs_in_the_namespace_and_reports_its_exit() -> nlink::Res
     Ok(())
 }
 
+/// The exit-status file appears with the code already in it. It used to
+/// be created and then written, so a caller that waited for the file to
+/// exist could read it empty: `a_detached_process_runs_in_the_namespace_…`
+/// did, one CI run in three. The wait here does not sleep, so it reads
+/// within microseconds of the file appearing.
+#[test]
+fn an_exit_status_file_is_never_seen_empty() -> nlink::Result<()> {
+    use namespace::NetnsCommand;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    nlink::require_root!();
+
+    let ns = TestNamespace::new("cmd-status")?;
+    let dir = std::env::temp_dir().join(format!("nlink-status-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    for i in 0..200 {
+        let status_file = dir.join(format!("status-{i}"));
+        NetnsCommand::new(ns.name(), Command::new("true"))?.exit_status_file(&status_file).spawn_detached()?;
+        let started = Instant::now();
+        while !status_file.exists() {
+            assert!(started.elapsed() < Duration::from_secs(5), "spawn {i}: no status file");
+            std::hint::spin_loop();
+        }
+        assert_eq!(std::fs::read_to_string(&status_file)?, "0\n", "spawn {i}");
+    }
+    // The name each was written under is gone.
+    let files = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).count();
+    assert_eq!(files, 200, "only the status files are left in {}", dir.display());
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// A namespace process as a tokio child (#521): spawned, waited on, and
 /// its output collected without blocking the runtime.
 #[tokio::test]

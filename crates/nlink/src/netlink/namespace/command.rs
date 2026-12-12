@@ -203,8 +203,14 @@ impl NetnsCommand {
             Some(dir) => Some(path_to_cstring(dir)?),
             None => None,
         };
+        // The file, and the name it is written under first: the monitor
+        // renames it into place, so it appears with the code in it.
         let status_file = match &self.exit_status_file {
-            Some(path) => Some(path_to_cstring(path)?),
+            Some(path) => {
+                let mut partial = path.clone().into_os_string();
+                partial.push(format!(".{}.tmp", std::process::id()));
+                Some((path_to_cstring(path)?, path_to_cstring(Path::new(&partial))?))
+            }
             None => None,
         };
         let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
@@ -271,7 +277,7 @@ impl NetnsCommand {
                 if pid == 0 {
                     match &status_file {
                         None => start(wr),
-                        Some(path) => {
+                        Some((path, partial)) => {
                             // The monitor: the command's parent, which
                             // writes its exit code when it ends.
                             let cmd = libc::fork();
@@ -291,7 +297,7 @@ impl NetnsCommand {
                             } else {
                                 128 + libc::WTERMSIG(status)
                             };
-                            write_exit_code(path, code);
+                            write_exit_code(path, partial, code);
                             libc::_exit(0);
                         }
                     }
@@ -328,7 +334,8 @@ impl NetnsCommand {
     }
 
     /// With [`spawn_detached`](Self::spawn_detached), write the process's
-    /// exit code to `path` when it ends.
+    /// exit code to `path` when it ends. The file appears with the code in
+    /// it (it is renamed into place), so waiting for it to exist is enough.
     pub fn exit_status_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.exit_status_file = Some(path.into());
         self
@@ -591,7 +598,11 @@ unsafe fn report(fd: libc::c_int, tag: u8, value: u32) {
 }
 
 /// Write `code` and a newline to `path`, replacing it: async-signal-safe.
-unsafe fn write_exit_code(path: &CString, code: libc::c_int) {
+///
+/// It is written as `partial` and renamed, so `path` never exists without
+/// its contents. A caller waits for the file and then reads it; created
+/// and written in place, it could be read empty in between.
+unsafe fn write_exit_code(path: &CString, partial: &CString, code: libc::c_int) {
     let mut buf = [0u8; 16];
     let mut n = buf.len() - 1;
     buf[n] = b'\n';
@@ -604,12 +615,15 @@ unsafe fn write_exit_code(path: &CString, code: libc::c_int) {
             break;
         }
     }
-    // SAFETY: open, write and close are raw syscalls.
+    // SAFETY: open, write, close, rename and unlink are raw syscalls.
     unsafe {
-        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC, 0o644);
+        let fd = libc::open(partial.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC, 0o644);
         if fd >= 0 {
             libc::write(fd, buf[n..].as_ptr().cast(), buf.len() - n);
             libc::close(fd);
+            if libc::rename(partial.as_ptr(), path.as_ptr()) < 0 {
+                libc::unlink(partial.as_ptr());
+            }
         }
     }
 }
