@@ -227,10 +227,35 @@ async fn setting_a_vlan_option_keeps_the_vlans_pvid_and_untagged_flags() -> nlin
     .await?;
 
     let after = vlan_flags(&ns, "ve0", 1);
-    known_bug!(
-        929,
+    assert!(
         both(&after),
         "VLAN 1 on ve0 is still PVID and untagged after an option was set (flags: {after:?})"
+    );
+    // The option itself arrived.
+    let state = |vid: u16, options: &[nlink::netlink::bridge_vlan::BridgeVlanEntryOptions]| {
+        options.iter().find(|o| o.vid() == vid).and_then(|o| o.state())
+    };
+    let options = conn.get_bridge_vlan_entry_options("ve0").await?;
+    assert_eq!(state(1, &options), Some(BridgeVlanState::Forwarding), "{options:?}");
+    conn.set_bridge_vlan_entry_options(
+        BridgeVlanEntryOptionsBuilder::new(1).dev("ve0").state(BridgeVlanState::Blocking),
+    )
+    .await?;
+    let options = conn.get_bridge_vlan_entry_options("ve0").await?;
+    assert_eq!(state(1, &options), Some(BridgeVlanState::Blocking), "{options:?}");
+    assert!(both(&vlan_flags(&ns, "ve0", 1)), "and the flags are still there");
+
+    // A VLAN the port is not a member of is not created by the way.
+    let absent = conn
+        .set_bridge_vlan_entry_options(
+            BridgeVlanEntryOptionsBuilder::new(20).dev("ve0").state(BridgeVlanState::Forwarding),
+        )
+        .await;
+    assert!(
+        absent.as_ref().is_err_and(|e| e.is_not_found()) && vlan_flags(&ns, "ve0", 20).is_none(),
+        "options for a VLAN that is not on the port: {}; listed: {:?}",
+        said(&absent),
+        vlan_flags(&ns, "ve0", 20)
     );
     Ok(())
 }

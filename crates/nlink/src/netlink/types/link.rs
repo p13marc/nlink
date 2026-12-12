@@ -476,7 +476,9 @@ pub mod bridge_vlan_flags {
     pub const RANGE_END: u16 = 1 << 4;
     /// Global bridge VLAN entry
     pub const BRENTRY: u16 = 1 << 5;
-    /// VLAN is only for ingress
+    /// The request changes the VLAN's options only: the kernel skips
+    /// creating or deleting the VLAN and leaves its flags alone
+    /// (`BRIDGE_VLAN_INFO_ONLY_OPTS`, "Skip create/delete/flags").
     pub const ONLY_OPTS: u16 = 1 << 6;
 }
 

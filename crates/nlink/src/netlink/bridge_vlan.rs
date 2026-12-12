@@ -980,7 +980,11 @@ impl BridgeVlanEntryOptionsBuilder {
         let entry = builder.nest_start(bridge_vlandb::ENTRY);
 
         // ENTRY_INFO is the struct bridge_vlan_info (flags + vid).
-        let info = BridgeVlanInfo::new(self.vid);
+        // `ONLY_OPTS` is what makes this a change of options: without it
+        // `br_vlan_rtm_process_one` first runs the ordinary VLAN add with
+        // these flags, and flags 0 clear PVID and untagged (#929).
+        // `bridge vlan set` sends it too.
+        let info = BridgeVlanInfo::new(self.vid).with_flags(bridge_vlan_flags::ONLY_OPTS);
         builder.append_attr(bridge_vlandb_entry::INFO, info.as_bytes());
         if let Some(vid_end) = self.vid_end {
             builder.append_attr_u16(bridge_vlandb_entry::RANGE, vid_end);
@@ -1659,7 +1663,12 @@ impl Connection<Route> {
     /// (`RTM_NEWVLAN`).
     ///
     /// The VLAN must already be a member of the port (e.g. via
-    /// [`add_bridge_vlan`](Self::add_bridge_vlan)).
+    /// [`add_bridge_vlan`](Self::add_bridge_vlan)): the kernel answers
+    /// `ENOENT` (`is_not_found()`) for one that is not. The VLAN's
+    /// membership flags are left as they are. Until 0.34 the request went
+    /// out without `BRIDGE_VLAN_INFO_ONLY_OPTS`, so it also re-added the
+    /// VLAN with no flags: the port lost PVID and untagged on it, and a
+    /// VLAN that was not a member became one (#929).
     ///
     /// # Example
     ///
@@ -2518,6 +2527,14 @@ mod tests {
             .neigh_suppress(true)
             .write_set(&mut builder, 7);
         let bytes = builder.finish();
+
+        // #929: `struct bridge_vlan_info` after the nlmsghdr (16), the
+        // br_vlan_msg (8), the ENTRY nest header (4) and INFO's (4). The
+        // flags say "options only", or the kernel re-adds the VLAN bare.
+        assert_eq!(
+            bytes[32..36],
+            [bridge_vlan_flags::ONLY_OPTS.to_ne_bytes(), 100u16.to_ne_bytes()].concat()
+        );
 
         let mut entries = Vec::new();
         parse_entry_options_from_dump(&bytes, 0, &mut entries);
