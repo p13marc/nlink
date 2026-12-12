@@ -319,7 +319,9 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
-    use crate::netlink::nftables::config::{Change, NftChange, NftDiffOptions};
+    #[cfg(feature = "schemars")]
+    use crate::netlink::nftables::config::NftChange;
+    use crate::netlink::nftables::config::{Change, NftDiffOptions};
     use crate::netlink::nftables::expr::{LimitExpr, QuotaExpr};
     use crate::netlink::nftables::types::{
         BaseChain, ChainName, FilterHook, LimitUnit, NatHook, Policy, Priority, SetKeyType, Verdict,

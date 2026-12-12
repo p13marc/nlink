@@ -330,10 +330,6 @@ pub(crate) struct RuleMove {
     pub placement: RulePlacement,
     /// The rule to re-insert.
     pub rule: DeclaredRule,
-    /// The rule the kernel has at [`from`](Self::from), as `nft -s list`
-    /// prints it ([`RuleInfo::nft_syntax_stateless`]). `None` where nlink
-    /// cannot print it.
-    pub current: Option<String>,
     /// Why it moves.
     pub reason: MoveReason,
     /// See [`RuleAdd`].
@@ -356,12 +352,6 @@ pub(crate) struct RuleDelete {
     pub chain: String,
     /// Kernel handle of the rule.
     pub handle: RuleHandle,
-    /// The rule's key, when nlink wrote it.
-    pub key: Option<String>,
-    /// The rule as `nft -s list` prints it
-    /// ([`RuleInfo::nft_syntax_stateless`]), so a log of the diff says what
-    /// it removes. `None` where nlink cannot print it.
-    pub current: Option<String>,
 }
 
 impl RuleDelete {
@@ -371,8 +361,6 @@ impl RuleDelete {
             family: rule.family,
             chain: rule.chain.clone(),
             handle: RuleHandle(rule.handle),
-            key: rule.key.clone(),
-            current: rule.nft_syntax_stateless(),
         }
     }
 }
@@ -392,10 +380,6 @@ pub(crate) struct RuleReplace {
     pub chain: String,
     /// Kernel handle of the rule replaced.
     pub handle: RuleHandle,
-    /// The rule the kernel has now, as `nft -s list` prints it
-    /// ([`RuleInfo::nft_syntax_stateless`]). `None` where nlink cannot
-    /// print it.
-    pub current: Option<String>,
     /// The declared rule that takes its place.
     pub rule: DeclaredRule,
 }
@@ -545,8 +529,8 @@ pub struct NftablesDiff {
     #[cfg_attr(feature = "serde", serde(skip))]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     pub(crate) rules_to_add: Vec<RuleAdd>,
-    /// Rules to delete, each with what the kernel has: its key, and the
-    /// rule as `nft -s list` prints it.
+    /// Rules to delete, by handle. The typed change reads what the kernel
+    /// has from the snapshot ([`NftRule::from_kernel`]).
     #[cfg_attr(feature = "serde", serde(skip))]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     pub(crate) rules_to_delete: Vec<RuleDelete>,
@@ -2310,7 +2294,6 @@ impl NftablesConfig {
                                 from: RuleHandle(kr.handle),
                                 placement: RulePlacement::Append,
                                 rule: (*rule).clone(),
-                                current: kr.nft_syntax_stateless(),
                                 reason: MoveReason::ChainRecreated,
                                 seq,
                             }),
@@ -2364,19 +2347,12 @@ impl NftablesConfig {
                     options.enforce_rule_order,
                 );
 
-                // What the kernel has at a handle the plan names. The planner
-                // only names the handles it was given, but a diff that cannot
-                // say what a rule was still deletes it.
-                let at = |handle: u64| kernel_rules.iter().copied().find(|kr| kr.handle == handle);
                 for handle in plan.deletes {
-                    let rule = at(handle);
                     diff.rules_to_delete.push(RuleDelete {
                         table: declared.name().to_string(),
                         family: declared.family(),
                         chain: chain_name.to_string(),
                         handle: RuleHandle(handle),
-                        key: rule.and_then(|r| r.key.clone()),
-                        current: rule.and_then(RuleInfo::nft_syntax_stateless),
                     });
                 }
                 for insert in plan.inserts {
@@ -2394,7 +2370,6 @@ impl NftablesConfig {
                             from: RuleHandle(from),
                             placement: insert.placement,
                             rule,
-                            current: at(from).and_then(RuleInfo::nft_syntax_stateless),
                             reason: insert.reason,
                             seq,
                         }),
@@ -2407,7 +2382,6 @@ impl NftablesConfig {
                         family: declared.family(),
                         chain: chain_name.to_string(),
                         handle: RuleHandle(handle),
-                        current: at(handle).and_then(RuleInfo::nft_syntax_stateless),
                         rule: declared_rules[i].clone(),
                     });
                 }
