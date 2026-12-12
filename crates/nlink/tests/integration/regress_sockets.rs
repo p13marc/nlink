@@ -38,17 +38,36 @@ async fn netlink_sockets_are_listed_with_their_port_ids_and_groups() -> nlink::R
 
     let sockets = diag.query_netlink_sockets().await?;
 
-    let by_port = |port: u32| sockets.iter().find(|s| s.portid == port);
-    let quiet = by_port(plain.socket().pid());
-    let listening = by_port(subscribed.socket().pid());
-    known_bug!(
-        969,
+    // A port id is unique within a protocol: the first socket of each
+    // protocol in a process is bound to the process id.
+    let find = |protocol: &str, port: u32| {
+        sockets.iter().find(|s| s.protocol_name() == protocol && s.portid == port)
+    };
+    let quiet = find("route", plain.socket().pid());
+    let listening = find("route", subscribed.socket().pid());
+    assert!(
         quiet.is_some_and(|s| s.groups == 0) && listening.is_some_and(|s| s.groups != 0),
         "both rtnetlink sockets are listed by port id, the subscribed one with its groups \
          (listed {} sockets with port ids {:?})",
         sockets.len(),
         sockets.iter().map(|s| s.portid).collect::<Vec<_>>()
     );
+    // The rest of the record is where the header puts it: RTNLGRP_LINK
+    // (group 1, the bitmap's lowest bit) among the groups, an inode, and
+    // the socket that asked under its own protocol.
+    assert!(
+        listening.is_some_and(|s| s.groups & 1 == 1) && quiet.is_some_and(|s| s.inode != 0),
+        "the subscribed socket is in the link group: {quiet:?} {listening:?}"
+    );
+    let own = find("sock_diag", diag.socket().pid());
+    assert!(own.is_some(), "the socket that asked is listed as a sock_diag one: {sockets:?}");
+
+    // Through the untyped query a netlink socket has no uid: its port id
+    // is not one.
+    let filter = nlink::sockdiag::SocketFilter::netlink().build();
+    let untyped = diag.query(&filter).await?;
+    assert_eq!(untyped.len(), sockets.len(), "the untyped query lists the same sockets");
+    assert!(untyped.iter().all(|s| s.uid().is_none()), "a netlink socket reports no uid");
     Ok(())
 }
 
