@@ -434,7 +434,7 @@ async fn a_replace_filter_without_a_handle_replaces_the_filter() -> nlink::Resul
 #[tokio::test]
 async fn a_filter_on_an_ingress_qdisc_is_listed_once() -> nlink::Result<()> {
     require_root!();
-    nlink::require_modules!("dummy", "sch_ingress", "cls_matchall", "act_gact");
+    nlink::require_modules!("dummy", "sch_ingress", "sch_prio", "cls_matchall", "act_gact");
     let (ns, conn) = one_dummy("rg-ingress3")?;
     tc_all(
         &ns,
@@ -456,11 +456,43 @@ async fn a_filter_on_an_ingress_qdisc_is_listed_once() -> nlink::Result<()> {
     let listed = conn.get_filters_by_index(d1).await?;
 
     assert!(!listed.is_empty(), "the filter is listed");
-    known_bug!(
-        966,
+    assert!(
         listed.len() == by_tc,
-        "the device's one filter is listed once (nlink lists {})",
-        listed.len()
+        "the device's one filter is listed once (nlink lists {}, at {:?})",
+        listed.len(),
+        listed.iter().map(|f| f.parent().to_string()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        listed[0].parent(),
+        TcHandle::CLSACT_INGRESS,
+        "with the parent the kernel reports for the ingress hook"
+    );
+    assert_eq!(conn.get_filters().await?.len(), 1, "and once in the namespace's list");
+
+    // clsact has two hooks, and a filter on each is still listed, once.
+    tc_all(
+        &ns,
+        &[
+            &["qdisc", "del", "dev", "d1", "ingress"],
+            &["qdisc", "add", "dev", "d1", "clsact"],
+            &[
+                "filter", "add", "dev", "d1", "ingress", "prio", "1", "matchall", "action", "drop",
+            ],
+            &[
+                "filter", "add", "dev", "d1", "egress", "prio", "1", "matchall", "action", "drop",
+            ],
+            &["qdisc", "add", "dev", "d1", "root", "handle", "1:", "prio"],
+            &[
+                "filter", "add", "dev", "d1", "parent", "1:", "prio", "1", "matchall", "action", "drop",
+            ],
+        ],
+    )?;
+    let mut parents: Vec<TcHandle> = conn.get_filters_by_index(d1).await?.iter().map(|f| f.parent()).collect();
+    parents.sort_by_key(|p| p.as_raw());
+    assert_eq!(
+        parents,
+        [h(1, 0), TcHandle::CLSACT_INGRESS, TcHandle::CLSACT_EGRESS],
+        "one filter at the root qdisc and one at each clsact hook"
     );
     Ok(())
 }

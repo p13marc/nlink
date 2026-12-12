@@ -3049,41 +3049,66 @@ impl Connection<Route> {
     /// Sweeps the root qdisc **and** the ingress/clsact hooks — a
     /// parent-less filter dump only sees the root qdisc, which is why
     /// `list_bpf_programs` (clsact) and the `RateLimiter` ingress
-    /// reconcile (ingress) both read back nothing (#286).
+    /// reconcile (ingress) both read back nothing (#286). Each filter is
+    /// listed once (#966); the kernel reports one on a classic `ingress`
+    /// qdisc with the parent [`TcHandle::CLSACT_INGRESS`], as it does one
+    /// on clsact's ingress hook.
+    ///
+    /// Filters attached to a class, or to a qdisc under one, are not in
+    /// this sweep: ask for them with
+    /// [`get_filters_by_parent_index`](Self::get_filters_by_parent_index).
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_filters_by_index"))]
     pub async fn get_filters_by_index(&self, ifindex: u32) -> Result<Vec<TcMessage>> {
         self.dump_filters_everywhere(ifindex).await
     }
 
-    /// Every parent a filter can hang off on one interface.
+    /// The filters at the root qdisc and at the ingress and egress hooks
+    /// of one interface.
     ///
-    /// `None` is the root qdisc; the three hook handles cover classic
-    /// `ingress` and both clsact hooks. `clsact_find` rejects a parent
-    /// whose minor is neither `TC_H_MIN_INGRESS` nor `TC_H_MIN_EGRESS`,
-    /// so the two hooks have to be asked for separately.
-    const FILTER_DUMP_PARENTS: [Option<TcHandle>; 4] = [
-        None,
-        Some(TcHandle::INGRESS),
-        Some(TcHandle::CLSACT_INGRESS),
-        Some(TcHandle::CLSACT_EGRESS),
-    ];
-
+    /// A dump with no parent walks the root qdisc alone, so each hook is
+    /// asked for by its handle. Which handles depends on the qdisc there,
+    /// and the two kinds answer differently:
+    ///
+    /// - a classic `ingress` qdisc has one block and returns it for *any*
+    ///   minor (`ingress_find`), so it is asked once, as `ffff:fff1`;
+    /// - `clsact` has two, answers only for `ffff:fff2` and `ffff:fff3`
+    ///   (`clsact_find`), and returns an empty dump for anything else.
+    ///
+    /// So `ffff:fff1` is asked first, and the clsact hooks only if it had
+    /// nothing: with an `ingress` qdisc they are the same block again, and
+    /// every filter on it used to be listed three times (#966). (If its
+    /// block is empty, so are the other two answers.) The kernel reports
+    /// such a filter's parent as `ffff:fff2` whichever minor was asked.
     async fn dump_filters_everywhere(&self, ifindex: u32) -> Result<Vec<TcMessage>> {
-        let mut out = Vec::new();
-        for parent in Self::FILTER_DUMP_PARENTS {
-            match self
-                .dump_tc_for_index(NlMsgType::RTM_GETTFILTER, ifindex, parent)
-                .await
-            {
-                Ok(filters) => out.extend(filters),
-                // No qdisc at that hook: the kernel answers EINVAL
-                // ("Parent Qdisc doesn't exists"), which for a sweep
-                // just means there is nothing there.
-                Err(e) if e.is_invalid_argument() || e.is_not_found() => {}
-                Err(e) => return Err(e),
-            }
+        let mut out = self.dump_filters_if_there(ifindex, None).await?;
+        let ingress = self.dump_filters_if_there(ifindex, Some(TcHandle::INGRESS)).await?;
+        if !ingress.is_empty() {
+            out.extend(ingress);
+            return Ok(out);
+        }
+        for parent in [TcHandle::CLSACT_INGRESS, TcHandle::CLSACT_EGRESS] {
+            out.extend(self.dump_filters_if_there(ifindex, Some(parent)).await?);
         }
         Ok(out)
+    }
+
+    /// One parent's filters, or none where there is no qdisc to ask.
+    async fn dump_filters_if_there(
+        &self,
+        ifindex: u32,
+        parent: Option<TcHandle>,
+    ) -> Result<Vec<TcMessage>> {
+        match self
+            .dump_tc_for_index(NlMsgType::RTM_GETTFILTER, ifindex, parent)
+            .await
+        {
+            Ok(filters) => Ok(filters),
+            // No qdisc at that hook: the kernel answers EINVAL
+            // ("Parent Qdisc doesn't exists"), which for a sweep
+            // just means there is nothing there.
+            Err(e) if e.is_invalid_argument() || e.is_not_found() => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Stream a qdisc dump frame-by-frame.
