@@ -161,13 +161,31 @@ impl IpProtocol {
     }
 }
 
+// `enum tcp_conntrack` (`linux/netfilter/nf_conntrack_tcp.h`), named as
+// the header names them, so the UAPI audit checks them. The header
+// defines `TCP_CONNTRACK_SYN_SENT2` as `TCP_CONNTRACK_LISTEN`: one value,
+// the state has been SYN_SENT2 since 2.6.31.
+const TCP_CONNTRACK_NONE: u8 = 0;
+const TCP_CONNTRACK_SYN_SENT: u8 = 1;
+const TCP_CONNTRACK_SYN_RECV: u8 = 2;
+const TCP_CONNTRACK_ESTABLISHED: u8 = 3;
+const TCP_CONNTRACK_FIN_WAIT: u8 = 4;
+const TCP_CONNTRACK_CLOSE_WAIT: u8 = 5;
+const TCP_CONNTRACK_LAST_ACK: u8 = 6;
+const TCP_CONNTRACK_TIME_WAIT: u8 = 7;
+const TCP_CONNTRACK_CLOSE: u8 = 8;
+const TCP_CONNTRACK_LISTEN: u8 = 9;
+const TCP_CONNTRACK_MAX: u8 = 10;
+const TCP_CONNTRACK_IGNORE: u8 = 11;
+const TCP_CONNTRACK_RETRANS: u8 = 12;
+const TCP_CONNTRACK_UNACK: u8 = 13;
+
 /// TCP connection tracking state: `enum tcp_conntrack`
 /// (`linux/netfilter/nf_conntrack_tcp.h`), what `CTA_PROTOINFO_TCP_STATE`
 /// carries.
 ///
-/// The numbers are the header's, and `scripts/audit-uapi-constants.sh`
-/// checks them. Until 0.34 the enum had both `Listen` and `SynSent2`, at
-/// 9 and 10, and everything after them one too high: the header defines
+/// Until 0.34 the enum had both `Listen` and `SynSent2`, at 9 and 10, and
+/// everything after them one too high: the header defines
 /// `TCP_CONNTRACK_SYN_SENT2` *as* `TCP_CONNTRACK_LISTEN`, 9. So an entry
 /// created in `SynSent2` was refused (`ERANGE`), one the kernel reported
 /// in it read back as `Listen`, and `Ignore`, `Retrans` and `Unack` were
@@ -175,47 +193,46 @@ impl IpProtocol {
 /// such state since 2.6.31.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-#[repr(u8)]
 pub enum TcpConntrackState {
-    None = 0,
-    SynSent = 1,
-    SynRecv = 2,
-    Established = 3,
-    FinWait = 4,
-    CloseWait = 5,
-    LastAck = 6,
-    TimeWait = 7,
-    Close = 8,
+    None,
+    SynSent,
+    SynRecv,
+    Established,
+    FinWait,
+    CloseWait,
+    LastAck,
+    TimeWait,
+    Close,
     /// A SYN seen in the reply direction of a connection still in
     /// `SynSent`: a simultaneous open.
-    SynSent2 = 9,
+    SynSent2,
     /// `TCP_CONNTRACK_MAX`: the number of states, not one of them.
-    Max = 10,
+    Max,
     /// The three below index the kernel's timeout table; a connection is
     /// never in one.
-    Ignore = 11,
-    Retrans = 12,
-    Unack = 13,
+    Ignore,
+    Retrans,
+    Unack,
     Unknown(u8),
 }
 
 impl TcpConntrackState {
     fn from_u8(val: u8) -> Self {
         match val {
-            0 => Self::None,
-            1 => Self::SynSent,
-            2 => Self::SynRecv,
-            3 => Self::Established,
-            4 => Self::FinWait,
-            5 => Self::CloseWait,
-            6 => Self::LastAck,
-            7 => Self::TimeWait,
-            8 => Self::Close,
-            9 => Self::SynSent2,
-            10 => Self::Max,
-            11 => Self::Ignore,
-            12 => Self::Retrans,
-            13 => Self::Unack,
+            TCP_CONNTRACK_NONE => Self::None,
+            TCP_CONNTRACK_SYN_SENT => Self::SynSent,
+            TCP_CONNTRACK_SYN_RECV => Self::SynRecv,
+            TCP_CONNTRACK_ESTABLISHED => Self::Established,
+            TCP_CONNTRACK_FIN_WAIT => Self::FinWait,
+            TCP_CONNTRACK_CLOSE_WAIT => Self::CloseWait,
+            TCP_CONNTRACK_LAST_ACK => Self::LastAck,
+            TCP_CONNTRACK_TIME_WAIT => Self::TimeWait,
+            TCP_CONNTRACK_CLOSE => Self::Close,
+            TCP_CONNTRACK_LISTEN => Self::SynSent2,
+            TCP_CONNTRACK_MAX => Self::Max,
+            TCP_CONNTRACK_IGNORE => Self::Ignore,
+            TCP_CONNTRACK_RETRANS => Self::Retrans,
+            TCP_CONNTRACK_UNACK => Self::Unack,
             other => Self::Unknown(other),
         }
     }
@@ -394,20 +411,20 @@ impl TcpConntrackState {
     /// `CTA_PROTOINFO_TCP_STATE`.
     fn to_u8(self) -> u8 {
         match self {
-            Self::None => 0,
-            Self::SynSent => 1,
-            Self::SynRecv => 2,
-            Self::Established => 3,
-            Self::FinWait => 4,
-            Self::CloseWait => 5,
-            Self::LastAck => 6,
-            Self::TimeWait => 7,
-            Self::Close => 8,
-            Self::SynSent2 => 9,
-            Self::Max => 10,
-            Self::Ignore => 11,
-            Self::Retrans => 12,
-            Self::Unack => 13,
+            Self::None => TCP_CONNTRACK_NONE,
+            Self::SynSent => TCP_CONNTRACK_SYN_SENT,
+            Self::SynRecv => TCP_CONNTRACK_SYN_RECV,
+            Self::Established => TCP_CONNTRACK_ESTABLISHED,
+            Self::FinWait => TCP_CONNTRACK_FIN_WAIT,
+            Self::CloseWait => TCP_CONNTRACK_CLOSE_WAIT,
+            Self::LastAck => TCP_CONNTRACK_LAST_ACK,
+            Self::TimeWait => TCP_CONNTRACK_TIME_WAIT,
+            Self::Close => TCP_CONNTRACK_CLOSE,
+            Self::SynSent2 => TCP_CONNTRACK_LISTEN,
+            Self::Max => TCP_CONNTRACK_MAX,
+            Self::Ignore => TCP_CONNTRACK_IGNORE,
+            Self::Retrans => TCP_CONNTRACK_RETRANS,
+            Self::Unack => TCP_CONNTRACK_UNACK,
             Self::Unknown(v) => v,
         }
     }
@@ -2565,6 +2582,27 @@ mod tests {
                 "{proto:?}"
             );
         }
+    }
+
+    /// #973: a state goes out as the header's number and reads back as
+    /// itself; 9 is `SynSent2`, and nothing known is past 13.
+    #[test]
+    fn tcp_states_have_the_headers_numbers() {
+        use TcpConntrackState as S;
+        for (state, number) in [
+            (S::None, 0u8),
+            (S::Established, 3),
+            (S::Close, 8),
+            (S::SynSent2, 9),
+            (S::Max, 10),
+            (S::Ignore, 11),
+            (S::Retrans, 12),
+            (S::Unack, 13),
+        ] {
+            assert_eq!(state.to_u8(), number, "{state:?}");
+            assert_eq!(S::from_u8(number), state);
+        }
+        assert_eq!(S::from_u8(14), S::Unknown(14));
     }
 
     /// The reply to an ICMP query has the reply's type; ports and

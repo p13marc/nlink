@@ -141,35 +141,51 @@ impl Protocol {
     }
 }
 
+// `enum tcp_fastopen_client_fail` (`linux/tcp.h`), named as the header
+// names them, so the UAPI audit checks them.
+const TFO_STATUS_UNSPEC: u8 = 0;
+const TFO_COOKIE_UNAVAILABLE: u8 = 1;
+const TFO_DATA_NOT_ACKED: u8 = 2;
+const TFO_SYN_RETRANSMITTED: u8 = 3;
+
 /// Why a client's TCP fast open did not happen: `enum
 /// tcp_fastopen_client_fail` (`linux/tcp.h`), what
 /// [`TcpInfo::fastopen_client_fail`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[non_exhaustive]
-#[repr(u8)]
 pub enum TcpFastopenClientFail {
     /// Nothing recorded: the socket did not ask for fast open, or it
     /// worked.
     #[default]
-    StatusUnspec = 0,
+    StatusUnspec,
     /// The client had no cookie for this server, so the SYN carried a
     /// cookie request and no data.
-    CookieUnavailable = 1,
+    CookieUnavailable,
     /// The SYN-ACK did not acknowledge the data the SYN carried.
-    DataNotAcked = 2,
+    DataNotAcked,
     /// The SYN was retransmitted, and the SYN-ACK to that did not
     /// acknowledge the data.
-    SynRetransmitted = 3,
+    SynRetransmitted,
 }
 
 impl TcpFastopenClientFail {
     /// From the two bits `tcp_info` gives it.
     pub(crate) fn from_bits(bits: u8) -> Self {
         match bits & 0x03 {
-            1 => Self::CookieUnavailable,
-            2 => Self::DataNotAcked,
-            3 => Self::SynRetransmitted,
+            TFO_COOKIE_UNAVAILABLE => Self::CookieUnavailable,
+            TFO_DATA_NOT_ACKED => Self::DataNotAcked,
+            TFO_SYN_RETRANSMITTED => Self::SynRetransmitted,
             _ => Self::StatusUnspec,
+        }
+    }
+
+    /// The kernel's number.
+    pub fn number(&self) -> u8 {
+        match self {
+            Self::StatusUnspec => TFO_STATUS_UNSPEC,
+            Self::CookieUnavailable => TFO_COOKIE_UNAVAILABLE,
+            Self::DataNotAcked => TFO_DATA_NOT_ACKED,
+            Self::SynRetransmitted => TFO_SYN_RETRANSMITTED,
         }
     }
 }
