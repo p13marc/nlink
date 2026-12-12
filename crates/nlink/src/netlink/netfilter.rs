@@ -104,6 +104,12 @@ const CTA_PROTO_DST_PORT: u16 = 3;
 const CTA_PROTO_ICMP_ID: u16 = 4;
 const CTA_PROTO_ICMP_TYPE: u16 = 5;
 const CTA_PROTO_ICMP_CODE: u16 = 6;
+// An ICMPv6 tuple has attributes of its own. The ICMPv4 ones were used for
+// both, so the kernel refused an ICMPv6 entry (`EINVAL`) and one it
+// reported read back with no type, code or id (#972).
+const CTA_PROTO_ICMPV6_ID: u16 = 7;
+const CTA_PROTO_ICMPV6_TYPE: u16 = 8;
+const CTA_PROTO_ICMPV6_CODE: u16 = 9;
 
 // Protoinfo attributes
 const CTA_PROTOINFO_TCP: u16 = 1;
@@ -1102,14 +1108,20 @@ fn append_tuple(b: &mut MessageBuilder, attr_type: u16, proto: IpProtocol, tuple
     if let Some(port) = tuple.dst_port {
         b.append_attr_u16_be(CTA_PROTO_DST_PORT, port);
     }
+    // The kernel reads the id, type and code of the tuple's own protocol
+    // (`icmp_nlattr_to_tuple`, `icmpv6_nlattr_to_tuple`).
+    let (id_attr, type_attr, code_attr) = match proto {
+        IpProtocol::Icmpv6 => (CTA_PROTO_ICMPV6_ID, CTA_PROTO_ICMPV6_TYPE, CTA_PROTO_ICMPV6_CODE),
+        _ => (CTA_PROTO_ICMP_ID, CTA_PROTO_ICMP_TYPE, CTA_PROTO_ICMP_CODE),
+    };
     if let Some(id) = tuple.icmp_id {
-        b.append_attr_u16_be(CTA_PROTO_ICMP_ID, id);
+        b.append_attr_u16_be(id_attr, id);
     }
     if let Some(t) = tuple.icmp_type {
-        b.append_attr_u8(CTA_PROTO_ICMP_TYPE, t);
+        b.append_attr_u8(type_attr, t);
     }
     if let Some(c) = tuple.icmp_code {
-        b.append_attr_u8(CTA_PROTO_ICMP_CODE, c);
+        b.append_attr_u8(code_attr, c);
     }
     b.nest_end(p);
 
@@ -1784,13 +1796,14 @@ fn parse_tuple_proto(data: &[u8], tuple: &mut ConntrackTuple) -> IpProtocol {
                 CTA_PROTO_DST_PORT if attr_data.len() >= 2 => {
                     tuple.dst_port = Some(u16::from_be_bytes([attr_data[0], attr_data[1]]));
                 }
-                CTA_PROTO_ICMP_ID if attr_data.len() >= 2 => {
+                // Either family's: a tuple carries the ones of its protocol.
+                CTA_PROTO_ICMP_ID | CTA_PROTO_ICMPV6_ID if attr_data.len() >= 2 => {
                     tuple.icmp_id = Some(u16::from_be_bytes([attr_data[0], attr_data[1]]));
                 }
-                CTA_PROTO_ICMP_TYPE if !attr_data.is_empty() => {
+                CTA_PROTO_ICMP_TYPE | CTA_PROTO_ICMPV6_TYPE if !attr_data.is_empty() => {
                     tuple.icmp_type = Some(attr_data[0]);
                 }
-                CTA_PROTO_ICMP_CODE if !attr_data.is_empty() => {
+                CTA_PROTO_ICMP_CODE | CTA_PROTO_ICMPV6_CODE if !attr_data.is_empty() => {
                     tuple.icmp_code = Some(attr_data[0]);
                 }
                 _ => {}
@@ -2439,6 +2452,47 @@ mod tests {
         );
         b.append_attr_u32_be(CTA_ID, 0xdead_beef);
         b.finish()
+    }
+
+    /// #972: an ICMPv6 tuple is written with `CTA_PROTO_ICMPV6_*` (7, 8,
+    /// 9) and an ICMPv4 one with `CTA_PROTO_ICMP_*` (4, 5, 6); both read
+    /// back with their type, code and id.
+    #[test]
+    fn an_icmp_tuple_uses_its_protocols_attributes() {
+        let v6 = ConntrackTuple::v6("fd00::1".parse().unwrap(), "fd00::2".parse().unwrap()).icmp(128, 0, 7);
+        let v4 = ConntrackTuple::v4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)).icmp(8, 0, 7);
+        for (proto, tuple, family, ids) in [
+            (IpProtocol::Icmpv6, &v6, libc::AF_INET6, [7u16, 8, 9]),
+            (IpProtocol::Icmp, &v4, libc::AF_INET, [4, 5, 6]),
+        ] {
+            let mut b = MessageBuilder::new(ctnl_msg_type(IPCTNL_MSG_CT_NEW), 0);
+            append_nfgenmsg(&mut b, family as u8);
+            append_tuple(&mut b, CTA_TUPLE_ORIG, proto, tuple);
+            let frame = b.finish();
+
+            // nlmsghdr, nfgenmsg, then CTA_TUPLE_ORIG { CTA_TUPLE_IP,
+            // CTA_TUPLE_PROTO { NUM, then the three } }.
+            let mut outer = &frame[16 + 4..];
+            let (_, mut nested) = parse_nla(&mut outer).expect("CTA_TUPLE_ORIG");
+            let (_, _ip) = parse_nla(&mut nested).expect("CTA_TUPLE_IP");
+            let (_, mut l4) = parse_nla(&mut nested).expect("CTA_TUPLE_PROTO");
+            let mut sent = Vec::new();
+            while let Some((kind, _)) = parse_nla(&mut l4) {
+                sent.push(kind & 0x7fff);
+            }
+            assert_eq!(sent, [CTA_PROTO_NUM, ids[0], ids[1], ids[2]], "{proto:?}");
+
+            let events = <Netfilter as crate::netlink::stream::EventSource>::parse_events(&frame);
+            let ConntrackEvent::New(entry) = &events[0] else {
+                panic!("a new-entry event: {events:?}");
+            };
+            assert_eq!(entry.proto, proto);
+            assert_eq!(
+                (entry.orig.icmp_type, entry.orig.icmp_code, entry.orig.icmp_id),
+                (tuple.icmp_type, tuple.icmp_code, Some(7)),
+                "{proto:?}"
+            );
+        }
     }
 
     #[test]

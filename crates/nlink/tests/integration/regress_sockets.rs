@@ -344,8 +344,23 @@ fn tcp4_entry(sport: u16) -> ConntrackBuilder {
         .timeout(Duration::from_secs(120))
 }
 
-/// #972: an ICMPv6 conntrack entry installs with its type, code and id.
-/// The tuple was written with the ICMPv4 attribute ids.
+/// A confirmed ICMPv6 echo entry, `fd00::1` to `fd00::2`, with this id.
+fn icmp6_entry(id: u16) -> ConntrackBuilder {
+    let (a, b): (Ipv6Addr, Ipv6Addr) = (
+        "fd00::1".parse().expect("an address"),
+        "fd00::2".parse().expect("an address"),
+    );
+    ConntrackBuilder::new_v6(IpProtocol::Icmpv6)
+        .orig(ConntrackTuple::v6(a, b).icmp(128, 0, id))
+        .status(ConntrackStatus::CONFIRMED)
+        .timeout(Duration::from_secs(120))
+}
+
+/// #972: an ICMPv6 conntrack entry installs with its type, code and id,
+/// reads back with them, and is deleted by them. The tuple was written
+/// with the ICMPv4 attribute ids, which the kernel refuses for ICMPv6, and
+/// the parser read only those, so an ICMPv6 entry the kernel reported had
+/// no type, code or id for a delete to name.
 #[tokio::test]
 async fn an_icmpv6_conntrack_entry_installs_with_its_type_code_and_id() -> nlink::Result<()> {
     require_root!();
@@ -353,30 +368,39 @@ async fn an_icmpv6_conntrack_entry_installs_with_its_type_code_and_id() -> nlink
     let ns = TestNamespace::new("rg-cticmp6")?;
     let nf: Connection<Netfilter> = Connection::new_in(ns.name())?;
     nf.add_conntrack(udp6_entry()).await?;
-    let (a, b): (Ipv6Addr, Ipv6Addr) = (
-        "fd00::1".parse().expect("an address"),
-        "fd00::2".parse().expect("an address"),
-    );
 
-    let added = nf
-        .add_conntrack(
-            ConntrackBuilder::new_v6(IpProtocol::Icmpv6)
-                .orig(ConntrackTuple::v6(a, b).icmp(128, 0, 7))
-                .status(ConntrackStatus::CONFIRMED)
-                .timeout(Duration::from_secs(120)),
-        )
-        .await;
+    let added = nf.add_conntrack(icmp6_entry(7)).await;
 
     let listed = conntrack_list(&ns, "ipv6");
     assert!(
         listed.contains("sport=1000 dport=2000"),
         "the IPv6 UDP entry is listed: {listed}"
     );
-    known_bug!(
-        972,
+    assert!(
         added.is_ok() && listed.contains("type=128 code=0 id=7"),
         "an ICMPv6 echo entry installs and conntrack lists its type, code and id (got {})",
         said(&added)
+    );
+
+    // A second echo between the same addresses, which must survive the
+    // delete of the first: only the id tells them apart.
+    nf.add_conntrack(icmp6_entry(8)).await?;
+    let entries = nf.get_conntrack_v6().await?;
+    let echo = |id: u16| {
+        entries.iter().find(|e| {
+            e.proto == IpProtocol::Icmpv6
+                && (e.orig.icmp_type, e.orig.icmp_code, e.orig.icmp_id) == (Some(128), Some(0), Some(id))
+        })
+    };
+    let first = echo(7).unwrap_or_else(|| panic!("the entry reads back with its type, code and id: {entries:?}"));
+    assert!(echo(8).is_some(), "and so does the second: {entries:?}");
+
+    nf.del_conntrack_entry(first).await?;
+    let listed = conntrack_list(&ns, "ipv6");
+    assert!(!listed.contains("id=7"), "the first echo entry is deleted: {listed}");
+    assert!(
+        listed.contains("id=8") && listed.contains("sport=1000 dport=2000"),
+        "the second echo entry and the UDP entry are not what the delete named: {listed}"
     );
     Ok(())
 }
