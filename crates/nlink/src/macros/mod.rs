@@ -1142,6 +1142,36 @@ mod tests {
         caps: TestCapabilities,
     }
 
+    /// #948: an optional flags field. The derive emitted `*v.bits()` and
+    /// assigned the raw integer to the field, so it did not compile.
+    #[derive(GenlMessageDerive, Debug, Clone, PartialEq, Eq)]
+    #[genl_message(cmd = 16u8)]
+    struct DerivedOptionalBitflagsField {
+        #[genl_attr(1u16)]
+        id: u32,
+        #[genl_attr(2u16, bitflags = "u32")]
+        caps: Option<TestCapabilities>,
+    }
+
+    #[test]
+    fn derived_optional_bitflags_field_round_trips() {
+        for caps in [
+            None,
+            Some(TestCapabilities::empty()),
+            Some(TestCapabilities::READ | TestCapabilities::EXECUTE),
+            // Bits this binary does not name are kept.
+            Some(TestCapabilities::from_bits_retain(0x8000_0001)),
+        ] {
+            let original = DerivedOptionalBitflagsField { id: 11, caps };
+            let mut builder = MessageBuilder::new(0, 0);
+            let body_start = builder.len();
+            original.to_bytes(&mut builder).expect("emit");
+            let parsed = DerivedOptionalBitflagsField::from_bytes(&builder.as_bytes()[body_start..])
+                .expect("parse");
+            assert_eq!(parsed, original);
+        }
+    }
+
     #[test]
     fn derived_bitflags_field_round_trips_combined_bits() {
         let original = DerivedBitflagsField {

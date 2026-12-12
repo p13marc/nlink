@@ -425,3 +425,37 @@ async fn nflog_delivers_on_a_dispatcher_connection() -> nlink::Result<()> {
     nflog.bind_group(7, 0xffff).await?;
     Ok(())
 }
+
+/// #948: a dispatcher connection starts its driver on the runtime of its
+/// first request. When that runtime is gone and the connection is used
+/// from the one it was made on, the driver is started again: the request
+/// used to wait out the operation timeout for an answer nobody read.
+/// Needs no privilege.
+#[test]
+fn a_dispatcher_connection_outlives_the_runtime_of_its_first_request() {
+    let home = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let conn = {
+        let _in_home = home.enter();
+        nlink::Connection::<nlink::Route>::new().expect("connection").with_dispatcher()
+    };
+
+    // A short-lived runtime makes the first request, and is dropped.
+    let first = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let links = first.block_on(conn.get_links()).expect("a link dump");
+    assert!(!links.is_empty());
+    drop(first);
+
+    let answer = home.block_on(async { tokio::time::timeout(Duration::from_secs(5), conn.get_links()).await });
+    let links = answer
+        .expect("the request answers instead of waiting for a driver that is gone")
+        .expect("and lists the links");
+    assert!(!links.is_empty());
+    drop(conn);
+}
