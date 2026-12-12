@@ -1189,7 +1189,11 @@ fn append_tuple(b: &mut MessageBuilder, attr_type: u16, proto: IpProtocol, tuple
     // The kernel reads the id, type and code of the tuple's own protocol
     // (`icmp_nlattr_to_tuple`, `icmpv6_nlattr_to_tuple`).
     let (id_attr, type_attr, code_attr) = match proto {
-        IpProtocol::Icmpv6 => (CTA_PROTO_ICMPV6_ID, CTA_PROTO_ICMPV6_TYPE, CTA_PROTO_ICMPV6_CODE),
+        IpProtocol::Icmpv6 => (
+            CTA_PROTO_ICMPV6_ID,
+            CTA_PROTO_ICMPV6_TYPE,
+            CTA_PROTO_ICMPV6_CODE,
+        ),
         _ => (CTA_PROTO_ICMP_ID, CTA_PROTO_ICMP_TYPE, CTA_PROTO_ICMP_CODE),
     };
     if let Some(id) = tuple.icmp_id {
@@ -2548,8 +2552,10 @@ mod tests {
     /// back with their type, code and id.
     #[test]
     fn an_icmp_tuple_uses_its_protocols_attributes() {
-        let v6 = ConntrackTuple::v6("fd00::1".parse().unwrap(), "fd00::2".parse().unwrap()).icmp(128, 0, 7);
-        let v4 = ConntrackTuple::v4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)).icmp(8, 0, 7);
+        let v6 = ConntrackTuple::v6("fd00::1".parse().unwrap(), "fd00::2".parse().unwrap())
+            .icmp(128, 0, 7);
+        let v4 = ConntrackTuple::v4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2))
+            .icmp(8, 0, 7);
         for (proto, tuple, family, ids) in [
             (IpProtocol::Icmpv6, &v6, libc::AF_INET6, [7u16, 8, 9]),
             (IpProtocol::Icmp, &v4, libc::AF_INET, [4, 5, 6]),
@@ -2577,7 +2583,11 @@ mod tests {
             };
             assert_eq!(entry.proto, proto);
             assert_eq!(
-                (entry.orig.icmp_type, entry.orig.icmp_code, entry.orig.icmp_id),
+                (
+                    entry.orig.icmp_type,
+                    entry.orig.icmp_code,
+                    entry.orig.icmp_id
+                ),
                 (tuple.icmp_type, tuple.icmp_code, Some(7)),
                 "{proto:?}"
             );
@@ -2621,13 +2631,23 @@ mod tests {
             (IpProtocol::Icmpv6, 1, 1),
         ] {
             let there = v4.clone().icmp(request, 0, 7).reply(proto);
-            assert_eq!((there.icmp_type, there.icmp_code, there.icmp_id), (Some(reply), Some(0), Some(7)));
+            assert_eq!(
+                (there.icmp_type, there.icmp_code, there.icmp_id),
+                (Some(reply), Some(0), Some(7))
+            );
             assert_eq!(there.src_ip, v4.dst_ip);
             // And back again.
-            assert_eq!(there.reply(proto).icmp_type, Some(request), "{proto:?} {request}");
+            assert_eq!(
+                there.reply(proto).icmp_type,
+                Some(request),
+                "{proto:?} {request}"
+            );
         }
         let udp = v4.clone().ports(1000, 2000).reply(IpProtocol::Udp);
-        assert_eq!((udp.src_port, udp.dst_port, udp.icmp_type), (Some(2000), Some(1000), None));
+        assert_eq!(
+            (udp.src_port, udp.dst_port, udp.icmp_type),
+            (Some(2000), Some(1000), None)
+        );
         // `mirror` does not know the protocol and keeps the type.
         assert_eq!(v4.icmp(8, 0, 7).mirror().icmp_type, Some(8));
     }

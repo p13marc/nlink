@@ -1903,8 +1903,12 @@ mod netlink_tests {
     fn a_netlink_socket_in_no_group_is_parsed() {
         let msg = record(0, 2_574_227, None);
         assert_eq!(msg.len(), 44);
-        let sock = parse_netlink_msg(&msg, &NetlinkFilter::default()).expect("a 44-byte record parses");
-        assert_eq!((sock.protocol, sock.portid, sock.dst_portid), (0, 2_574_227, 7));
+        let sock =
+            parse_netlink_msg(&msg, &NetlinkFilter::default()).expect("a 44-byte record parses");
+        assert_eq!(
+            (sock.protocol, sock.portid, sock.dst_portid),
+            (0, 2_574_227, 7)
+        );
         assert_eq!((sock.dst_group, sock.inode, sock.groups), (0x40, 4242, 0));
         assert_eq!(sock.cookie, 0xbbbb_0002_aaaa_0001);
     }
@@ -1915,7 +1919,10 @@ mod netlink_tests {
     fn a_subscribed_netlink_socket_is_parsed_with_its_groups() {
         let msg = record(16, 2_700_807_497, Some(0x0001_0005));
         let sock = parse_netlink_msg(&msg, &NetlinkFilter::default()).expect("the record parses");
-        assert_eq!((sock.protocol, sock.portid, sock.groups), (16, 2_700_807_497, 0x0001_0005));
+        assert_eq!(
+            (sock.protocol, sock.portid, sock.groups),
+            (16, 2_700_807_497, 0x0001_0005)
+        );
         assert_eq!(sock.protocol_name(), "generic");
 
         // The protocol filter compares the one-byte protocol.
@@ -2130,7 +2137,12 @@ mod tcp_info_tests {
             buf[7] = byte(limited, 1, fail, 2);
             let info = parse_tcp_info(&buf);
             assert_eq!((info.snd_wscale(), info.rcv_wscale()), (snd, rcv));
-            assert_eq!(info.delivery_rate_app_limited, limited == 1, "byte 7 = {:#04x}", buf[7]);
+            assert_eq!(
+                info.delivery_rate_app_limited,
+                limited == 1,
+                "byte 7 = {:#04x}",
+                buf[7]
+            );
             assert_eq!(info.fastopen_client_fail, want, "byte 7 = {:#04x}", buf[7]);
         }
         // What a 6.12 kernel reported for the client in the integration
@@ -2141,7 +2153,10 @@ mod tcp_info_tests {
             let info = parse_tcp_info(&buf);
             assert_eq!((info.snd_wscale(), info.rcv_wscale()), (0, 7));
             assert!(!info.delivery_rate_app_limited);
-            assert_eq!(info.fastopen_client_fail, TcpFastopenClientFail::CookieUnavailable);
+            assert_eq!(
+                info.fastopen_client_fail,
+                TcpFastopenClientFail::CookieUnavailable
+            );
         }
     }
 }

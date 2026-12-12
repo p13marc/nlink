@@ -904,7 +904,8 @@ impl SecurityPolicy {
     /// and [`Connection::del_sp`]: its index and direction, and its mark,
     /// interface id and type.
     pub fn key(&self) -> XfrmPolicyKey {
-        let mut key = XfrmPolicyKey::by_index(self.index, self.direction).policy_type(self.policy_type);
+        let mut key =
+            XfrmPolicyKey::by_index(self.index, self.direction).policy_type(self.policy_type);
         key.mark = self.mark.map(|m| (m.v, m.m));
         key.if_id = self.if_id;
         key
@@ -1758,7 +1759,10 @@ impl XfrmPolicyKey {
         if self.policy_type != XfrmPolicyType::Main {
             // struct xfrm_userpolicy_type { u8 type; u16 reserved1; u8
             // reserved2; }: six bytes with its padding.
-            b.append_attr(XFRMA_POLICY_TYPE, &[self.policy_type.number(), 0, 0, 0, 0, 0]);
+            b.append_attr(
+                XFRMA_POLICY_TYPE,
+                &[self.policy_type.number(), 0, 0, 0, 0, 0],
+            );
         }
     }
 }
@@ -3079,7 +3083,11 @@ mod tests {
     #[test]
     fn a_flush_request_ends_where_the_kernels_struct_does() {
         let msg = flush_sa_request(IpsecProtocol::Esp.number()).finish();
-        assert_eq!(msg.len(), 16 + 4, "nlmsghdr + NLMSG_ALIGN(sizeof(xfrm_usersa_flush))");
+        assert_eq!(
+            msg.len(),
+            16 + 4,
+            "nlmsghdr + NLMSG_ALIGN(sizeof(xfrm_usersa_flush))"
+        );
         assert_eq!(u32::from_ne_bytes(msg[0..4].try_into().unwrap()), 20);
         assert_eq!(msg[16..], [50, 0, 0, 0]);
     }
@@ -3095,8 +3103,14 @@ mod tests {
             )
             .nat_t_udp_encap(4500, dport);
             let frame = build_add_sa_frame(sa);
-            let encap = Connection::<Xfrm>::parse_sa_msg(&frame).and_then(|sa| sa.encap).expect("an encap");
-            assert_eq!((encap.encap_type, encap.encap_dport), (2, dport.to_be()), "dport {dport}");
+            let encap = Connection::<Xfrm>::parse_sa_msg(&frame)
+                .and_then(|sa| sa.encap)
+                .expect("an encap");
+            assert_eq!(
+                (encap.encap_type, encap.encap_dport),
+                (2, dport.to_be()),
+                "dport {dport}"
+            );
         }
     }
 
@@ -3486,21 +3500,31 @@ mod tests {
     /// only when it has one.
     #[test]
     fn an_sa_key_sends_its_mark() {
-        let (src, dst): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.10".parse().unwrap());
+        let (src, dst): (IpAddr, IpAddr) =
+            ("192.0.2.1".parse().unwrap(), "192.0.2.10".parse().unwrap());
         let key = XfrmSaKey::new(src, dst, 0x1234_5678, IpsecProtocol::Esp);
 
         let mut b = MessageBuilder::new(XFRM_MSG_DELSA, NLM_F_REQUEST | NLM_F_ACK);
         key.write_into(&mut b);
         let bare = attrs_after(&b.finish(), std::mem::size_of::<XfrmUsersaId>());
-        assert_eq!(bare.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [XFRMA_SRCADDR]);
+        assert_eq!(
+            bare.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            [XFRMA_SRCADDR]
+        );
 
         let mut b = MessageBuilder::new(XFRM_MSG_DELSA, NLM_F_REQUEST | NLM_F_ACK);
         key.mark(5, 0xff).write_into(&mut b);
         let frame = b.finish();
         let (id, _) = XfrmUsersaId::ref_from_prefix(&frame[16..]).unwrap();
-        assert_eq!((u32::from_be(id.spi), id.proto, id.family), (0x1234_5678, IPPROTO_ESP, 2));
+        assert_eq!(
+            (u32::from_be(id.spi), id.proto, id.family),
+            (0x1234_5678, IPPROTO_ESP, 2)
+        );
         let marked = attrs_after(&frame, std::mem::size_of::<XfrmUsersaId>());
-        assert_eq!(marked.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [XFRMA_SRCADDR, XFRMA_MARK]);
+        assert_eq!(
+            marked.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            [XFRMA_SRCADDR, XFRMA_MARK]
+        );
         let mut mark = 5u32.to_ne_bytes().to_vec();
         mark.extend_from_slice(&0xffu32.to_ne_bytes());
         assert_eq!(marked[1].1, mark);
@@ -3530,7 +3554,10 @@ mod tests {
         let (id, _) = XfrmUserpolicyId::ref_from_prefix(&frame[16..]).unwrap();
         let (index, dir, prefix) = (id.index, id.dir, id.sel.prefixlen_d);
         assert_eq!((index, dir, prefix), (0, XFRM_POLICY_OUT, 24));
-        assert!(attrs_after(&frame, header).is_empty(), "a bare key sends no attribute");
+        assert!(
+            attrs_after(&frame, header).is_empty(),
+            "a bare key sends no attribute"
+        );
 
         let key = XfrmPolicyKey::by_index(0x19, PolicyDirection::Out)
             .mark(3, 0xff)
@@ -3550,8 +3577,18 @@ mod tests {
         assert_eq!(attrs[2].1, [XFRM_POLICY_TYPE_SUB, 0, 0, 0, 0, 0]);
 
         // A builder's key is by selector, with what the builder set.
-        let built = XfrmSpBuilder::new(sel, PolicyDirection::In).mark(3, 0xff).if_id(7).key();
-        assert_eq!(frame_of(built), frame_of(XfrmPolicyKey::new(sel, PolicyDirection::In).mark(3, 0xff).if_id(7)));
+        let built = XfrmSpBuilder::new(sel, PolicyDirection::In)
+            .mark(3, 0xff)
+            .if_id(7)
+            .key();
+        assert_eq!(
+            frame_of(built),
+            frame_of(
+                XfrmPolicyKey::new(sel, PolicyDirection::In)
+                    .mark(3, 0xff)
+                    .if_id(7)
+            )
+        );
     }
 }
 

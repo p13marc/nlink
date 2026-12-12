@@ -41,7 +41,9 @@ async fn netlink_sockets_are_listed_with_their_port_ids_and_groups() -> nlink::R
     // A port id is unique within a protocol: the first socket of each
     // protocol in a process is bound to the process id.
     let find = |protocol: &str, port: u32| {
-        sockets.iter().find(|s| s.protocol_name() == protocol && s.portid == port)
+        sockets
+            .iter()
+            .find(|s| s.protocol_name() == protocol && s.portid == port)
     };
     let quiet = find("route", plain.socket().pid());
     let listening = find("route", subscribed.socket().pid());
@@ -60,14 +62,24 @@ async fn netlink_sockets_are_listed_with_their_port_ids_and_groups() -> nlink::R
         "the subscribed socket is in the link group: {quiet:?} {listening:?}"
     );
     let own = find("sock_diag", diag.socket().pid());
-    assert!(own.is_some(), "the socket that asked is listed as a sock_diag one: {sockets:?}");
+    assert!(
+        own.is_some(),
+        "the socket that asked is listed as a sock_diag one: {sockets:?}"
+    );
 
     // Through the untyped query a netlink socket has no uid: its port id
     // is not one.
     let filter = nlink::sockdiag::SocketFilter::netlink().build();
     let untyped = diag.query(&filter).await?;
-    assert_eq!(untyped.len(), sockets.len(), "the untyped query lists the same sockets");
-    assert!(untyped.iter().all(|s| s.uid().is_none()), "a netlink socket reports no uid");
+    assert_eq!(
+        untyped.len(),
+        sockets.len(),
+        "the untyped query lists the same sockets"
+    );
+    assert!(
+        untyped.iter().all(|s| s.uid().is_none()),
+        "a netlink socket reports no uid"
+    );
     Ok(())
 }
 
@@ -100,7 +112,12 @@ fn fastopen_client(port: u16) -> std::net::TcpStream {
             (&raw const one).cast(),
             size_of::<libc::c_int>() as libc::socklen_t,
         );
-        assert_eq!(rc, 0, "TCP_FASTOPEN_CONNECT: {}", std::io::Error::last_os_error());
+        assert_eq!(
+            rc,
+            0,
+            "TCP_FASTOPEN_CONNECT: {}",
+            std::io::Error::last_os_error()
+        );
         let rc = libc::connect(
             fd,
             (&raw const addr).cast(),
@@ -153,15 +170,25 @@ async fn tcp_info_reads_its_window_scales_and_app_limited_flag_as_ss_does() -> n
             )
         };
         assert_eq!(rc, 0, "SO_RCVBUF: {}", std::io::Error::last_os_error());
-        let port = listener.local_addr().expect("the listener's address").port();
+        let port = listener
+            .local_addr()
+            .expect("the listener's address")
+            .port();
         (listener, fastopen_client(port))
     });
-    let port = listener.local_addr().expect("the listener's address").port();
+    let port = listener
+        .local_addr()
+        .expect("the listener's address")
+        .port();
     let (_server, _) = listener.accept().expect("accept");
     client.set_nonblocking(true).expect("nonblocking");
 
     let diag: Connection<SockDiag> = Connection::new_in(ns.name())?;
-    let filter = SocketFilter::tcp().connected().remote_port(port).with_tcp_info().build();
+    let filter = SocketFilter::tcp()
+        .connected()
+        .remote_port(port)
+        .with_tcp_info()
+        .build();
     let dport = format!("= :{port}");
 
     // Fill the peer's window and the send buffer, until the kernel has a
@@ -194,7 +221,10 @@ async fn tcp_info_reads_its_window_scales_and_app_limited_flag_as_ss_does() -> n
         .find_map(|w| w.strip_prefix("wscale:"))
         .expect("ss prints the window scales");
     let (snd, rcv) = shown.split_once(',').expect("wscale:<snd>,<rcv>");
-    assert_ne!(snd, rcv, "the two scales differ, or the test cannot tell them apart: {ss}");
+    assert_ne!(
+        snd, rcv,
+        "the two scales differ, or the test cannot tell them apart: {ss}"
+    );
     assert_eq!(
         (info.snd_wscale().to_string(), info.rcv_wscale().to_string()),
         (snd.to_string(), rcv.to_string()),
@@ -230,7 +260,10 @@ async fn tcp_info_reads_its_window_scales_and_app_limited_flag_as_ss_does() -> n
         "sock_diag and getsockopt(TCP_INFO) report the same bytes"
     );
     if cfg!(target_endian = "little") {
-        assert_eq!(raw[7], 0x02, "not app-limited (bit 0), no cookie (1 in bits 1-2)");
+        assert_eq!(
+            raw[7], 0x02,
+            "not app-limited (bit 0), no cookie (1 in bits 1-2)"
+        );
     }
     Ok(())
 }
@@ -273,20 +306,34 @@ async fn a_fib_lookup_opens_in_a_namespace_and_reads_one_table() -> nlink::Resul
         "the main table's /16: {main:?}"
     );
     let other = fib.lookup_in_table(addr, 100).await?;
-    assert_eq!((other.table_id, other.prefix_len), (100, 24), "table 100's /24: {other:?}");
+    assert_eq!(
+        (other.table_id, other.prefix_len),
+        (100, 24),
+        "table 100's /24: {other:?}"
+    );
     let custom = fib
         .lookup_with_options(FibResultNl::for_addr_in_table(addr, 100))
         .await?;
-    assert_eq!((custom.table_id, custom.prefix_len), (100, 24), "{custom:?}");
+    assert_eq!(
+        (custom.table_id, custom.prefix_len),
+        (100, 24),
+        "{custom:?}"
+    );
 
     // The same question in a namespace with no routes has no answer.
     let nowhere: Connection<FibLookup> = Connection::new_in(empty.name())?;
     let none = nowhere.lookup(addr).await?;
-    assert!(!none.is_success(), "an empty namespace has no route: {none:?}");
+    assert!(
+        !none.is_success(),
+        "an empty namespace has no route: {none:?}"
+    );
 
     // A marked packet takes table 100, by the rule…
     let marked = ns.exec("ip", &["route", "get", "10.20.30.40", "mark", "0x100"])?;
-    assert!(marked.contains("via 10.9.0.3"), "the rule sends mark 0x100 to table 100: {marked}");
+    assert!(
+        marked.contains("via 10.9.0.3"),
+        "the rule sends mark 0x100 to table 100: {marked}"
+    );
     // …and the lookup still answers from main: the kernel does not walk
     // the rules for it.
     #[allow(deprecated)]
@@ -312,13 +359,18 @@ async fn a_veths_mdix_status_is_unknown_as_ethtool_prints_it() -> nlink::Result<
     require_root!();
     nlink::require_modules!("veth");
     let ns = TestNamespace::new("rg-mdix")?;
-    ns.connection()?.add_link(VethLink::new("ve0", "ve1")).await?;
+    ns.connection()?
+        .add_link(VethLink::new("ve0", "ve1"))
+        .await?;
     let ethtool: Connection<Ethtool> = Connection::new_in_async(ns.name()).await?;
 
     let info = ethtool.get_link_info("ve0").await?;
 
     let shown = ns.exec("ethtool", &["ve0"])?;
-    assert!(shown.contains("MDI-X: Unknown"), "ethtool reports no MDI-X status for a veth: {shown}");
+    assert!(
+        shown.contains("MDI-X: Unknown"),
+        "ethtool reports no MDI-X status for a veth: {shown}"
+    );
     assert_eq!(
         (info.tp_mdix, info.tp_mdix_ctrl),
         (Some(MdiX::Unknown), Some(MdiX::Unknown)),
@@ -361,7 +413,12 @@ fn advertised_by_ioctl(ifname: &str) -> u64 {
                 pad: [0; 16],
             };
             let rc = libc::ioctl(fd, SIOCETHTOOL, &raw mut req);
-            assert_eq!(rc, 0, "ETHTOOL_GLINKSETTINGS: {}", std::io::Error::last_os_error());
+            assert_eq!(
+                rc,
+                0,
+                "ETHTOOL_GLINKSETTINGS: {}",
+                std::io::Error::last_os_error()
+            );
         };
         // Asked with no words, the kernel answers with minus the count.
         let mut probe = vec![0u32; HEADER_WORDS];
@@ -412,7 +469,9 @@ async fn advertised_link_modes_become_the_advertised_set() -> nlink::Result<()> 
     assert_eq!(advertised(), 0, "a new tap advertises nothing");
 
     let two = ethtool
-        .set_link_modes("tap0", |m| m.advertise_modes(&["1000baseT/Full", "100baseT/Full"]))
+        .set_link_modes("tap0", |m| {
+            m.advertise_modes(&["1000baseT/Full", "100baseT/Full"])
+        })
         .await;
     assert!(
         two.is_ok() && advertised() == m1000 | m100,
@@ -421,7 +480,9 @@ async fn advertised_link_modes_become_the_advertised_set() -> nlink::Result<()> 
         advertised()
     );
 
-    ethtool.set_link_modes("tap0", |m| m.advertise("10baseT/Full")).await?;
+    ethtool
+        .set_link_modes("tap0", |m| m.advertise("10baseT/Full"))
+        .await?;
     assert_eq!(
         advertised(),
         m10,
@@ -476,13 +537,22 @@ async fn an_sa_with_a_mark_can_be_fetched_and_deleted() -> nlink::Result<()> {
     // The key the builder gives carries the mark.
     let fetched = xfrm.get_sa(marked.key()).await?;
     assert!(
-        fetched.as_ref().and_then(|sa| sa.mark).is_some_and(|m| (m.v, m.m) == (5, 0xffff_ffff)),
+        fetched
+            .as_ref()
+            .and_then(|sa| sa.mark)
+            .is_some_and(|m| (m.v, m.m) == (5, 0xffff_ffff)),
         "get_sa finds the SA that carries a mark (got {fetched:?})"
     );
     // A key without it names an unmarked SA, and there is none at this SPI.
     let bare = XfrmSaKey::new(SRC, DST, 0x200, IpsecProtocol::Esp);
-    assert!(xfrm.get_sa(bare).await?.is_none(), "no unmarked SA has SPI 0x200");
-    assert!(!xfrm.del_sa_if_exists(bare).await?, "and so none is deleted");
+    assert!(
+        xfrm.get_sa(bare).await?.is_none(),
+        "no unmarked SA has SPI 0x200"
+    );
+    assert!(
+        !xfrm.del_sa_if_exists(bare).await?,
+        "and so none is deleted"
+    );
     assert!(has_sa(&ns, 0x200), "the marked SA is still installed");
 
     let deleted = xfrm.del_sa(bare.mark(5, 0xffff_ffff)).await;
@@ -494,10 +564,20 @@ async fn an_sa_with_a_mark_can_be_fetched_and_deleted() -> nlink::Result<()> {
 
     // An SA a dump returned is deleted by the key it gives, mask included.
     let dumped = xfrm.get_security_associations().await?;
-    let third = dumped.iter().find(|sa| sa.spi == 0x300).expect("the SA at SPI 0x300 is listed");
+    let third = dumped
+        .iter()
+        .find(|sa| sa.spi == 0x300)
+        .expect("the SA at SPI 0x300 is listed");
     let key = third.key().expect("an IPv4 SA has a key");
-    assert_eq!(key, sa(0x300).mark(0x10, 0xf0).key(), "the dumped SA's key is the builder's");
-    assert!(xfrm.del_sa_if_exists(key).await?, "the SA at SPI 0x300 is deleted by its dumped key");
+    assert_eq!(
+        key,
+        sa(0x300).mark(0x10, 0xf0).key(),
+        "the dumped SA's key is the builder's"
+    );
+    assert!(
+        xfrm.del_sa_if_exists(key).await?,
+        "the SA at SPI 0x300 is deleted by its dumped key"
+    );
     assert!(
         has_sa(&ns, 0x100) && !has_sa(&ns, 0x300),
         "the unmarked SA is not what either delete named: {}",
@@ -525,7 +605,9 @@ fn policies(ns: &TestNamespace) -> Vec<String> {
 /// Whether `ip xfrm policy` lists a policy whose text has every one of
 /// `words`.
 fn has_policy(ns: &TestNamespace, words: &[&str]) -> bool {
-    policies(ns).iter().any(|p| words.iter().all(|w| p.contains(w)))
+    policies(ns)
+        .iter()
+        .any(|p| words.iter().all(|w| p.contains(w)))
 }
 
 /// A policy for every IPv4 packet in `dir`, with one ESP tunnel template.
@@ -564,7 +646,9 @@ async fn a_policy_with_an_if_id_can_be_fetched_and_deleted() -> nlink::Result<()
 
     let fetched = xfrm.get_sp(outbound.key()).await?;
     assert!(
-        fetched.as_ref().is_some_and(|p| p.if_id == Some(7) && p.direction == PolicyDirection::Out),
+        fetched
+            .as_ref()
+            .is_some_and(|p| p.if_id == Some(7) && p.direction == PolicyDirection::Out),
         "get_sp finds the policy that carries an if_id (got {fetched:?})"
     );
     // A key without the interface id names another policy, which is not
@@ -574,12 +658,24 @@ async fn a_policy_with_an_if_id_can_be_fetched_and_deleted() -> nlink::Result<()
         ..Default::default()
     };
     let bare = XfrmPolicyKey::new(sel, PolicyDirection::Out);
-    assert!(xfrm.get_sp(bare).await?.is_none(), "no outbound policy is without an if_id");
-    assert!(!xfrm.del_sp_if_exists(bare).await?, "and so none is deleted");
-    assert!(has_policy(&ns, &["dir out "]), "the outbound policy is still installed");
+    assert!(
+        xfrm.get_sp(bare).await?.is_none(),
+        "no outbound policy is without an if_id"
+    );
+    assert!(
+        !xfrm.del_sp_if_exists(bare).await?,
+        "and so none is deleted"
+    );
+    assert!(
+        has_policy(&ns, &["dir out "]),
+        "the outbound policy is still installed"
+    );
 
     let deleted = xfrm.del_sp_if_exists(bare.if_id(7)).await;
-    assert!(has_policy(&ns, &["dir in "]), "the inbound policy is not what the delete named");
+    assert!(
+        has_policy(&ns, &["dir in "]),
+        "the inbound policy is not what the delete named"
+    );
     assert!(
         matches!(deleted, Ok(true)) && !has_policy(&ns, &["dir out "]),
         "del_sp_if_exists removes the policy that carries an if_id (got {deleted:?}, still listed: {})",
@@ -598,7 +694,8 @@ async fn a_dumped_policy_is_deleted_by_its_index_mark_and_type() -> nlink::Resul
     let ns = TestNamespace::new("rg-xfrmidx")?;
     let xfrm: Connection<Xfrm> = Connection::new_in(ns.name())?;
     xfrm.add_sp(policy(PolicyDirection::In)).await?;
-    xfrm.add_sp(policy(PolicyDirection::Forward).mark(3, 0xff)).await?;
+    xfrm.add_sp(policy(PolicyDirection::Forward).mark(3, 0xff))
+        .await?;
     // The same selector and direction as the first, in the sub-policy
     // database: only the type tells them apart. nlink has no builder for
     // one, so `ip` installs it.
@@ -629,14 +726,22 @@ async fn a_dumped_policy_is_deleted_by_its_index_mark_and_type() -> nlink::Resul
     // By index alone the marked policy is not found: the kernel compares
     // the mark there too.
     let by_index = XfrmPolicyKey::by_index(forward.index, PolicyDirection::Forward);
-    assert!(xfrm.get_sp(by_index).await?.is_none(), "an index without the mark finds nothing");
+    assert!(
+        xfrm.get_sp(by_index).await?.is_none(),
+        "an index without the mark finds nothing"
+    );
     let found = xfrm.get_sp(forward.key()).await?;
     assert!(
-        found.is_some_and(|p| p.index == forward.index && p.mark.is_some_and(|m| (m.v, m.m) == (3, 0xff))),
+        found.is_some_and(
+            |p| p.index == forward.index && p.mark.is_some_and(|m| (m.v, m.m) == (3, 0xff))
+        ),
         "the dumped key finds the marked policy"
     );
     xfrm.del_sp(forward.key()).await?;
-    assert!(!has_policy(&ns, &["dir fwd "]), "the marked policy is deleted by its dumped key");
+    assert!(
+        !has_policy(&ns, &["dir fwd "]),
+        "the marked policy is deleted by its dumped key"
+    );
 
     xfrm.del_sp(sub.key()).await?;
     assert!(
@@ -644,7 +749,12 @@ async fn a_dumped_policy_is_deleted_by_its_index_mark_and_type() -> nlink::Resul
         "the sub policy is deleted and the main one with its selector is not: {:?}",
         policies(&ns)
     );
-    assert_eq!(policies(&ns).len(), 1, "one policy is left: {:?}", policies(&ns));
+    assert_eq!(
+        policies(&ns).len(),
+        1,
+        "one policy is left: {:?}",
+        policies(&ns)
+    );
     Ok(())
 }
 
@@ -673,9 +783,16 @@ async fn nat_t_encapsulation_to_a_peer_port_other_than_4500_installs() -> nlink:
     );
     // nlink reads the ports back as it sent them.
     let key = sa(0x300).key();
-    let encap = xfrm.get_sa(key).await?.and_then(|sa| sa.encap).expect("the SA has an encap");
+    let encap = xfrm
+        .get_sa(key)
+        .await?
+        .and_then(|sa| sa.encap)
+        .expect("the SA has an encap");
     assert_eq!(
-        (u16::from_be(encap.encap_sport), u16::from_be(encap.encap_dport)),
+        (
+            u16::from_be(encap.encap_sport),
+            u16::from_be(encap.encap_dport)
+        ),
         (4500, 54321)
     );
     Ok(())
@@ -755,15 +872,20 @@ async fn an_icmpv6_conntrack_entry_installs_with_its_type_code_and_id() -> nlink
     let echo = |id: u16| {
         entries.iter().find(|e| {
             e.proto == IpProtocol::Icmpv6
-                && (e.orig.icmp_type, e.orig.icmp_code, e.orig.icmp_id) == (Some(128), Some(0), Some(id))
+                && (e.orig.icmp_type, e.orig.icmp_code, e.orig.icmp_id)
+                    == (Some(128), Some(0), Some(id))
         })
     };
-    let first = echo(7).unwrap_or_else(|| panic!("the entry reads back with its type, code and id: {entries:?}"));
+    let first = echo(7)
+        .unwrap_or_else(|| panic!("the entry reads back with its type, code and id: {entries:?}"));
     assert!(echo(8).is_some(), "and so does the second: {entries:?}");
 
     nf.del_conntrack_entry(first).await?;
     let listed = conntrack_list(&ns, "ipv6");
-    assert!(!listed.contains("id=7"), "the first echo entry is deleted: {listed}");
+    assert!(
+        !listed.contains("id=7"),
+        "the first echo entry is deleted: {listed}"
+    );
     assert!(
         listed.contains("id=8") && listed.contains("sport=1000 dport=2000"),
         "the second echo entry and the UDP entry are not what the delete named: {listed}"
@@ -786,7 +908,10 @@ async fn a_mirrored_icmp_reply_tuple_has_the_replys_type() -> nlink::Result<()> 
     nf.add_conntrack(icmp6_entry(7)).await?;
     nf.add_conntrack(
         ConntrackBuilder::new_v4(IpProtocol::Icmp)
-            .orig(ConntrackTuple::v4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)).icmp(8, 0, 9))
+            .orig(
+                ConntrackTuple::v4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2))
+                    .icmp(8, 0, 9),
+            )
             .status(ConntrackStatus::CONFIRMED)
             .timeout(Duration::from_secs(120)),
     )
@@ -809,11 +934,23 @@ async fn a_mirrored_icmp_reply_tuple_has_the_replys_type() -> nlink::Result<()> 
 
     // And it reads back so, which is what a delete by entry sends.
     let entries = nf.get_conntrack_v6().await?;
-    let echo = entries.iter().find(|e| e.proto == IpProtocol::Icmpv6).expect("the ICMPv6 entry");
-    assert_eq!((echo.orig.icmp_type, echo.reply.icmp_type), (Some(128), Some(129)));
+    let echo = entries
+        .iter()
+        .find(|e| e.proto == IpProtocol::Icmpv6)
+        .expect("the ICMPv6 entry");
+    assert_eq!(
+        (echo.orig.icmp_type, echo.reply.icmp_type),
+        (Some(128), Some(129))
+    );
     nf.del_conntrack_entry(echo).await?;
-    assert!(!conntrack_list(&ns, "ipv6").contains("id=7"), "the entry is deleted");
-    assert!(conntrack_list(&ns, "ipv4").contains("id=9"), "the IPv4 one is not");
+    assert!(
+        !conntrack_list(&ns, "ipv6").contains("id=7"),
+        "the entry is deleted"
+    );
+    assert!(
+        conntrack_list(&ns, "ipv4").contains("id=9"),
+        "the IPv4 one is not"
+    );
     Ok(())
 }
 
