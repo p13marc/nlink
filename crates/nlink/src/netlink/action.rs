@@ -5067,11 +5067,12 @@ struct PeditKey {
     htype: u16,
     /// Command (SET or ADD).
     cmd: u16,
-    /// Mask of bits to modify.
+    /// The bits of the word the edit keeps (the kernel's `tc_pedit_key`
+    /// mask): 0 writes the whole word.
     mask: u32,
-    /// Value to set.
+    /// Value to set, in the bits the mask clears.
     val: u32,
-    /// Offset within the header.
+    /// Offset within the header, a multiple of 4.
     off: u32,
 }
 
@@ -5196,21 +5197,25 @@ impl PeditAction {
 
     /// Set Ethernet source MAC address.
     pub fn set_eth_src(mut self, mac: [u8; 6]) -> Self {
-        // First 4 bytes of MAC
+        // The address starts at byte 6, in the middle of a word, and the
+        // kernel takes keys on 32-bit boundaries only. So, as tc's
+        // `pack_mac`: its first two bytes are the low half of the word at
+        // 4 (the high half is the end of the destination address), and
+        // its last four the word at 8. Keys at 6 and 10 were refused:
+        // "Offsets must be on 32bit boundaries" (#962).
+        self.keys.push(PeditKey {
+            htype: pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_ETH,
+            cmd: pedit::TCA_PEDIT_KEY_EX_CMD_SET,
+            mask: 0xffff_0000,
+            val: ((mac[0] as u32) << 8) | (mac[1] as u32),
+            off: 4,
+        });
         self.keys.push(PeditKey {
             htype: pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_ETH,
             cmd: pedit::TCA_PEDIT_KEY_EX_CMD_SET,
             mask: 0,
-            val: u32::from_be_bytes([mac[0], mac[1], mac[2], mac[3]]),
-            off: 6, // Src MAC starts at offset 6
-        });
-        // Last 2 bytes of MAC
-        self.keys.push(PeditKey {
-            htype: pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_ETH,
-            cmd: pedit::TCA_PEDIT_KEY_EX_CMD_SET,
-            mask: 0x0000_ffff,
-            val: ((mac[4] as u32) << 24) | ((mac[5] as u32) << 16),
-            off: 10,
+            val: u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]),
+            off: 8,
         });
         self
     }
@@ -5236,7 +5241,16 @@ impl PeditAction {
         self
     }
 
-    /// Add a raw edit at a specific offset.
+    /// Add a raw edit of the 32-bit word at `off`: the kernel's own key.
+    ///
+    /// `off` is a multiple of 4. `mask` is the set of bits the edit
+    /// **keeps** and `val` goes into the others: the kernel computes
+    /// `(word & mask) ^ val`, both read as the word is on the wire. So
+    /// `mask` 0 writes the whole word, and `0x00ff_ffff` with a value in
+    /// the top byte writes the first byte alone. This is the complement of
+    /// tc's `retain`, which names the bits to write;
+    /// [`parse_params`](Self::parse_params) does that conversion for
+    /// `munge offset` (#962).
     pub fn set_raw(mut self, htype: u16, off: u32, val: u32, mask: u32) -> Self {
         self.keys.push(PeditKey {
             htype,
@@ -5248,7 +5262,9 @@ impl PeditAction {
         self
     }
 
-    /// Add a value at a specific offset.
+    /// Add `val` to the 32-bit word at `off`, keeping the bits of `mask`:
+    /// `(word & mask) ^ ((word + val) & !mask)`. See
+    /// [`set_raw`](Self::set_raw) for `off` and `mask`.
     pub fn add_raw(mut self, htype: u16, off: u32, val: u32, mask: u32) -> Self {
         self.keys.push(PeditKey {
             htype,
@@ -5278,9 +5294,18 @@ impl PeditAction {
     ///            | (ip (ttl|tos|dsfield) set <u8>)
     ///            | ((tcp|udp) (sport|dport) set <u16>)
     ///            | (eth (src|dst) set <mac>)
-    ///   RAW     := offset <off> [u8|u16|u32] (set|add) <u32> [retain <mask>]
+    ///   RAW     := offset <off> (u8|u16|u32) (set|add) <value> [retain <mask>]
     ///   CONTROL := pass|ok|drop|shot|pipe|reclassify|stolen|continue
     /// ```
+    ///
+    /// A raw edit is packed as tc packs it. The width says how much of
+    /// the packet the value covers, from byte `<off>` of the network
+    /// header: `offset 8 u8 set 5` writes the one byte at 8 (an IPv4 TTL)
+    /// and keeps the three after it. `retain` names the bits of the field
+    /// to write, the rest of it being kept: `offset 0 u32 set 0x00b80000
+    /// retain 0x00fc0000` sets the six DSCP bits. Until 0.34 the width was
+    /// skipped and a full word written, and `retain` was sent as the bits
+    /// to keep (#962). The width is required, as for tc.
     ///
     /// Values accept decimal or `0x`-prefixed hex. Forms the typed
     /// builder doesn't model (e.g. `ip6`, the `clear`/`invert`/`or`/
@@ -5334,7 +5359,7 @@ impl PeditAction {
             Error::invalid_message("pedit: `munge` requires a field spec".to_string())
         })?;
 
-        // Raw form: `offset <off> [u8|u16|u32] (set|add) <u32> [retain <mask>]`
+        // Raw form: `offset <off> (u8|u16|u32) (set|add) <value> [retain <mask>]`
         if layer == "offset" {
             return self.parse_raw_munge(rest);
         }
@@ -5380,7 +5405,9 @@ impl PeditAction {
         Ok((a, 4))
     }
 
-    /// Parse `offset <off> [u8|u16|u32] (set|add) <u32> [retain <mask>]`.
+    /// Parse `offset <off> (u8|u16|u32) (set|add) <value> [retain <mask>]`
+    /// into the key tc's `pack_key8`, `pack_key16` and `pack_key32` make
+    /// of it (`m_pedit.c`).
     fn parse_raw_munge(self, rest: &[&str]) -> Result<(Self, usize)> {
         // rest[0] == "offset"
         let off = rest.get(1).copied().ok_or_else(|| {
@@ -5388,42 +5415,86 @@ impl PeditAction {
         })?;
         let off = pedit_u32("offset", "offset", off)?;
 
-        let mut idx = 2;
-        // Optional size keyword.
-        if matches!(rest.get(idx).copied(), Some("u8" | "u16" | "u32")) {
-            idx += 1;
+        // The field's width in bytes. tc requires the word too.
+        let (width, bytes) = match rest.get(2).copied() {
+            Some(w @ "u8") => (w, 1),
+            Some(w @ "u16") => (w, 2),
+            Some(w @ "u32") => (w, 4),
+            _ => {
+                return Err(Error::invalid_message(format!(
+                    "pedit: `munge offset {off}` requires a width (u8, u16 or u32) before the op"
+                )));
+            }
+        };
+        let mut idx = 3;
+        if rest.get(idx).copied() == Some("at") {
+            return Err(Error::invalid_message(
+                "pedit: `at <off> offmask <mask> shift <n>` is not modelled by PeditAction \
+                 (a variable offset has no typed builder)"
+                    .to_string(),
+            ));
         }
 
         let op = rest.get(idx).copied().ok_or_else(|| {
             Error::invalid_message("pedit: `munge offset` requires `set` or `add`".to_string())
         })?;
-        let value = rest.get(idx + 1).copied().ok_or_else(|| {
-            Error::invalid_message(format!("pedit: `munge offset {off} {op}` requires a value"))
-        })?;
-        let val = pedit_u32("offset", "value", value)?;
-        idx += 2;
-
-        // Optional `retain <mask>` — defaults to 0 (write the whole word).
-        let mask = if matches!(rest.get(idx).copied(), Some("retain")) {
-            let m = rest.get(idx + 1).copied().ok_or_else(|| {
-                Error::invalid_message("pedit: `retain` requires a mask value".to_string())
-            })?;
-            idx += 2;
-            pedit_u32("offset", "retain", m)?
-        } else {
-            0
-        };
-
-        let htype = pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK;
-        let a = match op {
-            "set" => self.set_raw(htype, off, val, mask),
-            "add" => self.add_raw(htype, off, val, mask),
+        let cmd = match op {
+            "set" => pedit::TCA_PEDIT_KEY_EX_CMD_SET,
+            "add" => pedit::TCA_PEDIT_KEY_EX_CMD_ADD,
             other => {
                 return Err(Error::invalid_message(format!(
                     "pedit: op `{other}` on `offset` is not modelled (expected set or add)"
                 )));
             }
         };
+        let value = rest.get(idx + 1).copied().ok_or_else(|| {
+            Error::invalid_message(format!("pedit: `munge offset {off} {op}` requires a value"))
+        })?;
+        let val = pedit_u32("offset", "value", value)?;
+        idx += 2;
+
+        // The bits of the field: every one of them is written unless
+        // `retain` names fewer.
+        let field: u32 = match bytes {
+            1 => 0xff,
+            2 => 0xffff,
+            _ => u32::MAX,
+        };
+        if val > field {
+            return Err(Error::invalid_message(format!(
+                "pedit: offset value `{value}` out of range for {width}"
+            )));
+        }
+        let retain = if matches!(rest.get(idx).copied(), Some("retain")) {
+            let m = rest.get(idx + 1).copied().ok_or_else(|| {
+                Error::invalid_message("pedit: `retain` requires a mask value".to_string())
+            })?;
+            idx += 2;
+            pedit_u32("offset", "retain", m)? & field
+        } else {
+            field
+        };
+
+        // Where the field sits in its word: a key is a whole word on a
+        // 32-bit boundary, so the offset is aligned down and the value
+        // shifted to its bytes, counted from the word's first.
+        let at = off & 3;
+        if at + bytes > 4 {
+            return Err(Error::invalid_message(format!(
+                "pedit: a {width} at offset {off} crosses a 32-bit boundary (tc refuses it too)"
+            )));
+        }
+        let shift = 8 * (4 - bytes - at);
+        let key = PeditKey {
+            htype: pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK,
+            cmd,
+            // Everything is kept but the bits `retain` names.
+            mask: !(retain << shift),
+            val: (val & retain) << shift,
+            off: off & !3,
+        };
+        let mut a = self;
+        a.keys.push(key);
         Ok((a, idx))
     }
 
@@ -5446,12 +5517,15 @@ impl PeditAction {
             ("udp", "sport", hi16.to_string(), Self::new().set_udp_sport(hi16)),
             ("udp", "dport", lo16.to_string(), Self::new().set_udp_dport(lo16)),
         ];
-        // A MAC is two keys: four bytes, then two in the next word's top.
+        // A MAC is two keys. The destination starts a word: four bytes,
+        // then two in the next word's top. The source starts in the middle
+        // of one: two bytes in its bottom, then four.
         if let Some(next) = keys.get(1) {
             let (a, b) = (key.val.to_be_bytes(), next.val.to_be_bytes());
-            let mac = [a[0], a[1], a[2], a[3], b[0], b[1]];
-            fields.push(("eth", "src", format_mac(&mac), Self::new().set_eth_src(mac)));
-            fields.push(("eth", "dst", format_mac(&mac), Self::new().set_eth_dst(mac)));
+            let dst = [a[0], a[1], a[2], a[3], b[0], b[1]];
+            let src = [a[2], a[3], b[0], b[1], b[2], b[3]];
+            fields.push(("eth", "src", format_mac(&src), Self::new().set_eth_src(src)));
+            fields.push(("eth", "dst", format_mac(&dst), Self::new().set_eth_dst(dst)));
         }
         for (layer, field, value, edit) in fields {
             if keys.starts_with(&edit.keys) {
@@ -5477,14 +5551,25 @@ impl PeditAction {
                 )));
             }
         };
+        // The grammar writes a field and keeps the rest. A key off a
+        // 32-bit boundary, or one with a value in the bits it keeps (which
+        // the kernel XORs in: tc's `invert`), is not one of its edits.
+        if key.off & 3 != 0 || key.val & key.mask != 0 {
+            return Err(Error::not_supported(format!(
+                "pedit: a raw edit at offset {} with value {:#x} and mask {:#x} has no token",
+                key.off, key.val, key.mask
+            )));
+        }
         let mut tokens = vec![
             "offset".to_string(),
             key.off.to_string(),
+            "u32".to_string(),
             op.to_string(),
             format!("{:#x}", key.val),
         ];
+        // tc's `retain` is the bits to write: the complement of the mask.
         if key.mask != 0 {
-            tokens.extend(kv("retain", format!("{:#x}", key.mask)));
+            tokens.extend(kv("retain", format!("{:#x}", !key.mask)));
         }
         Ok((tokens, 1))
     }
@@ -8527,7 +8612,8 @@ mod tests {
 
     #[test]
     fn pedit_parse_raw_offset_with_size_and_retain() {
-        // `munge offset 12 u32 set 0x0a000001 retain 0xffffffff`
+        // `retain` names the bits to write, so all of them is mask 0: the
+        // whole word. It was sent as the bits to keep (#962).
         let parsed = PeditAction::parse_params(&[
             "munge",
             "offset",
@@ -8540,18 +8626,70 @@ mod tests {
         ])
         .unwrap();
         let built = PeditAction::new()
-            .set_raw(pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK, 12, 0x0a00_0001, 0xffff_ffff)
+            .set_raw(pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK, 12, 0x0a00_0001, 0)
             .action(action::TC_ACT_OK);
         assert_eq!(write_options_bytes(&parsed), write_options_bytes(&built));
     }
 
+    /// #962: a raw edit is the key tc's `pack_key8/16/32` make: the value
+    /// in its bytes of the word, the other bytes kept, the offset aligned
+    /// down. Each row is (line, offset, value, mask) as `tc -d` prints it.
     #[test]
-    fn pedit_parse_raw_offset_add_defaults_mask_zero() {
-        let parsed = PeditAction::parse_params(&["munge", "offset", "8", "add", "1"]).unwrap();
-        let built = PeditAction::new()
-            .add_raw(pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK, 8, 1, 0)
-            .action(action::TC_ACT_OK);
-        assert_eq!(write_options_bytes(&parsed), write_options_bytes(&built));
+    fn pedit_raw_offsets_pack_as_tc_packs_them() {
+        let rows: &[(&[&str], u32, u32, u32)] = &[
+            (&["offset", "8", "u8", "set", "5"], 8, 0x0500_0000, 0x00ff_ffff),
+            (&["offset", "9", "u8", "set", "6"], 8, 0x0006_0000, 0xff00_ffff),
+            (&["offset", "11", "u8", "set", "0xff"], 8, 0x0000_00ff, 0xffff_ff00),
+            (&["offset", "1", "u8", "set", "0xb8", "retain", "0xfc"], 0, 0x00b8_0000, 0xff03_ffff),
+            (&["offset", "2", "u16", "set", "1500"], 0, 1500, 0xffff_0000),
+            (&["offset", "0", "u16", "set", "0x4500"], 0, 0x4500_0000, 0x0000_ffff),
+            (&["offset", "5", "u16", "set", "0x1234"], 4, 0x0012_3400, 0xff00_00ff),
+            (&["offset", "12", "u32", "set", "0x0a000001"], 12, 0x0a00_0001, 0),
+            (
+                &["offset", "0", "u32", "set", "0x00b80000", "retain", "0x00fc0000"],
+                0,
+                0x00b8_0000,
+                0xff03_ffff,
+            ),
+            // A value outside `retain` is cut to it, as tc cuts it.
+            (&["offset", "0", "u32", "set", "0xffffffff", "retain", "0xff"], 0, 0xff, 0xffff_ff00),
+        ];
+        let network = pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK;
+        for (line, off, val, mask) in rows {
+            let mut words = vec!["munge"];
+            words.extend_from_slice(line);
+            let parsed = PeditAction::parse_params(&words).unwrap();
+            let built = PeditAction::new().set_raw(network, *off, *val, *mask).action(action::TC_ACT_OK);
+            assert_eq!(parsed.keys, built.keys, "{line:?}");
+        }
+        let add = PeditAction::parse_params(&["munge", "offset", "8", "u8", "add", "0xff"]).unwrap();
+        let built = PeditAction::new().add_raw(network, 8, 0xff00_0000, 0x00ff_ffff);
+        assert_eq!(add.keys, built.keys);
+
+        for bad in [
+            // tc requires the width; without one a `retain` written for the
+            // old meaning would be read with the new.
+            &["munge", "offset", "8", "set", "5"][..],
+            &["munge", "offset", "8", "u8", "set", "256"],
+            &["munge", "offset", "8", "u16", "set", "0x10000"],
+            &["munge", "offset", "7", "u16", "set", "1"],
+            &["munge", "offset", "6", "u32", "set", "1"],
+            &["munge", "offset", "8", "u8", "at", "0", "offmask", "0xf", "shift", "2", "set", "1"],
+            &["munge", "offset", "8", "u8", "invert"],
+        ] {
+            let err = PeditAction::parse_params(bad).unwrap_err();
+            assert!(err.to_string().contains("pedit: "), "{bad:?}: {err}");
+        }
+    }
+
+    /// #962: a source MAC starts in the middle of a word. tc's `pack_mac`
+    /// writes its first two bytes in the low half of the word at 4, then
+    /// the word at 8; keys at 6 and 10 are refused by the kernel.
+    #[test]
+    fn pedit_eth_src_is_two_aligned_keys() {
+        let a = PeditAction::new().set_eth_src([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let keys: Vec<(u32, u32, u32)> = a.keys.iter().map(|k| (k.off, k.val, k.mask)).collect();
+        assert_eq!(keys, [(4, 0x0000_0211, 0xffff_0000), (8, 0x2233_4455, 0)]);
     }
 
     #[test]
@@ -9091,7 +9229,7 @@ mod params_tests {
         );
         assert_eq!(
             round_trips(PeditAction::new().add_raw(network, 8, 0xff00_0000, 0x00ff_ffff)),
-            ["munge", "offset", "8", "add", "0xff000000", "retain", "0xffffff", "pipe"]
+            ["munge", "offset", "8", "u32", "add", "0xff000000", "retain", "0xff000000", "pipe"]
         );
         for a in [
             PeditAction::new()
@@ -9109,11 +9247,27 @@ mod params_tests {
         ] {
             round_trips(a);
         }
+        // A source MAC, alone and beside a destination, which shares the
+        // word at 4 with it (#962).
+        assert_eq!(
+            round_trips(PeditAction::new().set_eth_src([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])),
+            ["munge", "eth", "src", "set", "02:11:22:33:44:55", "pipe"]
+        );
+        assert_eq!(
+            round_trips(PeditAction::new().set_eth_dst([2, 0, 0, 0, 0, 1]).set_eth_src([2, 0, 0, 0, 0, 2])),
+            [
+                "munge", "eth", "dst", "set", "02:00:00:00:00:01", "munge", "eth", "src", "set",
+                "02:00:00:00:00:02", "pipe"
+            ]
+        );
         assert!(ActionConfig::to_params(&PeditAction::new()).is_err());
         // `munge offset` edits the network header; a raw edit of another
         // that no field's setter writes has no token.
         let tcp = pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_TCP;
         assert!(ActionConfig::to_params(&PeditAction::new().set_raw(tcp, 4, 1, 0)).is_err());
+        // Nor has a key off a word boundary, or one that flips kept bits.
+        assert!(ActionConfig::to_params(&PeditAction::new().set_raw(network, 6, 1, 0)).is_err());
+        assert!(ActionConfig::to_params(&PeditAction::new().set_raw(network, 8, 0xff, 0xff)).is_err());
     }
 
     #[test]

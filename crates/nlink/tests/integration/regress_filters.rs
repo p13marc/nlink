@@ -156,8 +156,11 @@ async fn pedit_munge_writes_the_keys_tc_writes() -> nlink::Result<()> {
             .map(|(_, key)| key.trim().to_string())
             .collect()
     };
-    let lines: [&[&str]; 3] = [
+    let lines: [&[&str]; 6] = [
         &["munge", "offset", "8", "u8", "set", "5"],
+        &["munge", "offset", "1", "u8", "set", "0xb8", "retain", "0xfc"],
+        &["munge", "offset", "2", "u16", "set", "1500"],
+        &["ex", "munge", "offset", "8", "u8", "add", "0xff"],
         &[
             "munge",
             "offset",
@@ -182,6 +185,66 @@ async fn pedit_munge_writes_the_keys_tc_writes() -> nlink::Result<()> {
             "`pedit {line}` has tc's keys (tc {by_tc:?}; nlink {}, {by_nlink:?})",
             said(&added)
         );
+    }
+    Ok(())
+}
+
+/// #962, on the wire: what a pedit line writes is what the far end sees.
+/// The key dump above agrees with tc; this is the packet. The width-less
+/// write set the protocol byte to 0 along with the TTL, and a `retain`
+/// wrote every bit but the ones named.
+#[tokio::test]
+async fn a_pedit_edit_arrives_as_written() -> nlink::Result<()> {
+    use crate::common::topo::NsPair;
+    use crate::common::traffic::send_udp;
+    require_root!();
+    nlink::require_modules!("veth", "sch_ingress", "cls_flower", "act_pedit", "act_gact");
+    let pair = NsPair::new("rg-peditwire", 96).await?;
+    pair.a.exec("tc", &["qdisc", "add", "dev", pair.a_if, "clsact"])?;
+    pair.b.exec("tc", &["qdisc", "add", "dev", pair.b_if, "clsact"])?;
+    let conn = pair.a.connection()?;
+
+    // (the edit on a's egress, what b's ingress then matches)
+    let rows: [(&[&str], &[&str]); 3] = [
+        (&["munge", "offset", "8", "u8", "set", "5"], &["ip_ttl", "5"]),
+        (
+            &["munge", "offset", "1", "u8", "set", "0xb8", "retain", "0xfc"],
+            &["ip_tos", "0xb8/0xfc"],
+        ),
+        (
+            &["ex", "munge", "eth", "src", "set", "02:00:00:00:00:09"],
+            &["src_mac", "02:00:00:00:00:09"],
+        ),
+    ];
+    for (edit, seen_as) in rows {
+        let line = edit.join(" ");
+        let udp_to_9 = FlowerFilter::new()
+            .priority(FilterPriority::new(1))
+            .protocol(EthProto::IP)
+            .ip_proto_udp()
+            .dst_port(9)
+            .actions(ActionList::new().with(PeditAction::parse_params(edit)?));
+        conn.add_filter(pair.a_if, TcHandle::CLSACT_EGRESS, udp_to_9).await?;
+        // Still UDP to port 9, and edited: the rest of the header is whole.
+        let mut counter = vec![
+            "filter", "add", "dev", pair.b_if, "ingress", "prio", "1", "protocol", "ip", "flower",
+            "ip_proto", "udp", "dst_port", "9",
+        ];
+        counter.extend_from_slice(seen_as);
+        counter.extend_from_slice(&["action", "pass"]);
+        pair.b.exec("tc", &counter)?;
+
+        assert_eq!(send_udp(&pair.a, &[(pair.b_addr, 9)], 5), 5, "five datagrams leave a");
+
+        let stats = pair.b.exec("tc", &["-s", "filter", "show", "dev", pair.b_if, "ingress"])?;
+        let arrived = word_after(&stats, "bytes").and_then(|n| n.parse::<u32>().ok());
+        assert_eq!(
+            arrived,
+            Some(5),
+            "`pedit {line}`: all five datagrams arrive as UDP to port 9 with {seen_as:?}\n{stats}"
+        );
+        pair.a.exec("tc", &["filter", "del", "dev", pair.a_if, "egress"])?;
+        pair.b.exec("tc", &["filter", "del", "dev", pair.b_if, "ingress"])?;
     }
     Ok(())
 }
