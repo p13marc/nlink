@@ -1,0 +1,7 @@
+# Every pull request with a change a caller can see appends to the cycle's
+# migration guide. Two branches that each add a section at the same place
+# conflict on a rebase, and scripts/land-pr.sh stops there. With the union
+# driver git keeps both sides' lines, which for added sections is always
+# what is wanted. (Not for the lists branches also delete from, like the
+# coverage baseline: union would bring a deleted line back.)
+docs/migration_guide/*-to-*.md merge=union

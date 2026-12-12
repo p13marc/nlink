@@ -62,6 +62,14 @@ notice nothing, `changelog.d/internal/<slug>.md` says why, and is dropped at
 release. `scripts/cut-release.sh` folds the fragments into `[Unreleased]`
 before it promotes it. `changelog.d/README.md` has the format.
 
+**A change a caller can see also gets its lines in the cycle's migration
+guide** (`docs/migration_guide/<from>-to-<to>.md`): a `###` entry under
+"Compile breaks" for a signature change, a bullet under the area's
+subsection of "Behaviour changes" otherwise. The guides merge with git's
+union driver (`.gitattributes`), so two pull requests that add sections do
+not conflict on a rebase. Seven batches each needed that conflict resolved
+by hand before it was set (#1019).
+
 **`scripts/land-pr.sh <n>` lands a pull request unattended.** Run it in the
 branch's checkout. It rebases when the branch is behind, waits for CI and
 for the review, goes round again if master moved meanwhile, merges with a
