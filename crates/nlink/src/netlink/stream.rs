@@ -1412,250 +1412,14 @@ fn parse_ethtool_events(data: &[u8]) -> Vec<super::genl::ethtool::EthtoolEvent> 
         let cmd = genl_hdr.cmd;
         let attrs_data = &payload[GENL_HDRLEN..];
 
-        if let Some(event) = parse_ethtool_event(cmd, attrs_data) {
+        // The id is `ETHTOOL_MSG_*_NTF`, and the body what the matching
+        // GET reply carries (#976).
+        if let Some(event) = Connection::<Ethtool>::parse_notification(cmd, attrs_data) {
             events.push(event);
         }
     }
 
     events
-}
-
-fn parse_ethtool_event(cmd: u8, data: &[u8]) -> Option<super::genl::ethtool::EthtoolEvent> {
-    use super::{
-        attr::AttrIter,
-        genl::ethtool::{
-            Channels, Coalesce, Duplex, EthtoolChannelsAttr, EthtoolCmd, EthtoolCoalesceAttr,
-            EthtoolEvent, EthtoolFeaturesAttr, EthtoolHeaderAttr, EthtoolLinkinfoAttr,
-            EthtoolLinkmodesAttr, EthtoolLinkstateAttr, EthtoolPauseAttr, EthtoolRingsAttr,
-            Features, LinkExtState, LinkInfo, LinkModes, LinkState, MdiX, Pause, Port, Rings,
-            Transceiver,
-        },
-    };
-
-    // Helper to parse header
-    fn parse_header(data: &[u8]) -> (Option<String>, Option<u32>) {
-        let mut ifname = None;
-        let mut ifindex = None;
-        for (attr_type, payload) in AttrIter::new(data) {
-            if attr_type == EthtoolHeaderAttr::DevName as u16 {
-                ifname = Some(
-                    std::str::from_utf8(payload)
-                        .unwrap_or("")
-                        .trim_end_matches('\0')
-                        .to_string(),
-                );
-            } else if attr_type == EthtoolHeaderAttr::DevIndex as u16 && payload.len() >= 4 {
-                ifindex = Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
-            }
-        }
-        (ifname, ifindex)
-    }
-
-    // Ethtool notifications use the same command IDs as their GET counterparts
-    match cmd {
-        c if c == EthtoolCmd::LinkinfoGet as u8 => {
-            let mut info = LinkInfo::default();
-            for (attr_type, payload) in AttrIter::new(data) {
-                match attr_type {
-                    t if t == EthtoolLinkinfoAttr::Header as u16 => {
-                        let (name, idx) = parse_header(payload);
-                        info.ifname = name;
-                        info.ifindex = idx;
-                    }
-                    t if t == EthtoolLinkinfoAttr::Port as u16 && !payload.is_empty() => {
-                        info.port = Some(Port::from_u8(payload[0]));
-                    }
-                    t if t == EthtoolLinkinfoAttr::Phyaddr as u16 && !payload.is_empty() => {
-                        info.phyaddr = Some(payload[0]);
-                    }
-                    t if t == EthtoolLinkinfoAttr::TpMdiCtrl as u16 && !payload.is_empty() => {
-                        info.tp_mdix_ctrl = Some(MdiX::from_u8(payload[0]));
-                    }
-                    t if t == EthtoolLinkinfoAttr::TpMdix as u16 && !payload.is_empty() => {
-                        info.tp_mdix = Some(MdiX::from_u8(payload[0]));
-                    }
-                    t if t == EthtoolLinkinfoAttr::Transceiver as u16 && !payload.is_empty() => {
-                        info.transceiver = Some(Transceiver::from_u8(payload[0]));
-                    }
-                    _ => {}
-                }
-            }
-            Some(EthtoolEvent::LinkInfoChanged {
-                ifname: info.ifname.clone(),
-                info,
-            })
-        }
-        c if c == EthtoolCmd::LinkmodesGet as u8 => {
-            let mut modes = LinkModes::default();
-            for (attr_type, payload) in AttrIter::new(data) {
-                match attr_type {
-                    t if t == EthtoolLinkmodesAttr::Header as u16 => {
-                        let (name, idx) = parse_header(payload);
-                        modes.ifname = name;
-                        modes.ifindex = idx;
-                    }
-                    t if t == EthtoolLinkmodesAttr::Autoneg as u16 && !payload.is_empty() => {
-                        modes.autoneg = payload[0] != 0;
-                    }
-                    t if t == EthtoolLinkmodesAttr::Speed as u16 && payload.len() >= 4 => {
-                        let speed = u32::from_ne_bytes(payload[..4].try_into().unwrap());
-                        if speed != 0xFFFFFFFF {
-                            modes.speed = Some(speed);
-                        }
-                    }
-                    t if t == EthtoolLinkmodesAttr::Duplex as u16 && !payload.is_empty() => {
-                        modes.duplex = Some(Duplex::from_u8(payload[0]));
-                    }
-                    _ => {}
-                }
-            }
-            Some(EthtoolEvent::LinkModesChanged {
-                ifname: modes.ifname.clone(),
-                modes,
-            })
-        }
-        c if c == EthtoolCmd::LinkstateGet as u8 => {
-            // LinkState doesn't have a dedicated NTF, but we handle it anyway
-            let mut state = LinkState::default();
-            for (attr_type, payload) in AttrIter::new(data) {
-                match attr_type {
-                    t if t == EthtoolLinkstateAttr::Header as u16 => {
-                        let (name, idx) = parse_header(payload);
-                        state.ifname = name;
-                        state.ifindex = idx;
-                    }
-                    t if t == EthtoolLinkstateAttr::Link as u16 && !payload.is_empty() => {
-                        state.link = Some(payload[0] != 0);
-                    }
-                    t if t == EthtoolLinkstateAttr::Sqi as u16 && payload.len() >= 4 => {
-                        state.sqi = Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
-                    }
-                    t if t == EthtoolLinkstateAttr::SqiMax as u16 && payload.len() >= 4 => {
-                        state.sqi_max = Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
-                    }
-                    t if t == EthtoolLinkstateAttr::ExtState as u16 && !payload.is_empty() => {
-                        state.ext_state = Some(LinkExtState::from_u8(payload[0]));
-                    }
-                    _ => {}
-                }
-            }
-            Some(EthtoolEvent::LinkStateChanged {
-                ifname: state.ifname.clone(),
-                state,
-            })
-        }
-        c if c == EthtoolCmd::FeaturesGet as u8 => {
-            let mut features = Features::default();
-            for (attr_type, payload) in AttrIter::new(data) {
-                if attr_type == EthtoolFeaturesAttr::Header as u16 {
-                    let (name, idx) = parse_header(payload);
-                    features.ifname = name;
-                    features.ifindex = idx;
-                }
-                // Note: full bitset parsing would require more complex handling
-            }
-            Some(EthtoolEvent::FeaturesChanged {
-                ifname: features.ifname.clone(),
-                features,
-            })
-        }
-        c if c == EthtoolCmd::RingsGet as u8 => {
-            let mut rings = Rings::default();
-            for (attr_type, payload) in AttrIter::new(data) {
-                match attr_type {
-                    t if t == EthtoolRingsAttr::Header as u16 => {
-                        let (name, idx) = parse_header(payload);
-                        rings.ifname = name;
-                        rings.ifindex = idx;
-                    }
-                    t if t == EthtoolRingsAttr::Rx as u16 && payload.len() >= 4 => {
-                        rings.rx = Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
-                    }
-                    t if t == EthtoolRingsAttr::Tx as u16 && payload.len() >= 4 => {
-                        rings.tx = Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
-                    }
-                    _ => {}
-                }
-            }
-            Some(EthtoolEvent::RingsChanged {
-                ifname: rings.ifname.clone(),
-                rings,
-            })
-        }
-        c if c == EthtoolCmd::ChannelsGet as u8 => {
-            let mut channels = Channels::default();
-            for (attr_type, payload) in AttrIter::new(data) {
-                match attr_type {
-                    t if t == EthtoolChannelsAttr::Header as u16 => {
-                        let (name, idx) = parse_header(payload);
-                        channels.ifname = name;
-                        channels.ifindex = idx;
-                    }
-                    t if t == EthtoolChannelsAttr::CombinedCount as u16 && payload.len() >= 4 => {
-                        channels.combined_count =
-                            Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
-                    }
-                    _ => {}
-                }
-            }
-            Some(EthtoolEvent::ChannelsChanged {
-                ifname: channels.ifname.clone(),
-                channels,
-            })
-        }
-        c if c == EthtoolCmd::CoalesceGet as u8 => {
-            let mut coalesce = Coalesce::default();
-            for (attr_type, payload) in AttrIter::new(data) {
-                match attr_type {
-                    t if t == EthtoolCoalesceAttr::Header as u16 => {
-                        let (name, idx) = parse_header(payload);
-                        coalesce.ifname = name;
-                        coalesce.ifindex = idx;
-                    }
-                    t if t == EthtoolCoalesceAttr::RxUsecs as u16 && payload.len() >= 4 => {
-                        coalesce.rx_usecs =
-                            Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
-                    }
-                    t if t == EthtoolCoalesceAttr::TxUsecs as u16 && payload.len() >= 4 => {
-                        coalesce.tx_usecs =
-                            Some(u32::from_ne_bytes(payload[..4].try_into().unwrap()));
-                    }
-                    _ => {}
-                }
-            }
-            Some(EthtoolEvent::CoalesceChanged {
-                ifname: coalesce.ifname.clone(),
-                coalesce,
-            })
-        }
-        c if c == EthtoolCmd::PauseGet as u8 => {
-            let mut pause = Pause::default();
-            for (attr_type, payload) in AttrIter::new(data) {
-                match attr_type {
-                    t if t == EthtoolPauseAttr::Header as u16 => {
-                        let (name, idx) = parse_header(payload);
-                        pause.ifname = name;
-                        pause.ifindex = idx;
-                    }
-                    t if t == EthtoolPauseAttr::Autoneg as u16 && !payload.is_empty() => {
-                        pause.autoneg = Some(payload[0] != 0);
-                    }
-                    t if t == EthtoolPauseAttr::Rx as u16 && !payload.is_empty() => {
-                        pause.rx = Some(payload[0] != 0);
-                    }
-                    t if t == EthtoolPauseAttr::Tx as u16 && !payload.is_empty() => {
-                        pause.tx = Some(payload[0] != 0);
-                    }
-                    _ => {}
-                }
-            }
-            Some(EthtoolEvent::PauseChanged {
-                ifname: pause.ifname.clone(),
-                pause,
-            })
-        }
-        _ => Some(EthtoolEvent::Unknown { cmd }),
-    }
 }
 
 #[cfg(test)]
@@ -1897,5 +1661,90 @@ mod tests {
         fn assert_unpin<T: Unpin>() {}
         assert_unpin::<OwnedEventStream<KobjectUevent>>();
         assert_unpin::<OwnedEventStream<SELinux>>();
+    }
+
+    /// #976: each ethtool notification id is the kernel→user one
+    /// (`ETHTOOL_MSG_*_NTF` in `ethtool_netlink.h`: 3, 5, 13, 17, 19, 21,
+    /// 23), and its body is read as the matching GET reply. The frames are
+    /// written by hand, ids and attribute numbers by value.
+    #[test]
+    fn ethtool_notifications_are_matched_on_the_ntf_ids() {
+        use super::super::genl::ethtool::EthtoolEvent as E;
+
+        fn nla(ty: u16, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+            out.extend_from_slice(&ty.to_ne_bytes());
+            out.extend_from_slice(payload);
+            out.resize(out.len().next_multiple_of(4), 0);
+            out
+        }
+        // ETHTOOL_A_HEADER (1, nested): DEV_INDEX (1), DEV_NAME (2).
+        let header = nla(1 | 0x8000, &[nla(1, &7u32.to_ne_bytes()), nla(2, b"eth0\0")].concat());
+        let frame = |cmd: u8, attrs: &[Vec<u8>]| {
+            let mut payload = vec![cmd, 1, 0, 0];
+            payload.extend_from_slice(&header);
+            for a in attrs {
+                payload.extend_from_slice(a);
+            }
+            build_nl_frame(0x15, &payload)
+        };
+        let one = |cmd: u8, attrs: &[Vec<u8>]| {
+            let mut events = Ethtool::parse_events(&frame(cmd, attrs));
+            assert_eq!(events.len(), 1, "one event for message {cmd}");
+            events.remove(0)
+        };
+        let u32_attr = |ty: u16, v: u32| nla(ty, &v.to_ne_bytes());
+
+        // LINKINFO_NTF = 3: PORT (2) = 3, MII.
+        match one(3, &[nla(2, &[3])]) {
+            E::LinkInfoChanged { ifname, info } => {
+                assert_eq!((ifname.as_deref(), info.ifindex), (Some("eth0"), Some(7)));
+                assert!(info.port.is_some());
+            }
+            other => panic!("message 3 is a link-info change, not {other:?}"),
+        }
+        // LINKMODES_NTF = 5: SPEED (5) = 1000.
+        match one(5, &[u32_attr(5, 1000)]) {
+            E::LinkModesChanged { modes, .. } => assert_eq!(modes.speed, Some(1000)),
+            other => panic!("message 5 is a link-modes change, not {other:?}"),
+        }
+        // FEATURES_NTF = 13.
+        assert!(matches!(one(13, &[]), E::FeaturesChanged { ifname: Some(n), .. } if n == "eth0"));
+        // RINGS_NTF = 17: RX (6), TX (9).
+        match one(17, &[u32_attr(6, 256), u32_attr(9, 512)]) {
+            E::RingsChanged { rings, .. } => assert_eq!((rings.rx, rings.tx), (Some(256), Some(512))),
+            other => panic!("message 17 is a rings change, not {other:?}"),
+        }
+        // CHANNELS_NTF = 19: RX_COUNT (6), COMBINED_COUNT (9).
+        match one(19, &[u32_attr(6, 2), u32_attr(9, 4)]) {
+            E::ChannelsChanged { channels, .. } => {
+                assert_eq!((channels.rx_count, channels.combined_count), (Some(2), Some(4)));
+            }
+            other => panic!("message 19 is a channels change, not {other:?}"),
+        }
+        // COALESCE_NTF = 21: RX_USECS (2).
+        match one(21, &[u32_attr(2, 50)]) {
+            E::CoalesceChanged { coalesce, .. } => assert_eq!(coalesce.rx_usecs, Some(50)),
+            other => panic!("message 21 is a coalesce change, not {other:?}"),
+        }
+        // PAUSE_NTF = 23: AUTONEG (2), RX (3), TX (4).
+        match one(23, &[nla(2, &[1]), nla(3, &[1]), nla(4, &[0])]) {
+            E::PauseChanged { pause, .. } => {
+                assert_eq!((pause.autoneg, pause.rx, pause.tx), (Some(true), Some(true), Some(false)));
+            }
+            other => panic!("message 23 is a pause change, not {other:?}"),
+        }
+
+        // The user→kernel GET ids are not notifications: 11 and 15 are
+        // FEATURES_GET_REPLY and PRIVFLAGS_NTF on this side, and neither
+        // has an event of its own.
+        for cmd in [11u8, 15] {
+            assert!(matches!(one(cmd, &[]), E::Unknown { cmd: c } if c == cmd));
+        }
+        // A notification whose body does not parse is skipped, not fatal:
+        // here a FEATURES_NTF with a bit set cut short.
+        let events = Ethtool::parse_events(&frame(13, &[nla(4 | 0x8000, &[1, 0, 0])]));
+        assert!(events.iter().all(|e| !matches!(e, E::Unknown { .. })), "{events:?}");
     }
 }

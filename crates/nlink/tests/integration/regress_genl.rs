@@ -1,15 +1,13 @@
 //! Regression tests for the Generic Netlink findings of the 2026-12-12
 //! pre-release review (#1019).
 //!
-//! Each test states what should hold; the assertion a known bug breaks is a
-//! `known_bug!` naming its issue.
+//! Each test states what should hold. The bugs are fixed, so the
+//! assertions that were `known_bug!` markers are plain ones.
 
 use std::time::Duration;
 
 use nlink::netlink::genl::ethtool::EthtoolEvent;
-use nlink::netlink::link::VethLink;
 use nlink::netlink::{Connection, Ethtool, Mptcp};
-use tokio_stream::StreamExt;
 
 use crate::common::TestNamespace;
 use crate::common::known_bug::said;
@@ -256,36 +254,63 @@ fn sockaddr_in(addr: std::net::SocketAddrV4) -> libc::sockaddr_in {
     }
 }
 
-/// #976: a features change arrives as a features event. Notifications were
-/// matched against the `*_GET` command ids, and the kernel sends `*_NTF`
-/// ones, so every one arrived as `Unknown`.
+/// #976: a change arrives as the event of its kind, with what changed in it.
+/// Notifications were matched against the `*_GET` command ids, and the
+/// kernel sends `*_NTF` ones, so every one arrived as `Unknown`; and a
+/// features event, had one come, carried the device's name and no bits.
 #[tokio::test]
-async fn an_ethtool_features_change_arrives_as_a_features_event() -> nlink::Result<()> {
+async fn ethtool_changes_arrive_as_the_events_of_their_kind() -> nlink::Result<()> {
+    use crate::common::events::expect_event;
     require_root!();
     nlink::require_modules!("veth");
     let ns = TestNamespace::new("rg-ethntf")?;
-    let conn = ns.connection()?;
-    conn.add_link(VethLink::new("ve0", "ve1")).await?;
+    // Four queues each way, so that there are channels to take away.
+    ns.exec(
+        "ip",
+        &[
+            "link", "add", "ve0", "numtxqueues", "4", "numrxqueues", "4", "type", "veth", "peer", "name", "ve1",
+            "numtxqueues", "4", "numrxqueues", "4",
+        ],
+    )?;
     let ethtool: Connection<Ethtool> = Connection::new_in_async(ns.name()).await?;
     let watcher: Connection<Ethtool> = Connection::new_in_async(ns.name()).await?;
     watcher.subscribe()?;
     let mut events = watcher.events().await;
+    let within = Duration::from_secs(5);
     let feature = "tx-tcp-segmentation";
-    assert!(
-        ethtool.get_features("ve0").await?.active.is_set(feature),
-        "a new veth has {feature} on"
-    );
+    let before = ethtool.get_features("ve0").await?;
+    assert!(before.active.is_set(feature), "a new veth has {feature} on");
+    // A notification's bit sets are compact: bits by index, no names.
+    let bit = |name: &str| before.active.index(name).unwrap_or_else(|| panic!("ve0 has a {name} bit"));
+    let (tso, csum) = (bit(feature), bit("tx-checksum-ip-generic"));
 
     ethtool.set_features("ve0", |f| f.disable(feature)).await?;
-
-    let event = tokio::time::timeout(Duration::from_secs(5), events.next())
-        .await
-        .expect("the change sends a notification within 5 s")
-        .expect("the event stream is open")?;
-    known_bug!(
-        976,
-        matches!(event, EthtoolEvent::FeaturesChanged { .. }),
-        "the notification is a FeaturesChanged event (it is {event:?})"
+    let event = expect_event(&mut events, within, "a features change on ve0", |e| {
+        !matches!(e, EthtoolEvent::Unknown { .. })
+    })
+    .await?;
+    let EthtoolEvent::FeaturesChanged { ifname, features } = &event else {
+        panic!("the notification is a FeaturesChanged event (it is {event:?})");
+    };
+    assert_eq!(ifname.as_deref(), Some("ve0"));
+    assert!(
+        !features.active.is_set_by_index(tso) && features.active.is_set_by_index(csum),
+        "the event carries the features as they are now: bit {tso} off and bit {csum} on in {:?}",
+        features.active
     );
+
+    ethtool.set_channels("ve0", |c| c.rx(2).tx(2)).await?;
+    let event = expect_event(&mut events, within, "a channels change on ve0", |e| {
+        !matches!(e, EthtoolEvent::Unknown { .. })
+    })
+    .await?;
+    let EthtoolEvent::ChannelsChanged { ifname, channels } = &event else {
+        panic!("the notification is a ChannelsChanged event (it is {event:?})");
+    };
+    assert_eq!(ifname.as_deref(), Some("ve0"));
+    assert_eq!((channels.rx_count, channels.tx_count), (Some(2), Some(2)), "{channels:?}");
+    // What `ethtool` itself reads now.
+    let by_ethtool = ns.exec("ethtool", &["-l", "ve0"])?;
+    assert!(by_ethtool.contains("RX:\t\t2") && by_ethtool.contains("TX:\t\t2"), "{by_ethtool}");
     Ok(())
 }

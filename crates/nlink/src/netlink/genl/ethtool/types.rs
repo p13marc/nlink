@@ -1179,6 +1179,14 @@ impl StringSet {
 // =============================================================================
 
 /// Ethtool event received from the monitor multicast group.
+///
+/// Each carries what the matching getter returns, as the kernel sends it
+/// in the notification. Two differences from a getter's reply: bit sets
+/// are compact, so a bit is read by its index
+/// ([`EthtoolBitset::is_set_by_index`](super::EthtoolBitset::is_set_by_index);
+/// a `get_features` reply gives the index of a name), and the kernel has
+/// no notification for the link state, so `LinkStateChanged` is never
+/// produced.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum EthtoolEvent {
