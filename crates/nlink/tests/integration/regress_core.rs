@@ -316,8 +316,7 @@ async fn a_batch_of_a_thousand_operations_returns_every_result() -> nlink::Resul
 fn a_time_too_large_to_hold_is_refused() {
     let parsed =
         std::panic::catch_unwind(|| nlink::util::parse::get_time("100000000000000000000s"));
-    known_bug!(
-        946,
+    assert!(
         matches!(parsed, Ok(Err(_))),
         "get_time(\"100000000000000000000s\") returns an error (it {})",
         if parsed.is_err() {
