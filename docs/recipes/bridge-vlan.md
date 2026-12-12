@@ -244,7 +244,11 @@ demo: `nlink-bridge vlan options set --dev eth0 --vid 100 --state forwarding`.
 - The bridge itself is a port. To let the host reach a VLAN through
   `br0` (e.g., assign an IP on VLAN 10), run `add_bridge_vlan` with
   `.dev("br0")` — otherwise the bridge's self-port won't accept that
-  VLAN's traffic upward.
+  VLAN's traffic upward. nlink sees that `br0` is a bridge and sends the
+  request to the bridge itself, which is `bridge vlan add dev br0 vid 10
+  self` in shell; the same goes for `set_bridge_pvid` and
+  `del_bridge_vlan`. `.master()` is something else: on a port, it also
+  creates the bridge's own entry for the VLAN.
 - Multicast flooding rules interact with VLAN filtering; enabling
   `vlan_filtering(true)` on a bridge that was forwarding unfiltered
   traffic can drop frames your workload was silently relying on. Test

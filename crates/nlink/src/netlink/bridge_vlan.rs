@@ -66,6 +66,7 @@ use super::{
     error::{Error, Result},
     interface_ref::InterfaceRef,
     message::{MessageIter, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, NlMsgType},
+    messages::LinkMessage,
     protocol::Route,
     types::link::{
         BridgeVlanInfo, BrVlanMsg, IfInfoMsg, IflaAttr, br_state, bridge_af, bridge_vlan_flags,
@@ -350,6 +351,7 @@ pub struct BridgeVlanBuilder {
     pvid: bool,
     untagged: bool,
     master: bool,
+    on_bridge: bool,
 }
 
 impl BridgeVlanBuilder {
@@ -375,6 +377,12 @@ impl BridgeVlanBuilder {
     /// to avoid reading `/sys/class/net/` from the wrong namespace.
     pub fn ifindex(mut self, ifindex: u32) -> Self {
         self.dev = Some(InterfaceRef::Index(ifindex));
+        self
+    }
+
+    /// The device, as the caller named it.
+    fn on(mut self, dev: InterfaceRef) -> Self {
+        self.dev = Some(dev);
         self
     }
 
@@ -408,11 +416,31 @@ impl BridgeVlanBuilder {
         self
     }
 
-    /// Apply to bridge device itself (global VLAN entry).
+    /// On a port, act on the bridge's own entry for the VLAN as well
+    /// (`BRIDGE_VLAN_INFO_MASTER`), with the same flags: without
+    /// [`pvid`](Self::pvid), a bridge that had the VLAN as its PVID no
+    /// longer has.
     ///
-    /// This creates a global VLAN entry on the bridge rather than a port-specific one.
+    /// This is a flag of the VLAN, not the target of the request: it does
+    /// not make a request that names the bridge device reach the bridge.
+    /// That is [`on_bridge`](Self::on_bridge), which the connection methods
+    /// work out by themselves.
     pub fn master(mut self) -> Self {
         self.master = true;
+        self
+    }
+
+    /// The device is the bridge itself, not one of its ports (`bridge vlan
+    /// add dev br0 vid 10 self`, `IFLA_BRIDGE_FLAGS` =
+    /// `BRIDGE_FLAGS_SELF`).
+    ///
+    /// The kernel sends a VLAN request to the device's master unless the
+    /// request says `self`, and a bridge has no master: without the flag
+    /// the answer is `EOPNOTSUPP` (#930). The connection methods look the
+    /// device up and set this for a bridge, so it is only needed to spare
+    /// that lookup when the device is given by index.
+    pub fn on_bridge(mut self) -> Self {
+        self.on_bridge = true;
         self
     }
 
@@ -431,17 +459,9 @@ impl BridgeVlanBuilder {
         flags
     }
 
-    /// Write netlink message for adding VLAN.
-    pub(crate) fn write_add(&self, builder: &mut MessageBuilder, ifindex: u32) {
-        self.write_message(builder, ifindex);
-    }
-
-    /// Write netlink message for deleting VLAN.
-    pub(crate) fn write_del(&self, builder: &mut MessageBuilder, ifindex: u32) {
-        self.write_message(builder, ifindex);
-    }
-
-    fn write_message(&self, builder: &mut MessageBuilder, ifindex: u32) {
+    /// Write the body of an `RTM_SETLINK` (add) or `RTM_DELLINK` (delete)
+    /// for the VLAN. `on_bridge`: the device is the bridge itself.
+    pub(crate) fn write_message(&self, builder: &mut MessageBuilder, ifindex: u32, on_bridge: bool) {
         // Use AF_BRIDGE family
         let ifinfo = IfInfoMsg::new()
             .with_family(libc::AF_BRIDGE as u8)
@@ -450,6 +470,12 @@ impl BridgeVlanBuilder {
 
         // IFLA_AF_SPEC containing VLAN info
         let af_spec = builder.nest_start(IflaAttr::AfSpec as u16);
+
+        // First, as `bridge vlan` sends it: where the request goes. With
+        // none, `rtnl_bridge_setlink` hands it to the device's master.
+        if on_bridge || self.on_bridge {
+            builder.append_attr_u16(bridge_af::IFLA_BRIDGE_FLAGS, BRIDGE_FLAGS_SELF);
+        }
 
         if let Some(vid_end) = self.vid_end {
             // Range operation: two entries with RANGE_BEGIN and RANGE_END flags
@@ -474,6 +500,10 @@ impl BridgeVlanBuilder {
         builder.nest_end(af_spec);
     }
 }
+
+/// `BRIDGE_FLAGS_SELF` (`linux/if_bridge.h`), in `IFLA_BRIDGE_FLAGS`: the
+/// request is for the device it names, not for that device's master.
+const BRIDGE_FLAGS_SELF: u16 = 2;
 
 // ============================================================================
 // Bridge-global VLAN options (BRIDGE_VLANDB_GLOBAL_OPTIONS / GOPTS)
@@ -1072,14 +1102,38 @@ impl BridgeVlanEntryOptions {
 
 #[nlink_macros::send_futures]
 impl Connection<Route> {
-    /// Resolve BridgeVlanBuilder interface reference.
-    async fn resolve_bridge_vlan_interface(&self, config: &BridgeVlanBuilder) -> Result<u32> {
-        match config.device_ref() {
-            Some(iface) => self.resolve_interface(iface).await,
-            None => Err(Error::invalid_message(
-                "device name or ifindex required",
-            )),
-        }
+    /// Send a VLAN add (`RTM_SETLINK`) or delete (`RTM_DELLINK`) to the
+    /// device `config` names.
+    ///
+    /// A request for a port is the bridge's to handle, and the kernel
+    /// hands it to the port's master. One for the bridge device itself has
+    /// to say so (`BRIDGE_FLAGS_SELF`): a bridge has no master, and without
+    /// the flag every add, delete and PVID change on it was `EOPNOTSUPP`
+    /// (#930). So the device is looked up: by name that is the lookup that
+    /// resolves the name anyway, by index it is one `RTM_GETLINK` more,
+    /// which [`BridgeVlanBuilder::on_bridge`] spares.
+    async fn send_bridge_vlan(&self, msg_type: u16, config: &BridgeVlanBuilder) -> Result<()> {
+        let is_bridge = |link: &LinkMessage| link.kind() == Some("bridge");
+        let (ifindex, on_bridge) = match config.device_ref() {
+            Some(InterfaceRef::Name(name)) => {
+                let link = self
+                    .get_link_by_name(name)
+                    .await?
+                    .ok_or_else(|| self.interface_not_found(name))?;
+                (link.ifindex(), is_bridge(&link))
+            }
+            Some(InterfaceRef::Index(ifindex)) if config.on_bridge => (*ifindex, true),
+            // An index with no device behind it is the kernel's to refuse.
+            Some(InterfaceRef::Index(ifindex)) => {
+                (*ifindex, self.get_link_by_index(*ifindex).await?.as_ref().is_some_and(is_bridge))
+            }
+            None => {
+                return Err(Error::invalid_message("device name or ifindex required"));
+            }
+        };
+        let mut builder = MessageBuilder::new(msg_type, NLM_F_REQUEST | NLM_F_ACK);
+        config.write_message(&mut builder, ifindex, on_bridge);
+        self.send_ack(builder).await
     }
 
     /// Resolve BridgeVlanTunnelBuilder interface reference.
@@ -1244,10 +1298,7 @@ impl Connection<Route> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "add_bridge_vlan"))]
     pub async fn add_bridge_vlan(&self, config: BridgeVlanBuilder) -> Result<()> {
-        let ifindex = self.resolve_bridge_vlan_interface(&config).await?;
-        let mut builder = MessageBuilder::new(NlMsgType::RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK);
-        config.write_add(&mut builder, ifindex);
-        self.send_ack(builder)
+        self.send_bridge_vlan(NlMsgType::RTM_SETLINK, &config)
             .await
             .map_err(|e| e.with_context("add_bridge_vlan"))
     }
@@ -1265,17 +1316,17 @@ impl Connection<Route> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "del_bridge_vlan"))]
     pub async fn del_bridge_vlan(&self, dev: impl Into<InterfaceRef>, vid: u16) -> Result<()> {
-        let ifindex = self.resolve_interface(&dev.into()).await?;
-        self.del_bridge_vlan_by_index(ifindex, vid).await
+        let config = BridgeVlanBuilder::new(vid).on(dev.into());
+        self.send_bridge_vlan(NlMsgType::RTM_DELLINK, &config)
+            .await
+            .map_err(|e| e.with_context("del_bridge_vlan"))
     }
 
     /// Delete VLAN from a bridge port by interface index.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "del_bridge_vlan_by_index"))]
     pub async fn del_bridge_vlan_by_index(&self, ifindex: u32, vid: u16) -> Result<()> {
         let config = BridgeVlanBuilder::new(vid).ifindex(ifindex);
-        let mut builder = MessageBuilder::new(NlMsgType::RTM_DELLINK, NLM_F_REQUEST | NLM_F_ACK);
-        config.write_del(&mut builder, ifindex);
-        self.send_ack(builder)
+        self.send_bridge_vlan(NlMsgType::RTM_DELLINK, &config)
             .await
             .map_err(|e| e.with_context("del_bridge_vlan"))
     }
@@ -1298,13 +1349,8 @@ impl Connection<Route> {
         vid_start: u16,
         vid_end: u16,
     ) -> Result<()> {
-        let ifindex = self.resolve_interface(&dev.into()).await?;
-        let config = BridgeVlanBuilder::new(vid_start)
-            .ifindex(ifindex)
-            .range(vid_end);
-        let mut builder = MessageBuilder::new(NlMsgType::RTM_DELLINK, NLM_F_REQUEST | NLM_F_ACK);
-        config.write_del(&mut builder, ifindex);
-        self.send_ack(builder)
+        let config = BridgeVlanBuilder::new(vid_start).on(dev.into()).range(vid_end);
+        self.send_bridge_vlan(NlMsgType::RTM_DELLINK, &config)
             .await
             .map_err(|e| e.with_context("del_bridge_vlan_range"))
     }
@@ -1325,14 +1371,8 @@ impl Connection<Route> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "set_bridge_pvid"))]
     pub async fn set_bridge_pvid(&self, dev: impl Into<InterfaceRef>, vid: u16) -> Result<()> {
-        let ifindex = self.resolve_interface(&dev.into()).await?;
-        self.add_bridge_vlan(
-            BridgeVlanBuilder::new(vid)
-                .ifindex(ifindex)
-                .pvid()
-                .untagged(),
-        )
-        .await
+        self.add_bridge_vlan(BridgeVlanBuilder::new(vid).on(dev.into()).pvid().untagged())
+            .await
     }
 
     /// Set PVID for a bridge port by interface index.
@@ -1366,8 +1406,7 @@ impl Connection<Route> {
         dev: impl Into<InterfaceRef>,
         vid: u16,
     ) -> Result<()> {
-        let ifindex = self.resolve_interface(&dev.into()).await?;
-        self.add_bridge_vlan(BridgeVlanBuilder::new(vid).ifindex(ifindex))
+        self.add_bridge_vlan(BridgeVlanBuilder::new(vid).on(dev.into()))
             .await
     }
 
@@ -1389,13 +1428,8 @@ impl Connection<Route> {
         vid_start: u16,
         vid_end: u16,
     ) -> Result<()> {
-        let ifindex = self.resolve_interface(&dev.into()).await?;
-        self.add_bridge_vlan(
-            BridgeVlanBuilder::new(vid_start)
-                .ifindex(ifindex)
-                .range(vid_end),
-        )
-        .await
+        self.add_bridge_vlan(BridgeVlanBuilder::new(vid_start).on(dev.into()).range(vid_end))
+            .await
     }
 
     // ========================================================================
@@ -2303,6 +2337,34 @@ mod tests {
     fn test_tunnel_max_id() {
         // Maximum valid tunnel ID
         assert_eq!(BridgeVlanTunnelBuilder::MAX_TUNNEL_ID, 0xFFFFFF);
+    }
+
+    /// #930: a request for the bridge itself says `self`, first in
+    /// `IFLA_AF_SPEC`, as `bridge vlan add dev br0 vid 10 self` sends it; a
+    /// request for a port carries no `IFLA_BRIDGE_FLAGS` at all.
+    #[test]
+    fn a_vlan_request_for_the_bridge_itself_says_self() {
+        let af_spec = |vlan: BridgeVlanBuilder, on_bridge: bool| {
+            let mut b = MessageBuilder::new(NlMsgType::RTM_SETLINK, 0);
+            vlan.write_message(&mut b, 7, on_bridge);
+            // nlmsghdr (16), ifinfomsg (16), the AF_SPEC nest header (4).
+            b.finish()[36..].to_vec()
+        };
+        let flags_self = [4u16.to_ne_bytes(), bridge_af::IFLA_BRIDGE_FLAGS.to_ne_bytes()].concat();
+        let vlan = BridgeVlanBuilder::new(10).ifindex(7);
+
+        let port = af_spec(vlan.clone(), false);
+        assert_eq!(port[2..4], bridge_af::IFLA_BRIDGE_VLAN_INFO.to_ne_bytes(), "{port:?}");
+
+        for bridge in [af_spec(vlan.clone(), true), af_spec(vlan.clone().on_bridge(), false)] {
+            // A u16 attribute is 6 bytes long, padded to 8.
+            assert_eq!(bridge[..2], 6u16.to_ne_bytes(), "{bridge:?}");
+            assert_eq!(bridge[2..4], flags_self[2..], "{bridge:?}");
+            assert_eq!(bridge[4..6], BRIDGE_FLAGS_SELF.to_ne_bytes(), "{bridge:?}");
+            assert_eq!(bridge[8..], port[..], "the VLAN follows, as for a port");
+        }
+        // `master()` is a flag of the VLAN and does not move the request.
+        assert_eq!(af_spec(vlan.master(), false)[2..4], port[2..4]);
     }
 
     /// A range that ends before it starts is an error. It was `vid_end -

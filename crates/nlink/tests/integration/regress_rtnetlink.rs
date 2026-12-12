@@ -370,12 +370,49 @@ async fn a_vlan_can_be_added_on_the_bridge_device_itself() -> nlink::Result<()> 
         .await;
 
     let listed = vlan_flags(&ns, "br0", 10).is_some();
-    known_bug!(
-        930,
+    assert!(
         added.is_ok() && listed,
         "VLAN 10 is on br0 (add: {}, listed by bridge: {listed})",
         said(&added)
     );
+
+    // Every other way in, each of which was EOPNOTSUPP: a PVID, a range, a
+    // delete, by index, and with the lookup spared.
+    let has = |flag: &str, vid: u64| {
+        vlan_flags(&ns, "br0", vid).is_some_and(|flags| flags.iter().any(|f| f == flag))
+    };
+    assert!(has("PVID", 1), "the bridge starts with VLAN 1 as its PVID");
+    conn.set_bridge_pvid("br0", 10).await?;
+    assert!(has("PVID", 10) && !has("PVID", 1), "the PVID moved to VLAN 10");
+    conn.del_bridge_vlan("br0", 1).await?;
+    assert!(vlan_flags(&ns, "br0", 1).is_none(), "VLAN 1 left the bridge");
+
+    let br0 = conn.get_link_by_name("br0").await?.expect("br0").ifindex();
+    conn.add_bridge_vlan(BridgeVlanBuilder::new(20).ifindex(br0).range(22)).await?;
+    conn.add_bridge_vlan(BridgeVlanBuilder::new(30).ifindex(br0).on_bridge()).await?;
+    conn.add_bridge_vlan_tagged(br0, 31).await?;
+    for vid in [20, 21, 22, 30, 31] {
+        assert!(vlan_flags(&ns, "br0", vid).is_some(), "VLAN {vid} is on br0");
+    }
+    conn.del_bridge_vlan_range("br0", 20, 22).await?;
+    conn.del_bridge_vlan_by_index(br0, 30).await?;
+    for vid in [20, 21, 22, 30] {
+        assert!(vlan_flags(&ns, "br0", vid).is_none(), "VLAN {vid} left br0");
+    }
+
+    // None of it touched the port, and a port's requests go where they did.
+    assert!(vlan_flags(&ns, "ve0", 10).is_none() && vlan_flags(&ns, "ve0", 1).is_some());
+    conn.add_bridge_vlan(BridgeVlanBuilder::new(10).dev("ve0")).await?;
+    conn.set_bridge_pvid("ve0", 10).await?;
+    conn.del_bridge_vlan("ve0", 1).await?;
+    let port = |vid: u64| vlan_flags(&ns, "ve0", vid);
+    assert!(
+        port(10).is_some_and(|f| f.iter().any(|f| f == "PVID")) && port(1).is_none(),
+        "ve0 has VLAN 10 as its PVID and not VLAN 1: {:?} {:?}",
+        port(10),
+        port(1)
+    );
+    assert!(has("PVID", 10), "and the bridge's own VLAN 10 is as it was");
     Ok(())
 }
 
