@@ -851,3 +851,52 @@ async fn workers_leave_the_namespace_before_they_return() -> nlink::Result<()> {
     }
     Ok(())
 }
+
+/// #942: the process that waits for a detached command, to write its exit
+/// status, holds none of the caller's descriptors. It used to keep every
+/// one for as long as the command ran: a pipe the caller's own parent was
+/// reading to its end never closed, and a listening socket stayed bound.
+#[test]
+fn a_detached_commands_monitor_holds_none_of_the_callers_descriptors() -> nlink::Result<()> {
+    use nlink::netlink::namespace::NetnsCommand;
+    use std::io::Read;
+    use std::process::Command;
+    use std::time::Instant;
+    nlink::require_root!();
+
+    let ns = TestNamespace::new("cmd-monitor-fds")?;
+    let dir = std::env::temp_dir().join(format!("nlink-monitor-fds-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let status_file = dir.join("status");
+
+    // Close-on-exec, as every descriptor Rust opens: the command does not
+    // have it. The monitor does not exec.
+    let (mut rd, wr) = std::io::pipe()?;
+    let mut cmd = Command::new("sleep");
+    cmd.arg("3");
+    NetnsCommand::new(ns.name(), cmd)?.exit_status_file(&status_file).spawn_detached()?;
+    drop(wr);
+
+    // The read end sees its end once no process holds the write end.
+    let started = Instant::now();
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        let _ = done.send(rd.read(&mut byte).map(|n| n == 0).unwrap_or(false));
+    });
+    let closed = ended.recv_timeout(Duration::from_millis(1500));
+    assert!(
+        matches!(closed, Ok(true)),
+        "the pipe closes when the caller closes it, not when the command ends \
+         ({closed:?} after {:?})",
+        started.elapsed()
+    );
+
+    // And the monitor still does its work.
+    while !status_file.exists() && started.elapsed() < Duration::from_secs(8) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read_to_string(&status_file)?, "0\n");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
