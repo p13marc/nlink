@@ -220,7 +220,7 @@ impl QdiscAt<'_> {
                 spec.kind()
             )));
         }
-        if spec.in_place(&live) == InPlace::Recreate {
+        if spec.in_place(&live) != InPlace::Change {
             return Err(Error::not_supported(format!(
                 "change: this {} cannot be changed in place (no change operation, or a \
                  parameter only creation takes); replace it",

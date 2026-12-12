@@ -14,8 +14,9 @@ use nlink::netlink::Route;
 use nlink::netlink::config::{ApplyResult, NetworkConfig};
 use nlink::netlink::filter::{FwFilter, MatchallFilter, U32Filter};
 use nlink::netlink::tc::{
-    CakeConfig, DrrClassConfig, DrrConfig, EtfConfig, EtsConfig, FqPieConfig, HtbClassConfig,
-    HtbQdiscConfig, NetemConfig, NetemSlot, QdiscConfig, QfqClassConfig, TbfConfig,
+    CakeConfig, ClsactConfig, DrrClassConfig, DrrConfig, EtfConfig, EtsConfig, FqPieConfig,
+    HtbClassConfig, HtbQdiscConfig, IngressConfig, NetemConfig, NetemSlot, QdiscConfig,
+    QfqClassConfig, TbfConfig,
 };
 use nlink::{Bytes, EthProto, FilterPriority, Rate, TcHandle};
 
@@ -457,10 +458,11 @@ async fn add_then_replace<C: QdiscConfig>(
 /// no options (drr) was sent an empty options nest, which the kernel reads
 /// as a change it cannot do; fq_pie's `flows` cannot be changed in place;
 /// and etf has no change operation, where the method promises a recreate.
+/// `tc::every_qdisc_kind_replaces_itself` does this for every kind.
 #[tokio::test]
 async fn replacing_a_qdisc_with_one_of_its_own_kind_succeeds() -> nlink::Result<()> {
     require_root!();
-    nlink::require_modules!("dummy", "sch_drr", "sch_fq_pie", "sch_etf");
+    nlink::require_modules!("dummy", "sch_drr", "sch_fq_pie", "sch_etf", "sch_ingress");
     let (ns, conn) = two_dummies("rg-replace")?;
 
     // tc's own replace of a drr over a drr works: that is the expectation.
@@ -473,8 +475,7 @@ async fn replacing_a_qdisc_with_one_of_its_own_kind_succeeds() -> nlink::Result<
         DrrConfig::parse_params(&[])?,
     )
     .await?;
-    known_bug!(
-        954,
+    assert!(
         drr.is_ok(),
         "a drr replaces a drr, as with tc (got {})",
         said(&drr)
@@ -482,21 +483,55 @@ async fn replacing_a_qdisc_with_one_of_its_own_kind_succeeds() -> nlink::Result<
 
     let flows = || FqPieConfig::parse_params(&["flows", "1024"]);
     let (fq_pie, _) = add_then_replace(&ns, &conn, flows()?, flows()?).await?;
-    known_bug!(
-        954,
+    assert!(
         fq_pie.is_ok(),
         "an fq_pie with `flows 1024` replaces one with the same flows (got {})",
         said(&fq_pie)
+    );
+    // Another `flows` needs a new qdisc, and gets one.
+    let (resized, shown) = add_then_replace(
+        &ns,
+        &conn,
+        flows()?,
+        FqPieConfig::parse_params(&["flows", "512"])?,
+    )
+    .await?;
+    let now = word_after(&shown, "flows");
+    assert!(
+        resized.is_ok() && now.as_deref() == Some("512"),
+        "an fq_pie replace with other flows takes effect (got {}, flows {now:?})",
+        said(&resized)
     );
 
     let etf = |delta| EtfConfig::parse_params(&["clockid", "CLOCK_TAI", "delta", delta]);
     let (replaced, shown) = add_then_replace(&ns, &conn, etf("100000")?, etf("200000")?).await?;
     let delta = word_after(&shown, "delta");
-    known_bug!(
-        954,
+    assert!(
         replaced.is_ok() && delta.as_deref() == Some("200000"),
         "an etf replace with another delta takes effect (got {}, delta {delta:?})",
         said(&replaced)
+    );
+
+    // The short form puts a clsact at its hook, not at the root, over
+    // nothing, over itself and over an ingress.
+    let hook = || tc_show(&ns, "qdisc", "d1");
+    for step in ["over nothing", "over a clsact"] {
+        let replaced = conn.replace_qdisc("d1", ClsactConfig::new()).await;
+        assert!(
+            replaced.is_ok() && hook().contains("qdisc clsact ffff:"),
+            "replace_qdisc installs a clsact {step} (got {}): {}",
+            said(&replaced),
+            hook()
+        );
+    }
+    conn.del_qdisc("d1", TcHandle::INGRESS).await?;
+    conn.add_qdisc("d1", IngressConfig::new()).await?;
+    let replaced = conn.replace_qdisc("d1", ClsactConfig::new()).await;
+    assert!(
+        replaced.is_ok() && hook().contains("qdisc clsact ffff:"),
+        "replace_qdisc puts a clsact over an ingress (got {}): {}",
+        said(&replaced),
+        hook()
     );
     Ok(())
 }

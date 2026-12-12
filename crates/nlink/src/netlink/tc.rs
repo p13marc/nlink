@@ -125,6 +125,12 @@ pub enum InPlace {
     /// the same request, so the slot is never bare: the kind has no change
     /// operation, or a parameter only creation honours differs.
     Recreate,
+    /// The live qdisc is deleted and a new one added, so the slot is bare
+    /// in between: the kind has no change operation, and it keeps state on
+    /// the device that tearing down the old qdisc after the new one is in
+    /// would undo. An `mqprio` grafted over an `mqprio` loses its traffic
+    /// classes, which `mqprio_destroy` resets (#954).
+    Reinstall,
 }
 
 /// The handle a classful qdisc gets at the root when none is given:
@@ -182,9 +188,10 @@ pub trait QdiscConfig: Send + Sync {
     /// this kind already in the slot (#486).
     ///
     /// Default [`InPlace::Change`]: the kernel's `qdisc_change` takes the
-    /// new parameters. Kinds without a change operation (`htb`, `sfq`)
-    /// return [`InPlace::Recreate`], as does `fq_codel` when the declared
-    /// `flows` — which only `init` honours — differs from the live one.
+    /// new parameters. Kinds without a change operation (`htb`, `sfq`,
+    /// `etf`) return [`InPlace::Recreate`], as do `fq_codel` and `fq_pie`
+    /// when the declared `flows` — which only `init` honours — differs
+    /// from the live one. `mqprio` returns [`InPlace::Reinstall`].
     fn in_place(&self, live: &TcMessage) -> InPlace {
         let _ = live;
         InPlace::Change
@@ -2128,6 +2135,13 @@ impl QdiscConfig for MqConfig {
         "mq"
     }
 
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
+    }
+
     /// Classful: `1:` at the root unless a handle is given.
     fn default_handle(&self) -> Option<TcHandle> {
         Some(CLASSFUL_ROOT_HANDLE)
@@ -4024,6 +4038,13 @@ impl QdiscConfig for PfifoFastConfig {
         "pfifo_fast"
     }
 
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
+    }
+
     fn write_options(&self, _builder: &mut MessageBuilder) -> Result<()> {
         // pfifo_fast ignores TCA_OPTIONS — bands and priomap are
         // hardcoded kernel-side. Send no options.
@@ -4949,12 +4970,40 @@ impl QdiscConfig for FqPieConfig {
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_fq_pie(builder, true)
+    }
+
+    fn write_change_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_fq_pie(builder, false)
+    }
+
+    /// `flows` sizes the flow table, which only `fq_pie_init` allocates: a
+    /// different value needs a new qdisc (#954, as fq_codel in #486).
+    fn in_place(&self, live: &TcMessage) -> InPlace {
+        let live_flows = match live.options() {
+            Some(crate::netlink::tc_options::QdiscOptions::FqPie(o)) => Some(o.flows),
+            _ => None,
+        };
+        match self.flows {
+            Some(want) if live_flows != Some(want) => InPlace::Recreate,
+            _ => InPlace::Change,
+        }
+    }
+}
+
+impl FqPieConfig {
+    /// `with_flows`: `false` for a change to a live fq_pie, whose
+    /// `fq_pie_change` refuses `TCA_FQ_PIE_FLOWS` outright, even with the
+    /// live value: "Number of flows cannot be changed" (#954).
+    fn write_fq_pie(&self, builder: &mut MessageBuilder, with_flows: bool) -> Result<()> {
         use super::types::tc::qdisc::fq_pie;
 
         if let Some(limit) = self.limit {
             builder.append_attr_u32(fq_pie::TCA_FQ_PIE_LIMIT, limit.as_u32());
         }
-        if let Some(flows) = self.flows {
+        if let Some(flows) = self.flows
+            && with_flows
+        {
             builder.append_attr_u32(fq_pie::TCA_FQ_PIE_FLOWS, flows);
         }
         if let Some(target) = self.target {
@@ -5052,6 +5101,13 @@ impl QdiscConfig for IngressConfig {
         "ingress"
     }
 
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
+    }
+
     /// `TC_H_INGRESS` — the only parent the kernel accepts here.
     /// `TC_H_CLSACT` is an alias of it.
     fn fixed_parent(&self) -> Option<TcHandle> {
@@ -5110,6 +5166,13 @@ impl ClsactConfig {
 impl QdiscConfig for ClsactConfig {
     fn kind(&self) -> &'static str {
         "clsact"
+    }
+
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
     }
 
     /// `TC_H_INGRESS` — the only parent the kernel accepts here.
@@ -6313,6 +6376,13 @@ impl QdiscConfig for DrrConfig {
         "drr"
     }
 
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
+    }
+
     /// Classful: `1:` at the root unless a handle is given.
     fn default_handle(&self) -> Option<TcHandle> {
         Some(CLASSFUL_ROOT_HANDLE)
@@ -6386,6 +6456,13 @@ impl QfqConfig {
 impl QdiscConfig for QfqConfig {
     fn kind(&self) -> &'static str {
         "qfq"
+    }
+
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
     }
 
     /// Classful: `1:` at the root unless a handle is given.
@@ -7461,6 +7538,14 @@ impl QdiscConfig for MqprioConfig {
         "mqprio"
     }
 
+    /// `sch_mqprio` has no change operation: "Change operation not supported
+    /// by specified qdisc". And a new one cannot be grafted over the live
+    /// one: destroying the old mqprio resets the device's traffic classes,
+    /// the new one's included (#954).
+    fn in_place(&self, _live: &TcMessage) -> InPlace {
+        InPlace::Reinstall
+    }
+
     /// Classful: `1:` at the root unless a handle is given.
     fn default_handle(&self) -> Option<TcHandle> {
         Some(CLASSFUL_ROOT_HANDLE)
@@ -8249,6 +8334,12 @@ fn parse_etf_clockid(s: &str) -> Result<i32> {
 impl QdiscConfig for EtfConfig {
     fn kind(&self) -> &'static str {
         "etf"
+    }
+
+    /// `sch_etf` has no change operation: "Change operation not supported
+    /// by specified qdisc" (#954).
+    fn in_place(&self, _live: &TcMessage) -> InPlace {
+        InPlace::Recreate
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
@@ -9688,22 +9779,30 @@ impl Connection<Route> {
         )))
     }
 
-    /// Replace a qdisc (add or update) — whatever is in the root slot.
+    /// Replace a qdisc (add or update) — whatever is in the root slot, or
+    /// at the ingress hook for an `ingress` or `clsact`
+    /// ([`QdiscConfig::fixed_parent`]).
     ///
     /// The kernel's answer to a replace depends on the live qdisc, so this
     /// looks first (#486):
     /// - nothing there, or a different kind under its own handle: created
     ///   and grafted in;
     /// - the same kind: changed in place ([`QdiscConfig::in_place`]), with
-    ///   the options in change mode (fq_codel without `flows`);
-    /// - the same kind that cannot change in place (`htb`, `sfq`, fq_codel
-    ///   with a different `flows`), or a different kind at the live
-    ///   qdisc's own handle: a new qdisc is grafted over the live one, so
-    ///   the slot is never bare. A same-kind qdisc with classes is refused
-    ///   instead (`is_not_supported`), because the new one would not have
-    ///   them. fq_codel and sfq are not refused: their classes are the
-    ///   flows that have packets queued, which a recreate drops along with
-    ///   the queue (#596).
+    ///   the options in change mode (fq_codel and fq_pie without `flows`).
+    ///   A kind with no options (`drr`, `qfq`, `mq`, `pfifo_fast`,
+    ///   `ingress`, `clsact`) is left as it is;
+    /// - the same kind that cannot change in place (`htb`, `sfq`, `etf`,
+    ///   fq_codel or fq_pie with a different `flows`), or a different kind
+    ///   at the live qdisc's own handle: a new qdisc is grafted over the
+    ///   live one, so the slot is never bare. A same-kind qdisc with
+    ///   classes is refused instead (`is_not_supported`), because the new
+    ///   one would not have them. fq_codel and sfq are not refused: their
+    ///   classes are the flows that have packets queued, which a recreate
+    ///   drops along with the queue (#596);
+    /// - an `mqprio` over an `mqprio` ([`InPlace::Reinstall`]): the live
+    ///   one is deleted and the new one added, because a graft would leave
+    ///   the device without traffic classes. It is refused when a qdisc
+    ///   was attached to one of its queues.
     ///
     /// # Example
     ///
@@ -9726,8 +9825,10 @@ impl Connection<Route> {
         dev: impl Into<InterfaceRef>,
         config: impl QdiscConfig,
     ) -> Result<()> {
-        self.replace_qdisc_full(dev, TcHandle::ROOT, None, config)
-            .await
+        // As `add_qdisc`: an ingress or clsact goes at its hook, not at the
+        // root, where the kernel can only refuse it (#954).
+        let parent = config.fixed_parent().unwrap_or(TcHandle::ROOT);
+        self.replace_qdisc_full(dev, parent, None, config).await
     }
 
     /// Replace a qdisc with explicit parent and handle.
@@ -9754,7 +9855,8 @@ impl Connection<Route> {
         ifindex: u32,
         config: impl QdiscConfig,
     ) -> Result<()> {
-        self.replace_qdisc_by_index_full(ifindex, TcHandle::ROOT, None, config)
+        let parent = config.fixed_parent().unwrap_or(TcHandle::ROOT);
+        self.replace_qdisc_by_index_full(ifindex, parent, None, config)
             .await
     }
 
@@ -9822,6 +9924,33 @@ impl Connection<Route> {
         // `walk` reports each flow that has packets queued, so a busy one
         // always has some. Recreating them drops the queue, as any graft
         // does (#596).
+        if same_kind && config.in_place(&live) == InPlace::Reinstall {
+            // The kind's classes are the kernel's (mqprio: one per traffic
+            // class and per queue). What a caller can have built is a qdisc
+            // on one of them, which the new qdisc would not have.
+            let attached = self
+                .get_qdiscs_by_index(ifindex)
+                .await?
+                .into_iter()
+                .filter(|q| q.parent().major() == live.handle().major() && q.handle().as_raw() != 0)
+                .count();
+            if attached > 0 {
+                return Err(Error::not_supported(format!(
+                    "replace_qdisc: a {} cannot be changed in place, and replacing it would \
+                     delete the {attached} qdisc(s) attached to it; delete the qdisc and add \
+                     the new one if that is what you want",
+                    config.kind()
+                )));
+            }
+            self.del_qdisc_by_index(ifindex, parent)
+                .await
+                .map_err(|e| e.with_context("replace_qdisc"))?;
+            let fin = handle.unwrap_or(live.handle());
+            return self
+                .send_qdisc(ifindex, parent, fin.as_raw(), replace, &config, false)
+                .await
+                .map_err(|e| e.with_context("replace_qdisc"));
+        }
         if same_kind && !matches!(config.kind(), "fq_codel" | "sfq") {
             let classes = self
                 .get_classes_by_index(ifindex)
@@ -11016,11 +11145,24 @@ mod tests {
         assert_eq!(b.len() - header, TcPlugQopt::SIZE);
         assert_eq!(TcPlugQopt::SIZE, 8);
 
-        // Every other qdisc keeps the nest — the default is not
-        // "skip empty nests", which would break kinds that read their
-        // defaults from one.
+        // A kind with options keeps the nest — the default is not "skip
+        // empty nests", which would break kinds that read their defaults
+        // from one.
         assert!(NetemConfig::new().build().has_options());
-        assert!(IngressConfig::new().has_options());
+        assert!(PrioConfig::new().build().has_options());
+    }
+
+    /// The kinds with no options and no change operation send no nest, as
+    /// tc sends none: with one, a replace over a live qdisc of the kind is
+    /// "Change operation not supported by specified qdisc" (#954).
+    #[test]
+    fn option_less_kinds_send_no_options_nest() {
+        assert!(!DrrConfig::new().has_options());
+        assert!(!QfqConfig::new().has_options());
+        assert!(!MqConfig::new().has_options());
+        assert!(!PfifoFastConfig::new().has_options());
+        assert!(!IngressConfig::new().has_options());
+        assert!(!ClsactConfig::new().has_options());
     }
 
     #[test]
