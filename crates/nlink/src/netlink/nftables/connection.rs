@@ -700,24 +700,28 @@ impl Connection<Nftables> {
     /// describing the existing set — because how an element is written
     /// depends on the set's key type and flags. Elements that do not fit
     /// the set are an error, not something dropped.
+    ///
+    /// Any number of elements: a list past the 64 KiB one message can
+    /// carry is split between several, in one batch, so all of them are
+    /// added or none (#980). The batch is one datagram, and the socket's
+    /// send buffer is grown to hold it; where it cannot be, without
+    /// `CAP_NET_ADMIN` past `net.core.wmem_max`, the call fails with
+    /// [`is_message_too_long`](crate::Error::is_message_too_long) and
+    /// nothing is added.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "add_set_elements"))]
     pub async fn add_set_elements(&self, set: &Set, elements: &[SetElement]) -> Result<()> {
-        let mut builder = MessageBuilder::new(
-            nft_msg_type(NFT_MSG_NEWSETELEM),
-            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
-        );
-        append_set_elements(&mut builder, set, elements, ElementWrite::Add)?;
-        self.nft_request_ack(builder).await
+        let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+        let messages = set_element_messages(NFT_MSG_NEWSETELEM, flags, set, elements, ElementWrite::Add)?;
+        self.nft_request_all(messages).await
     }
 
     /// Delete elements from a set. See [`add_set_elements`](Self::add_set_elements)
     /// for why it takes the [`Set`].
     #[tracing::instrument(level = "debug", skip_all, fields(method = "del_set_elements"))]
     pub async fn del_set_elements(&self, set: &Set, elements: &[SetElement]) -> Result<()> {
-        let mut builder =
-            MessageBuilder::new(nft_msg_type(NFT_MSG_DELSETELEM), NLM_F_REQUEST | NLM_F_ACK);
-        append_set_elements(&mut builder, set, elements, ElementWrite::Delete)?;
-        self.nft_request_ack(builder).await
+        let flags = NLM_F_REQUEST | NLM_F_ACK;
+        let messages = set_element_messages(NFT_MSG_DELSETELEM, flags, set, elements, ElementWrite::Delete)?;
+        self.nft_request_all(messages).await
     }
 
     // =========================================================================
@@ -1049,6 +1053,8 @@ impl Connection<Nftables> {
             .chain(inner_seqs.iter().copied())
             .collect();
         let mut session = self.recv_session_multi(&all_seqs).await?;
+        // The whole batch is one datagram; a long one needs the room.
+        self.socket().reserve_sndbuf(batch.len());
         self.socket().send(&batch).await?;
         let mut replies = BatchReplies::new(begin_seq, &inner_seqs, &messages);
 
@@ -1113,12 +1119,22 @@ impl Connection<Nftables> {
     /// All nftables mutation messages are wrapped in a batch
     /// (NFNL_MSG_BATCH_BEGIN / NFNL_MSG_BATCH_END) because the kernel
     /// requires batch wrapping for mutation operations since Linux 4.6.
-    async fn nft_request_ack(&self, mut builder: MessageBuilder) -> Result<()> {
-        let seq = self.socket().next_seq();
-        builder.set_seq(seq);
-        builder.set_pid(self.socket().pid());
+    async fn nft_request_ack(&self, builder: MessageBuilder) -> Result<()> {
+        self.nft_request_all(vec![builder]).await
+    }
 
-        self.send_batch(vec![builder.finish()]).await
+    /// Send `builders` as one batch: all of them take effect, or none.
+    ///
+    /// A message with a nest past 64 KiB is refused here (#980). Its
+    /// length was clamped, and the kernel read what followed the clamped
+    /// part as top-level attributes; only `Transaction` checked.
+    async fn nft_request_all(&self, builders: Vec<MessageBuilder>) -> Result<()> {
+        let mut messages = Vec::with_capacity(builders.len());
+        for builder in builders {
+            builder.check_size()?;
+            messages.push(builder.finish());
+        }
+        self.send_batch(messages).await
     }
 
     /// Send a single (non-dump) GET and return its one reply:
@@ -2738,23 +2754,23 @@ impl Transaction {
     /// imperative [`Connection::<Nftables>::add_set_elements`](Connection);
     /// an element that does not fit the set fails [`commit`](Self::commit).
     pub fn add_set_elements(mut self, set: &Set, elements: &[SetElement]) -> Self {
-        let mut builder =
-            MessageBuilder::new(nft_msg_type(NFT_MSG_NEWSETELEM), NLM_F_REQUEST | NLM_F_CREATE);
-        match append_set_elements(&mut builder, set, elements, ElementWrite::Add) {
-            Ok(()) => self.push(builder),
+        self.push_elements(NFT_MSG_NEWSETELEM, NLM_F_REQUEST | NLM_F_CREATE, set, elements, ElementWrite::Add);
+        self
+    }
+
+    /// Queue the messages that carry `elements`: more than one for a list
+    /// past 64 KiB (#980).
+    fn push_elements(&mut self, msg_type: u8, flags: u16, set: &Set, elements: &[SetElement], write: ElementWrite) {
+        match set_element_messages(msg_type, flags, set, elements, write) {
+            Ok(messages) => messages.into_iter().for_each(|builder| self.push(builder)),
             Err(e) => self.defer(e),
         }
-        self
     }
 
     /// Add set-element removals to the batch. Mirrors the
     /// imperative [`Connection::<Nftables>::del_set_elements`](Connection).
     pub fn del_set_elements(mut self, set: &Set, elements: &[SetElement]) -> Self {
-        let mut builder = MessageBuilder::new(nft_msg_type(NFT_MSG_DELSETELEM), NLM_F_REQUEST);
-        match append_set_elements(&mut builder, set, elements, ElementWrite::Delete) {
-            Ok(()) => self.push(builder),
-            Err(e) => self.defer(e),
-        }
+        self.push_elements(NFT_MSG_DELSETELEM, NLM_F_REQUEST, set, elements, ElementWrite::Delete);
         self
     }
 
@@ -2763,11 +2779,7 @@ impl Transaction {
     /// an error: `NFT_MSG_DESTROYSETELEM`, kernel 6.3+. Older kernels refuse
     /// the whole batch; see [`kernel_has_destroy`].
     pub fn destroy_set_elements(mut self, set: &Set, elements: &[SetElement]) -> Self {
-        let mut builder = MessageBuilder::new(nft_msg_type(NFT_MSG_DESTROYSETELEM), NLM_F_REQUEST);
-        match append_set_elements(&mut builder, set, elements, ElementWrite::Delete) {
-            Ok(()) => self.push(builder),
-            Err(e) => self.defer(e),
-        }
+        self.push_elements(NFT_MSG_DESTROYSETELEM, NLM_F_REQUEST, set, elements, ElementWrite::Delete);
         self
     }
 
@@ -3075,16 +3087,73 @@ pub(crate) fn check_elements(set: &Set, elements: &[SetElement], write: ElementW
     Ok(())
 }
 
-/// Append the `NFTA_SET_ELEM_LIST_*` header + per-element nest used
-/// by both `NEWSETELEM` and `DELSETELEM` messages. Shared by the
-/// imperative `Connection` methods and the `Transaction` builders so
-/// the wire shape stays identical.
-fn append_set_elements(
-    builder: &mut MessageBuilder,
+/// The most an element list carries in one message, its own 4-byte header
+/// included: an attribute's length is 16 bits, and what follows the
+/// attribute is aligned to 4.
+const ELEMENT_LIST_MAX: usize = (u16::MAX as usize) & !3;
+
+/// The `NEWSETELEM` / `DELSETELEM` / `DESTROYSETELEM` messages that carry
+/// `elements`: one, or as many as it takes to keep each element list under
+/// the 64 KiB an attribute can say (#980). Shared by the imperative
+/// `Connection` methods and the `Transaction` builders, so the wire shape
+/// stays identical; every message goes into the caller's one batch.
+///
+/// One message held every element, whatever their number. Past 65535
+/// bytes of them, about 4095 IPv4 addresses, the list's length was clamped
+/// and the kernel read the rest of the message as top-level attributes: an
+/// error naming a table that exists, or `Ok` with the first 4095 added.
+/// `nft` splits a long list the same way.
+fn set_element_messages(
+    msg_type: u8,
+    flags: u16,
     set: &Set,
     elements: &[SetElement],
     write: ElementWrite,
-) -> Result<()> {
+) -> Result<Vec<MessageBuilder>> {
+    // Each element as its own run of bytes: a range in an interval set is
+    // two wire elements, kept in one message.
+    let mut runs: Vec<Vec<u8>> = Vec::new();
+    for group in wire_elements(set, elements, write)? {
+        let mut scratch = MessageBuilder::new(0, 0);
+        for elem in &group {
+            write_wire_element(&mut scratch, elem)?;
+        }
+        runs.push(scratch.as_bytes()[crate::netlink::message::NLMSG_HDRLEN..].to_vec());
+    }
+
+    let open = |messages: &mut Vec<MessageBuilder>| {
+        let mut builder = MessageBuilder::new(nft_msg_type(msg_type), flags);
+        builder.append(&NfGenMsg::new(set.family));
+        builder.append_attr_str(NFTA_SET_ELEM_LIST_TABLE, &set.table);
+        builder.append_attr_str(NFTA_SET_ELEM_LIST_SET, &set.name);
+        let nest = builder.nest_start(NFTA_SET_ELEM_LIST_ELEMENTS | 0x8000);
+        messages.push(builder);
+        nest
+    };
+    let mut messages = Vec::new();
+    let mut nest = open(&mut messages);
+    let mut used = 4;
+    for run in &runs {
+        if used + run.len() > ELEMENT_LIST_MAX && used > 4 {
+            let last = messages.last_mut().expect("a message is open");
+            last.nest_end(nest);
+            nest = open(&mut messages);
+            used = 4;
+        }
+        messages.last_mut().expect("a message is open").append_bytes(run);
+        used += run.len();
+    }
+    messages.last_mut().expect("a message is open").nest_end(nest);
+    Ok(messages)
+}
+
+/// `elements` as they go on the wire, one group per element: a range in an
+/// interval set is a start and an end.
+fn wire_elements(
+    set: &Set,
+    elements: &[SetElement],
+    write: ElementWrite,
+) -> Result<Vec<Vec<super::interval::WireElement>>> {
     check_elements(set, elements, write)?;
     let in_wire_order: Vec<SetElement>;
     let elements = if set.swaps_range_keys() {
@@ -3104,33 +3173,30 @@ fn append_set_elements(
         ElementWrite::Delete => None,
     };
 
-    let nfgenmsg = NfGenMsg::new(set.family);
-    builder.append(&nfgenmsg);
-    builder.append_attr_str(NFTA_SET_ELEM_LIST_TABLE, &set.table);
-    builder.append_attr_str(NFTA_SET_ELEM_LIST_SET, &set.name);
-
     // An interval set stores a range as a start and an end-plus-one
     // flagged INTERVAL_END (see `interval`) — except one of concatenated
     // keys, which stores it in one element with its inclusive end
     // (KEY_END); other sets one element each.
     // An element's timeout and map data go on its start: the kernel refuses
     // either on an interval end (EINVAL).
-    let wire: Vec<super::interval::WireElement> = if set.ranges_per_field() {
+    let wire = if set.ranges_per_field() {
         elements
             .iter()
-            .map(|e| super::interval::WireElement {
-                key: e.key().to_vec(),
-                key_end: e.key_end().filter(|end| *end != e.key()).map(<[u8]>::to_vec),
-                flags: 0,
-                timeout: carry(e).0,
-                data: carry(e).1,
-                comment: comment(e),
+            .map(|e| {
+                vec![super::interval::WireElement {
+                    key: e.key().to_vec(),
+                    key_end: e.key_end().filter(|end| *end != e.key()).map(<[u8]>::to_vec),
+                    flags: 0,
+                    timeout: carry(e).0,
+                    data: carry(e).1,
+                    comment: comment(e),
+                }]
             })
             .collect()
     } else if set.flags.contains(SetFlags::INTERVAL) {
         elements
             .iter()
-            .flat_map(|e| {
+            .map(|e| {
                 let mut wire = super::interval::lower(&super::interval::range_of(e));
                 (wire[0].timeout, wire[0].data) = carry(e);
                 wire[0].comment = comment(e);
@@ -3140,54 +3206,57 @@ fn append_set_elements(
     } else {
         elements
             .iter()
-            .map(|e| super::interval::WireElement {
-                key: e.key().to_vec(),
-                key_end: None,
-                flags: 0,
-                timeout: carry(e).0,
-                data: carry(e).1,
-                comment: comment(e),
+            .map(|e| {
+                vec![super::interval::WireElement {
+                    key: e.key().to_vec(),
+                    key_end: None,
+                    flags: 0,
+                    timeout: carry(e).0,
+                    data: carry(e).1,
+                    comment: comment(e),
+                }]
             })
             .collect()
     };
-    let elems_nest = builder.nest_start(NFTA_SET_ELEM_LIST_ELEMENTS | 0x8000);
-    for elem in &wire {
-        let elem_nest = builder.nest_start(NFTA_LIST_ELEM | 0x8000);
-        let key_nest = builder.nest_start(NFTA_SET_ELEM_KEY | 0x8000);
-        builder.append_attr(NFTA_DATA_VALUE, &elem.key);
-        builder.nest_end(key_nest);
-        if let Some(end) = &elem.key_end {
-            let end_nest = builder.nest_start(NFTA_SET_ELEM_KEY_END | 0x8000);
-            builder.append_attr(NFTA_DATA_VALUE, end);
-            builder.nest_end(end_nest);
-        }
-        if elem.flags != 0 {
-            builder.append_attr_u32_be(NFTA_SET_ELEM_FLAGS, elem.flags);
-        }
-        if let Some(timeout) = elem.timeout {
-            builder.append_attr_u64_be(NFTA_SET_ELEM_TIMEOUT, super::expr::millis(timeout));
-        }
-        append_comment(builder, NFTA_SET_ELEM_USERDATA, NFTNL_UDATA_COMMENT, elem.comment.as_deref())?;
-        match &elem.data {
-            None => {}
-            Some(SetElementData::Value(value)) => {
-                let nest = builder.nest_start(NFTA_SET_ELEM_DATA | 0x8000);
-                builder.append_attr(NFTA_DATA_VALUE, value);
-                builder.nest_end(nest);
-            }
-            Some(SetElementData::Verdict(verdict)) => {
-                let nest = builder.nest_start(NFTA_SET_ELEM_DATA | 0x8000);
-                super::expr::write_verdict_data(builder, verdict);
-                builder.nest_end(nest);
-            }
-            // An object map names the object outside the data nest.
-            Some(SetElementData::Object(name)) => {
-                builder.append_attr_str(NFTA_SET_ELEM_OBJREF, name);
-            }
-        }
-        builder.nest_end(elem_nest);
+    Ok(wire)
+}
+
+/// One element of an `NFTA_SET_ELEM_LIST_ELEMENTS` nest.
+fn write_wire_element(builder: &mut MessageBuilder, elem: &super::interval::WireElement) -> Result<()> {
+    let elem_nest = builder.nest_start(NFTA_LIST_ELEM | 0x8000);
+    let key_nest = builder.nest_start(NFTA_SET_ELEM_KEY | 0x8000);
+    builder.append_attr(NFTA_DATA_VALUE, &elem.key);
+    builder.nest_end(key_nest);
+    if let Some(end) = &elem.key_end {
+        let end_nest = builder.nest_start(NFTA_SET_ELEM_KEY_END | 0x8000);
+        builder.append_attr(NFTA_DATA_VALUE, end);
+        builder.nest_end(end_nest);
     }
-    builder.nest_end(elems_nest);
+    if elem.flags != 0 {
+        builder.append_attr_u32_be(NFTA_SET_ELEM_FLAGS, elem.flags);
+    }
+    if let Some(timeout) = elem.timeout {
+        builder.append_attr_u64_be(NFTA_SET_ELEM_TIMEOUT, super::expr::millis(timeout));
+    }
+    append_comment(builder, NFTA_SET_ELEM_USERDATA, NFTNL_UDATA_COMMENT, elem.comment.as_deref())?;
+    match &elem.data {
+        None => {}
+        Some(SetElementData::Value(value)) => {
+            let nest = builder.nest_start(NFTA_SET_ELEM_DATA | 0x8000);
+            builder.append_attr(NFTA_DATA_VALUE, value);
+            builder.nest_end(nest);
+        }
+        Some(SetElementData::Verdict(verdict)) => {
+            let nest = builder.nest_start(NFTA_SET_ELEM_DATA | 0x8000);
+            super::expr::write_verdict_data(builder, verdict);
+            builder.nest_end(nest);
+        }
+        // An object map names the object outside the data nest.
+        Some(SetElementData::Object(name)) => {
+            builder.append_attr_str(NFTA_SET_ELEM_OBJREF, name);
+        }
+    }
+    builder.nest_end(elem_nest);
     Ok(())
 }
 
@@ -4129,16 +4198,17 @@ mod transaction_tests {
     fn parse_set_elements_skips_malformed_and_extracts_keys() {
         // Build a minimal ELEMENTS nest by hand via the shared writer,
         // then confirm the parser pulls exactly the key bytes.
-        let mut builder = MessageBuilder::new(nft_msg_type(NFT_MSG_NEWSETELEM), NLM_F_REQUEST);
         let set = Set::new("t", "s").key_type(SetKeyType::InetService);
-        super::append_set_elements(
-            &mut builder,
+        let mut messages = super::set_element_messages(
+            NFT_MSG_NEWSETELEM,
+            NLM_F_REQUEST,
             &set,
             &[SetElement::port(80), SetElement::port(443)],
             super::ElementWrite::Add,
         )
         .unwrap();
-        let msg = builder.finish();
+        assert_eq!(messages.len(), 1);
+        let msg = messages.remove(0).finish();
         let body = body_after_nfgenmsg(&msg);
         let mut out = Vec::new();
         super::parse_set_elements(body, &mut out);
@@ -4150,6 +4220,50 @@ mod transaction_tests {
         let mut none = Vec::new();
         super::parse_set_elements(&[0x01, 0x00, 0xff], &mut none);
         assert!(none.is_empty());
+    }
+
+    /// #980: a list past 64 KiB goes out as several messages, none with a
+    /// clamped nest, that hold every element in order between them.
+    #[test]
+    fn a_long_element_list_is_split_between_messages() {
+        let set = Set::new("t", "s").key_type(SetKeyType::InetService);
+        let ports: Vec<SetElement> = (0..5000u16).map(SetElement::port).collect();
+        let messages =
+            super::set_element_messages(NFT_MSG_NEWSETELEM, NLM_F_REQUEST, &set, &ports, super::ElementWrite::Add)
+                .unwrap();
+        // 16 bytes an element: 80000 in all, 65532 at most in one list.
+        assert_eq!(messages.len(), 2);
+        let mut back = Vec::new();
+        for builder in messages {
+            assert_eq!(builder.oversized_nest(), None);
+            let msg = builder.finish();
+            let body = body_after_nfgenmsg(&msg);
+            let table = find_attr(body, NFTA_SET_ELEM_LIST_TABLE).expect("each message names the table");
+            assert_eq!(&table[..table.len() - 1], b"t");
+            let list = find_attr(body, NFTA_SET_ELEM_LIST_ELEMENTS).expect("each message has a list");
+            assert!(list.len() + 4 <= super::ELEMENT_LIST_MAX, "{}", list.len());
+            super::parse_set_elements(body, &mut back);
+        }
+        assert_eq!(back, ports);
+
+        // A range's start and end stay in one message.
+        let set = Set::new("t", "r").key_type(SetKeyType::InetService).interval();
+        let ranges: Vec<SetElement> = (0..4000u16).map(|i| SetElement::port_range(i * 10, i * 10 + 5)).collect();
+        let messages =
+            super::set_element_messages(NFT_MSG_NEWSETELEM, NLM_F_REQUEST, &set, &ranges, super::ElementWrite::Add)
+                .unwrap();
+        assert!(messages.len() > 1);
+        for builder in messages {
+            let msg = builder.finish();
+            let mut wire = Vec::new();
+            super::parse_set_elements(body_after_nfgenmsg(&msg), &mut wire);
+            assert_eq!(wire.len() % 2, 0, "a message holds whole ranges");
+        }
+
+        // An empty list is still one message, as before.
+        let none = super::set_element_messages(NFT_MSG_DELSETELEM, NLM_F_REQUEST, &set, &[], super::ElementWrite::Delete)
+            .unwrap();
+        assert_eq!(none.len(), 1);
     }
 
     #[test]

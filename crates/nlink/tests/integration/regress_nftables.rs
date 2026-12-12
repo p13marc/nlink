@@ -29,10 +29,20 @@ fn ruleset(name: &str, script: &str) -> nlink::Result<(TestNamespace, Connection
     Ok((ns, nft))
 }
 
-/// #980: one `add_set_elements` call with 5000 elements adds 5000. The
-/// element nest passed 64 KiB, its length was clamped, and the kernel read
-/// the rest as top-level attributes: an error naming a missing table, or
-/// `Ok` with 4095 elements.
+/// How many elements `nft` lists in `ip t s`.
+fn held(ns: &TestNamespace) -> nlink::Result<usize> {
+    let listed = ns.exec("nft", &["-j", "list", "set", "ip", "t", "s"])?;
+    let listed: serde_json::Value = serde_json::from_str(&listed).expect("nft prints JSON");
+    Ok(listed["nftables"]
+        .as_array()
+        .and_then(|objects| objects.iter().find_map(|o| o["set"]["elem"].as_array()))
+        .map_or(0, Vec::len))
+}
+
+/// #980: one `add_set_elements` call with 5000 elements adds 5000, and one
+/// delete removes them. The element nest passed 64 KiB, its length was
+/// clamped, and the kernel read the rest as top-level attributes: an error
+/// naming a missing table, or `Ok` with 4095 elements.
 #[tokio::test]
 async fn five_thousand_set_elements_in_one_call_are_all_added() -> nlink::Result<()> {
     require_root!();
@@ -44,25 +54,96 @@ async fn five_thousand_set_elements_in_one_call_are_all_added() -> nlink::Result
     let set = Set::new("t", "s")
         .family(Family::Ip)
         .key_type(SetKeyType::Ipv4Addr);
-    let elements: Vec<SetElement> = (0..5000u32)
-        .map(|i| SetElement::ipv4(Ipv4Addr::from(0x0a00_0000 + i)))
-        .collect();
+    // Both of the issue's shapes: 10.0.x.y was refused for a table "that
+    // does not exist", 192.168.x.y was `Ok` with 4095 added.
+    for base in [0x0a00_0000u32, 0xc0a8_0000] {
+        let elements: Vec<SetElement> = (0..5000u32)
+            .map(|i| SetElement::ipv4(Ipv4Addr::from(base + i)))
+            .collect();
 
-    let added = nft.add_set_elements(&set, &elements).await;
+        nft.add_set_elements(&set, &elements).await?;
+        assert_eq!(held(&ns)?, 5000, "5000 elements added in one call are in the set");
+        assert_eq!(nft.list_set_elements("t", "s", Family::Ip).await?.len(), 5000);
 
-    let listed = ns.exec("nft", &["-j", "list", "set", "ip", "t", "s"])?;
-    let listed: serde_json::Value = serde_json::from_str(&listed).expect("nft prints JSON");
-    let held = listed["nftables"]
-        .as_array()
-        .and_then(|objects| objects.iter().find_map(|o| o["set"]["elem"].as_array()))
-        .map_or(0, Vec::len);
-    known_bug!(
-        980,
-        added.is_ok() && held == 5000,
-        "5000 elements added in one call are in the set (got {}; nft lists {held})",
-        said(&added)
-    );
+        // All but the last, so a delete that took everything would show.
+        nft.del_set_elements(&set, &elements[..4999]).await?;
+        assert_eq!(held(&ns)?, 1, "4999 elements deleted in one call are gone, the other is not");
+        nft.del_set_elements(&set, &elements[4999..]).await?;
+    }
     Ok(())
+}
+
+/// #980: an interval set's ranges are split between messages too, each
+/// with its end, and the batch is still one: a range the kernel refuses
+/// leaves none of the others behind.
+#[tokio::test]
+async fn a_long_list_of_ranges_is_added_whole_or_not_at_all() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let (ns, nft) = ruleset(
+        "rg-nftbigranges",
+        "table ip t {\n set s { type ipv4_addr; flags interval; }\n}\n",
+    )?;
+    let set = Set::new("t", "s")
+        .family(Family::Ip)
+        .key_type(SetKeyType::Ipv4Addr)
+        .interval();
+    // 10.x.y.0-10.x.y.9, 6000 of them: two wire elements each.
+    let range = |i: u32| {
+        let start = 0x0a00_0000 + (i << 8);
+        SetElement::ipv4_range(Ipv4Addr::from(start), Ipv4Addr::from(start + 9))
+    };
+    let ranges: Vec<SetElement> = (0..6000).map(range).collect();
+
+    nft.add_set_elements(&set, &ranges).await?;
+    assert_eq!(held(&ns)?, 6000, "6000 ranges added in one call are in the set");
+    let back = nft.list_set_elements("t", "s", Family::Ip).await?;
+    assert_eq!(back.len(), 6000);
+    assert!(
+        back.iter().all(|e| e.key_end().is_some_and(|end| end[3] == 9)),
+        "every range ends where it was declared"
+    );
+
+    // A second list whose last range overlaps one that is there: the kernel
+    // refuses it, and with it every message of the batch.
+    let mut more: Vec<SetElement> = (6000..12000).map(range).collect();
+    more.push(SetElement::ipv4_range(
+        Ipv4Addr::new(10, 0, 0, 5),
+        Ipv4Addr::new(10, 0, 0, 20),
+    ));
+    let refused = nft.add_set_elements(&set, &more).await;
+    assert!(refused.is_err(), "an overlapping range is refused");
+    assert_eq!(held(&ns)?, 6000, "and none of the list it came in was added");
+    Ok(())
+}
+
+/// #980: a declared set past both limits, the 64 KiB of one element list
+/// and the 208 KiB of a socket's default send buffer, converges.
+#[tokio::test]
+async fn a_declared_set_of_twenty_thousand_elements_converges() -> nlink::Result<()> {
+    use nlink::netlink::nftables::config::NftablesConfig;
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let ns = TestNamespace::new("rg-nftdeclbig")?;
+    let declared = |count: u32| {
+        NftablesConfig::new().table("t", Family::Ip, move |t| {
+            t.set("s", move |s| {
+                s.key_type(SetKeyType::Ipv4Addr)
+                    .elements((0..count).map(|i| SetElement::ipv4(Ipv4Addr::from(0x0a00_0000 + i))))
+            })
+        })
+    };
+
+    // 20000, then 15000 of them: 5000 deletes in one batch as well.
+    let steps = [declared(20_000), declared(15_000)];
+    crate::common::converge::assert_transition(&ns, &steps, false, async |i, _| {
+        let want = [20_000, 15_000][i];
+        match held(&ns) {
+            Ok(have) if have == want => Ok(()),
+            other => Err(format!("nft lists {other:?} elements, not {want}")),
+        }
+    })
+    .await
 }
 
 /// #981: a catch-all element reads back with its data. The read built it

@@ -590,6 +590,30 @@ impl NetlinkSocket {
         }
     }
 
+    /// Make room in the send buffer for one datagram of `len` bytes.
+    ///
+    /// The kernel refuses a netlink datagram longer than the socket's
+    /// send buffer less 32 bytes (`EMSGSIZE`), and the default buffer is
+    /// 212992 bytes. An nftables batch is one datagram however many
+    /// messages it holds, so a batch that adds some 13000 addresses to a
+    /// set did not fit (#980). `nft` grows the buffer to its batch, and so
+    /// does this: `SO_SNDBUFFORCE` first, which needs `CAP_NET_ADMIN` in
+    /// the initial user namespace, then `SO_SNDBUF`, which stops at
+    /// `net.core.wmem_max`. Best effort: where neither is enough the send
+    /// itself fails, with `EMSGSIZE`.
+    pub(crate) fn reserve_sndbuf(&self, len: usize) {
+        let fd = self.as_raw_fd();
+        let fits = |fd| Self::get_sock_int(fd, libc::SO_SNDBUF).is_ok_and(|have| len + 32 <= have as usize);
+        if fits(fd) {
+            return;
+        }
+        // The kernel doubles what it is given.
+        let want = libc::c_int::try_from(len + 32).unwrap_or(libc::c_int::MAX);
+        if Self::set_sock_int(fd, libc::SO_SNDBUFFORCE, want).is_err() || !fits(fd) {
+            let _ = Self::set_sock_int(fd, libc::SO_SNDBUF, want);
+        }
+    }
+
     /// Read the granted receive-buffer size (`getsockopt(SO_RCVBUF)`).
     ///
     /// This is the kernel's internal `sk_rcvbuf`, i.e. **twice** the
