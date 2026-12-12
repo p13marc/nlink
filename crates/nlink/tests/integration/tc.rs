@@ -3048,6 +3048,28 @@ async fn a_pinned_bpf_program_attaches_as_filter_and_action() -> Result<()> {
     assert!(ingress.contains(" bpf ") && ingress.contains("direct-action"), "{ingress}");
     let egress = ns.exec("tc", &["filter", "show", "dev", "dummy0", "egress"])?;
     assert!(egress.contains("bpf pinned_act"), "{egress}");
+
+    // #968: `detach_bpf` takes the hook's bpf filters, in every chain, and
+    // nothing else there. It used to flush the hook.
+    use nlink::netlink::filter::BpfDirection;
+    let in_chain = BpfFilter::from_pinned(&classifier.path)?.direct_action().chain(2).build();
+    conn.add_filter("dummy0", TcHandle::CLSACT_INGRESS, in_chain).await?;
+    ns.exec(
+        "tc",
+        &[
+            "filter", "add", "dev", "dummy0", "ingress", "pref", "7", "protocol", "ip", "flower",
+            "ip_proto", "udp", "action", "pass",
+        ],
+    )?;
+    assert_eq!(conn.list_bpf_programs("dummy0").await?.len(), 2);
+    conn.detach_bpf("dummy0", BpfDirection::Ingress).await?;
+    let ingress = ns.exec("tc", &["filter", "show", "dev", "dummy0", "ingress"])?;
+    assert!(!ingress.contains(" bpf ") && ingress.contains("flower"), "{ingress}");
+    assert!(conn.list_bpf_programs("dummy0").await?.is_empty());
+    // A matchall whose action is a program is not a bpf filter.
+    conn.detach_bpf("dummy0", BpfDirection::Egress).await?;
+    let egress = ns.exec("tc", &["filter", "show", "dev", "dummy0", "egress"])?;
+    assert!(egress.contains("bpf pinned_act"), "{egress}");
     Ok(())
 }
 

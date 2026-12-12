@@ -664,6 +664,8 @@ impl FilterSpec {
 /// A filter config behind a box, for one that is resolved at apply.
 pub(crate) trait FilterConfigBoxed: Send + Sync {
     fn set_protocol(&mut self, protocol: EthProto);
+    /// The handle the kind derives from what it matches (an fw's mark).
+    fn derived_handle(&self) -> Option<TcHandle>;
     fn write(&self, b: &mut MessageBuilder) -> Result<()>;
     fn install<'a>(
         &'a self,
@@ -678,6 +680,9 @@ pub(crate) trait FilterConfigBoxed: Send + Sync {
 impl<F: FilterConfig + Clone + 'static> FilterConfigBoxed for F {
     fn set_protocol(&mut self, protocol: EthProto) {
         FilterConfig::set_protocol(self, protocol);
+    }
+    fn derived_handle(&self) -> Option<TcHandle> {
+        self.default_handle()
     }
     fn write(&self, b: &mut MessageBuilder) -> Result<()> {
         self.write_options(b)
@@ -1113,6 +1118,11 @@ impl DeclaredFilter {
             return false;
         };
         cfg.set_protocol(self.protocol);
+        // A filter named by what it matches (an fw's mark is its handle)
+        // is another filter under another handle.
+        if cfg.derived_handle().is_some_and(|h| h != live.handle()) {
+            return false;
+        }
         let mut b = MessageBuilder::new(0, 0);
         let start = b.len();
         if cfg.write(&mut b).is_err() {
@@ -1715,6 +1725,18 @@ async fn apply_tree(
             let missing = f.spec.device_names().into_iter().find(|d| !names.contains_key(*d));
             conn.interface_not_found(missing.unwrap_or_default())
         })?;
+        // An fw filter is named by the mark it matches, and the kernel
+        // answers one without it with a bare EINVAL (#968).
+        if matches!(f.spec, FilterSpec::Fw(_)) && cfg.derived_handle().is_none() {
+            return Err(Error::invalid_message(format!(
+                "tc {}: fw filter at {} prio {}: an fw filter needs the mark it matches (`FwFilter::mark`, \
+                 or `handle <mark>` in its params)",
+                diff.dev,
+                f.parent,
+                f.priority.as_u16()
+            ))
+            .with_object(filter(f.parent, f.priority, f.protocol)));
+        }
         // A filter of the same name that differs goes first: the kernel
         // refuses another kind at a priority and protocol, and a replace
         // keeps what it is not sent.

@@ -109,6 +109,23 @@ pub(crate) fn verdict_token(action: i32) -> Option<&'static str> {
     })
 }
 
+/// The error for a goto to a chain past the 28 bits a verdict carries
+/// (`TC_ACT_EXT_VAL_MASK`), which tc refuses as an illegal chain index.
+fn goto_chain_past_limit(kind: &str, chain: u32) -> Error {
+    Error::invalid_message(format!(
+        "{kind}: goto_chain {chain} is out of range (a chain index is at most {})",
+        action::TC_ACT_EXT_VAL_MASK
+    ))
+}
+
+/// `chain`, if a goto can name it; [`goto_chain_past_limit`] otherwise.
+pub(crate) fn goto_chain_index(kind: &str, chain: u32) -> Result<u32> {
+    match action::tc_act_goto_chain(chain) {
+        Some(_) => Ok(chain),
+        None => Err(goto_chain_past_limit(kind, chain)),
+    }
+}
+
 /// [`verdict_token`], or an error naming `kind`.
 fn verdict_param(kind: &str, action: i32) -> Result<String> {
     verdict_token(action).map(str::to_string).ok_or_else(|| {
@@ -200,6 +217,9 @@ pub struct GactAction {
     prob_val: u16,
     /// Action to take on probability match.
     prob_action: i32,
+    /// The chain [`goto_chain`](Self::goto_chain) was given, when a verdict
+    /// has no room for it: the action is refused when it is written.
+    chain_past_limit: Option<u32>,
 }
 
 impl GactAction {
@@ -210,6 +230,7 @@ impl GactAction {
             prob_type: gact::PGACT_NONE,
             prob_val: 0,
             prob_action: action::TC_ACT_OK,
+            chain_past_limit: None,
         }
     }
 
@@ -242,9 +263,28 @@ impl GactAction {
     ///
     /// This transfers packet processing to the specified chain.
     /// Chains provide logical grouping of filters (Linux 4.1+).
+    ///
+    /// A verdict has 28 bits for the chain. One past them
+    /// (`chain > 0x0fff_ffff`) is an error when the action is written, as
+    /// it is in tc; it used to be masked, so chain 2^28 + 5 went in as
+    /// chain 5 (#968).
     pub fn goto_chain(chain: u32) -> Self {
         use super::types::tc::action::tc_act_goto_chain;
-        Self::new(tc_act_goto_chain(chain))
+        match tc_act_goto_chain(chain) {
+            Some(verdict) => Self::new(verdict),
+            None => Self {
+                chain_past_limit: Some(chain),
+                ..Self::new(action::TC_ACT_GOTO_CHAIN)
+            },
+        }
+    }
+
+    /// The error for a goto whose chain a verdict cannot carry.
+    fn check_chain(&self) -> Result<()> {
+        match self.chain_past_limit {
+            Some(chain) => Err(goto_chain_past_limit("gact", chain)),
+            None => Ok(()),
+        }
     }
 
     /// One packet in `one_in_n`, chosen at random, takes `action` instead
@@ -333,6 +373,7 @@ impl GactAction {
                     let s = action_need_value(params, i, "gact", key)?;
                     let chain = action_parse_u32("gact", "goto_chain", s)?;
                     act = Self::goto_chain(chain);
+                    act.check_chain()?;
                     i += 2;
                 }
                 "random" => {
@@ -393,6 +434,7 @@ impl ActionConfig for GactAction {
 
     fn to_params(&self) -> Result<Vec<String>> {
         use super::types::tc::action::{is_goto_chain, tc_act_chain};
+        self.check_chain()?;
         let mut out = if is_goto_chain(self.action) {
             vec!["goto_chain".to_string(), tc_act_chain(self.action).to_string()]
         } else {
@@ -425,6 +467,7 @@ impl ActionConfig for GactAction {
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.check_chain()?;
         let parms = gact::TcGact::new(self.action);
         builder.append_attr(gact::TCA_GACT_PARMS, parms.as_bytes());
 
@@ -6549,18 +6592,34 @@ impl Connection<Route> {
         }
     }
 
-    /// Dump every shared action of a specific kind. Pass `""` to
-    /// dump actions of every kind in one go.
+    /// Dump every shared action of a specific kind. Pass `""` for the
+    /// actions of every kind nlink has a builder for.
+    ///
+    /// The kernel dumps one kind at a time, and answers a request that
+    /// names none with nothing, which is what `""` used to return (#968).
+    /// `""` therefore asks once per kind, in the order of the kinds'
+    /// builders in this module; a kind whose module is not loaded has no
+    /// actions and adds none.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "dump_actions", kind = %kind))]
     pub async fn dump_actions(&self, kind: &str) -> Result<Vec<ActionMessage>> {
+        if !kind.is_empty() {
+            return self.dump_actions_of(kind).await;
+        }
+        let mut actions = Vec::new();
+        for kind in ACTION_KINDS {
+            actions.extend(self.dump_actions_of(kind).await?);
+        }
+        Ok(actions)
+    }
+
+    /// One `RTM_GETACTION` dump: the shared actions of `kind`.
+    async fn dump_actions_of(&self, kind: &str) -> Result<Vec<ActionMessage>> {
         let mut b = dump_request(NlMsgType::RTM_GETACTION);
         b.append(&TcaMsg::default());
 
         let tab = b.nest_start(TCA_ACT_TAB);
         let act = b.nest_start(1);
-        if !kind.is_empty() {
-            b.append_attr(TCA_ACT_KIND, kind.as_bytes());
-        }
+        b.append_attr(TCA_ACT_KIND, kind.as_bytes());
         b.nest_end(act);
         b.nest_end(tab);
 
@@ -6835,6 +6894,13 @@ fn parse_action_messages(msg: &[u8]) -> Vec<ActionMessage> {
     }
     out
 }
+
+/// The action kinds nlink has a builder for: what
+/// [`Connection::dump_actions`] asks for when it is given no kind.
+const ACTION_KINDS: &[&str] = &[
+    "gact", "mirred", "police", "vlan", "mpls", "skbmod", "skbedit", "nat", "tunnel_key",
+    "connmark", "csum", "ctinfo", "ife", "gate", "sample", "ct", "pedit", "bpf", "simple",
+];
 
 /// The option attributes that carry a kind's parameters struct, which
 /// starts with the action's index (`struct tc_gen`, or `struct tc_police`):
@@ -7698,6 +7764,41 @@ mod tests {
         let a = GactAction::parse_params(&["goto_chain", "5"]).unwrap();
         let b = GactAction::goto_chain(5);
         assert_eq!(write_options_bytes(&a), write_options_bytes(&b));
+    }
+
+    /// #968: a verdict has 28 bits for a goto's chain. A chain past them
+    /// was masked into them.
+    #[test]
+    fn a_goto_chain_past_28_bits_is_an_error() {
+        let last = (1u32 << 28) - 1;
+        let a = GactAction::parse_params(&["goto_chain", &last.to_string()]).unwrap();
+        assert_eq!(write_options_bytes(&a), write_options_bytes(&GactAction::goto_chain(last)));
+        assert_eq!(ActionConfig::to_params(&a).unwrap(), ["goto_chain", &last.to_string()]);
+
+        for past in [1u32 << 28, (1 << 28) + 5, u32::MAX] {
+            let err = GactAction::parse_params(&["goto_chain", &past.to_string()]).unwrap_err();
+            assert!(err.to_string().contains(&format!("gact: goto_chain {past} is out of range")), "{err}");
+            let built = GactAction::goto_chain(past);
+            let mut b = MessageBuilder::new(0, 0);
+            let err = ActionConfig::write_options(&built, &mut b).unwrap_err();
+            assert!(err.to_string().contains("out of range"), "{err}");
+            assert!(ActionConfig::to_params(&built).is_err());
+        }
+    }
+
+    /// Every kind `dump_actions("")` asks for is one whose index nlink can
+    /// read, and the other way round.
+    #[test]
+    fn the_kinds_dumped_are_the_kinds_known() {
+        for kind in ACTION_KINDS {
+            assert!(parms_attrs(kind).is_some(), "{kind}");
+        }
+        let mut sorted = ACTION_KINDS.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ACTION_KINDS.len(), "a kind is listed twice");
+        assert_eq!(ACTION_KINDS.len(), 19, "a kind added to `parms_attrs` goes in `ACTION_KINDS` too");
+        assert!(parms_attrs("nope").is_none());
     }
 
     #[test]
@@ -8921,8 +9022,12 @@ mod params_tests {
         use crate::netlink::types::tc::action::{is_goto_chain, tc_act_chain, tc_act_goto_chain};
         assert!(!is_goto_chain(action::TC_ACT_UNSPEC));
         assert!(!is_goto_chain(action::TC_ACT_JUMP | 1));
-        assert!(is_goto_chain(tc_act_goto_chain(7)));
-        assert_eq!(tc_act_chain(tc_act_goto_chain(1 << 24)), 1 << 24);
+        assert!(is_goto_chain(tc_act_goto_chain(7).unwrap()));
+        assert_eq!(tc_act_chain(tc_act_goto_chain(1 << 24).unwrap()), 1 << 24);
+        // 28 bits, and no more (#968): the next chain used to wrap to 0.
+        assert_eq!(tc_act_chain(tc_act_goto_chain((1 << 28) - 1).unwrap()), (1 << 28) - 1);
+        assert_eq!(tc_act_goto_chain(1 << 28), None);
+        assert_eq!(tc_act_goto_chain(u32::MAX), None);
     }
 
     #[test]
@@ -8987,7 +9092,7 @@ mod params_tests {
             round_trips(p().conform_pipe()),
             ["rate", "8mbit", "burst", "32kib", "mtu", "2047b", "conform", "pipe", "exceed", "drop"]
         );
-        assert!(ActionConfig::to_params(&p().exceed(action::tc_act_goto_chain(1))).is_err());
+        assert!(ActionConfig::to_params(&p().exceed(action::tc_act_goto_chain(1).unwrap())).is_err());
     }
 
     #[test]
@@ -9009,7 +9114,7 @@ mod params_tests {
         // What `parse_params` refuses, the writer does too.
         assert!(ActionConfig::to_params(&VlanAction::push(5000)).is_err());
         assert!(ActionConfig::to_params(&VlanAction::pop().priority(8)).is_err());
-        let goto = VlanAction::pop().action(action::tc_act_goto_chain(2));
+        let goto = VlanAction::pop().action(action::tc_act_goto_chain(2).unwrap());
         assert!(ActionConfig::to_params(&goto).is_err());
     }
 

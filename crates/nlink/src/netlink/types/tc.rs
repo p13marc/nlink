@@ -2368,10 +2368,15 @@ pub mod action {
     /// Encode a goto_chain action value.
     ///
     /// The chain number is encoded in the lower 28 bits
-    /// (`TC_ACT_EXT_VAL_MASK`); it used to be cut to 24.
+    /// (`TC_ACT_EXT_VAL_MASK`); it used to be cut to 24. `None` for a chain
+    /// that does not fit in them, which tc refuses: it used to be masked,
+    /// so a goto to chain 2^28 + 5 went to chain 5 (#968).
     #[inline]
-    pub const fn tc_act_goto_chain(chain: u32) -> i32 {
-        TC_ACT_GOTO_CHAIN | (chain as i32 & TC_ACT_EXT_VAL_MASK)
+    pub const fn tc_act_goto_chain(chain: u32) -> Option<i32> {
+        if chain > TC_ACT_EXT_VAL_MASK as u32 {
+            return None;
+        }
+        Some(TC_ACT_GOTO_CHAIN | chain as i32)
     }
 
     /// Decode the chain number from a goto_chain action.

@@ -2229,7 +2229,11 @@ impl FlowerFilter {
                     let n: u32 = s.parse().map_err(|_| {
                         Error::invalid_message(format!("flower: invalid {key} `{s}`"))
                     })?;
-                    f = if key == "chain" { f.chain(n) } else { f.goto_chain(n) };
+                    f = if key == "chain" {
+                        f.chain(n)
+                    } else {
+                        f.goto_chain(super::action::goto_chain_index("flower", n)?)
+                    };
                     i += 2;
                 }
                 // tc-flower(8)'s other keys (#827), read as f_flower.c reads
@@ -3634,9 +3638,10 @@ impl MatchallFilter {
                 }
                 "goto_chain" => {
                     let s = need_value()?;
-                    f = f.goto_chain(s.parse().map_err(|_| {
+                    let n: u32 = s.parse().map_err(|_| {
                         Error::invalid_message(format!("matchall: invalid goto_chain `{s}`"))
-                    })?);
+                    })?;
+                    f = f.goto_chain(super::action::goto_chain_index("matchall", n)?);
                     i += 2;
                 }
                 "skip_hw" => {
@@ -3781,6 +3786,8 @@ impl FilterConfig for MatchallFilter {
 #[derive(Debug, Clone)]
 #[must_use = "builders do nothing unless used"]
 pub struct FwFilter {
+    /// The mark it matches, which is the filter's handle.
+    mark: Option<u32>,
     /// Mask for the mark.
     mask: u32,
     /// Target class ID.
@@ -3795,15 +3802,37 @@ pub struct FwFilter {
 impl FwFilter {
     /// Create a new fw filter builder.
     ///
-    /// Note: The firewall mark is specified as the filter handle when calling
-    /// `add_filter_full()`. Use handle format like "10" for fwmark 10.
+    /// An fw filter's handle is the firewall mark it matches. Give it with
+    /// [`mark`](Self::mark), or as the handle of `add_filter_full()`.
     pub fn new() -> Self {
         Self {
+            mark: None,
             mask: 0xFFFFFFFF,
             classid: None,
             chain: None,
             indev: None,
         }
+    }
+
+    /// The firewall mark to match: tc(8)'s `handle <mark> fw`.
+    ///
+    /// The mark is the filter's handle, so this is what `add_filter` and a
+    /// declared tree ([`NetworkConfig::tc`](crate::netlink::config::NetworkConfig::tc))
+    /// send as one; a handle given to `add_filter_full` goes before it. An
+    /// fw filter with a class, a mask or an `indev` needs a mark: the
+    /// kernel refuses handle 0 with options. Until 0.34 the builder had
+    /// nowhere to put it, and a declared fw filter could not install (#968).
+    ///
+    /// ```
+    /// use nlink::TcHandle;
+    /// use nlink::netlink::filter::FwFilter;
+    ///
+    /// // Packets marked 0x10 in their low byte go to class 1:20.
+    /// let fw = FwFilter::new().mark(0x10).mask(0xff).classid(TcHandle::new(1, 0x20));
+    /// ```
+    pub fn mark(mut self, mark: u32) -> Self {
+        self.mark = Some(mark);
+        self
     }
 
     /// Set the mask for the mark.
@@ -3842,6 +3871,9 @@ impl FwFilter {
     ///
     /// Recognised tokens:
     ///
+    /// - `handle <mark>[/<mask>]` — the mark to match and, after a slash,
+    ///   its mask, each a number in any base tc takes. tc(8) writes these
+    ///   words before the kind (`handle 0x10/0xff fw classid 1:20`).
     /// - `classid <handle>` (alias `flowid`) — target class id.
     /// - `mask <hex|dec>` — mask for the firewall mark.
     /// - `indev <dev>` — the device packets arrived on (#829).
@@ -3901,6 +3933,18 @@ impl FwFilter {
                     f = f.indev(need_value()?);
                     i += 2;
                 }
+                "handle" => {
+                    let s = need_value()?;
+                    let (mark, mask) = match s.split_once('/') {
+                        Some((mark, mask)) => (mark, Some(mask)),
+                        None => (s, None),
+                    };
+                    f = f.mark(parse_u32_any("fw", "handle", mark)?);
+                    if let Some(mask) = mask {
+                        f = f.mask(parse_u32_any("fw", "handle mask", mask)?);
+                    }
+                    i += 2;
+                }
                 other => {
                     return Err(Error::invalid_message(format!(
                         "fw: unknown token `{other}`"
@@ -3915,6 +3959,9 @@ impl FwFilter {
     /// its inverse (#645).
     pub fn to_params(&self) -> crate::Result<Vec<String>> {
         let mut out = Vec::new();
+        if let Some(mark) = self.mark {
+            out.extend(["handle".to_string(), format!("0x{mark:x}")]);
+        }
         if let Some(c) = self.classid {
             out.extend(["classid".to_string(), classid_param(c)]);
         }
@@ -3940,6 +3987,11 @@ impl Default for FwFilter {
 impl FilterConfig for FwFilter {
     fn kind(&self) -> &'static str {
         "fw"
+    }
+
+    /// The mark: an fw filter's handle is what it matches (#968).
+    fn default_handle(&self) -> Option<TcHandle> {
+        self.mark.map(TcHandle::from_raw)
     }
 
     fn classid(&self) -> Option<u32> {
@@ -7054,8 +7106,12 @@ impl Connection<Route> {
 
     /// Detach all BPF filters from an interface direction.
     ///
-    /// Flushes all filters attached to the ingress or egress hook of
-    /// the clsact qdisc.
+    /// Removes the `bpf` filters on the ingress or egress hook of the
+    /// clsact qdisc, in every chain, and leaves the hook's other filters
+    /// (a flower, a matchall, even one whose action is a BPF program)
+    /// where they are. Until 0.34 it flushed the hook (#968);
+    /// [`flush_filters`](Self::flush_filters) still does that. A device
+    /// without a clsact qdisc has nothing to detach.
     ///
     /// # Example
     ///
@@ -7088,7 +7144,28 @@ impl Connection<Route> {
             BpfDirection::Ingress => TcHandle::CLSACT_INGRESS,
             BpfDirection::Egress => TcHandle::CLSACT_EGRESS,
         };
-        self.flush_filters_by_index(ifindex, parent).await
+        let filters = match self.get_filters_by_parent_index(ifindex, parent).await {
+            Ok(filters) => filters,
+            // No clsact: nothing is attached.
+            Err(e) if e.is_invalid_argument() || e.is_not_found() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // One kind holds a priority and protocol of a chain, so deleting
+        // those of the bpf filters deletes bpf filters and nothing else.
+        let mut gone = Vec::new();
+        for f in filters.iter().filter(|f| f.kind() == Some("bpf")) {
+            let at = (f.chain().unwrap_or(0), f.protocol(), f.priority());
+            if gone.contains(&at) {
+                continue;
+            }
+            match self.del_filter_in_chain_by_index(ifindex, parent, at.0, at.1, at.2).await {
+                Ok(()) => {}
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e.with_context("detach_bpf")),
+            }
+            gone.push(at);
+        }
+        Ok(())
     }
 
     /// List attached BPF programs on an interface (both directions).
@@ -7844,6 +7921,21 @@ mod tests {
         let f = FwFilter::parse_params(&["classid", "1:10", "mask", "0xff"]).unwrap();
         assert_eq!(f.classid, Some(TcHandle::new(1, 0x10).as_raw()));
         assert_eq!(f.mask, 0xff);
+    }
+
+    /// tc(8)'s `handle <mark>[/<mask>]`, each number in any base (#968).
+    #[test]
+    fn fw_parse_params_handle_is_the_mark_and_its_mask() {
+        let f = FwFilter::parse_params(&["handle", "0x10/0xff", "classid", "1:20"]).unwrap();
+        assert_eq!((f.mark, f.mask), (Some(0x10), 0xff));
+        let f = FwFilter::parse_params(&["handle", "6"]).unwrap();
+        assert_eq!((f.mark, f.mask), (Some(6), 0xFFFF_FFFF));
+        let f = FwFilter::parse_params(&["handle", "010/255"]).unwrap();
+        assert_eq!((f.mark, f.mask), (Some(8), 255));
+        for bad in [&["handle"][..], &["handle", "x"], &["handle", "1/"], &["handle", "1/x"]] {
+            let err = FwFilter::parse_params(bad).unwrap_err().to_string();
+            assert!(err.contains("fw: "), "{bad:?}: {err}");
+        }
     }
 
     #[test]
@@ -9469,6 +9561,14 @@ mod params_tests {
             ["classid", "1:5", "mask", "0xff00"]
         );
         round_trips!(FwFilter, FwFilter::new().chain(4));
+        // The mark is the handle, not an option, and goes round too (#968).
+        let marked = FwFilter::new().mark(0x10).mask(0xff).classid(h(1, 0x20));
+        let tokens = round_trips!(FwFilter, marked.clone());
+        assert_eq!(tokens, ["handle", "0x10", "classid", "1:20", "mask", "0xff"]);
+        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        assert_eq!(FwFilter::parse_params(&refs).unwrap().default_handle(), Some(TcHandle::from_raw(0x10)));
+        assert_eq!(marked.default_handle(), Some(TcHandle::from_raw(0x10)));
+        assert_eq!(FwFilter::new().default_handle(), None);
 
         // Named matches pack into raw keys; nexthdr+ offsets included.
         let named = U32Filter::parse_params(&[
