@@ -11,9 +11,11 @@ found 65 bugs, most of them in methods no test under crates/nlink/tests/
 named at all. This is the ratchet on that number: 402 of 727 functions
 when the gate landed (the baseline's first length).
 
-"Named" is a word match on the function's name in any file under
-crates/nlink/tests/. It cannot prove a test is good; it can prove there is
-none. A name shared by two types is covered when either is tested.
+"Named" is a word match on the function's name in the code of any file
+under crates/nlink/tests/. It cannot prove a test is good; it can prove
+there is none. A name shared by two types is covered when either is tested.
+Comment lines do not count: a test comment that said "reload" covered
+devlink's `reload`, and ten other methods were covered by prose alone.
 
 scripts/audit-test-coverage.baseline lists what had no test when the gate
 landed, as `<file>::<fn>`. The gate fails when:
@@ -35,6 +37,7 @@ TESTS = ROOT / "crates/nlink/tests"
 BASELINE = ROOT / "scripts/audit-test-coverage.baseline"
 FN = re.compile(r"^\s*pub async fn ([a-z_][a-z0-9_]*)", re.M)
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+COMMENT = re.compile(r"^\s*//.*$", re.M)
 HEADER = """\
 # Public async functions that no file under crates/nlink/tests/ names.
 # scripts/audit_test_coverage.py reads this; see its header.
@@ -58,7 +61,7 @@ def declared():
 def named_in_tests():
     words = set()
     for path in TESTS.rglob("*.rs"):
-        words.update(WORD.findall(path.read_text()))
+        words.update(WORD.findall(COMMENT.sub("", path.read_text())))
     return words
 
 
