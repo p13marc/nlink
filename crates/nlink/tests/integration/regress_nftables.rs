@@ -14,7 +14,6 @@ use nlink::netlink::nftables::{
 use nlink::netlink::{Connection, Nftables};
 
 use crate::common::TestNamespace;
-use crate::common::known_bug::said;
 
 /// A namespace with `script` loaded through `nft -f`, and a connection.
 fn ruleset(name: &str, script: &str) -> nlink::Result<(TestNamespace, Connection<Nftables>)> {
@@ -356,37 +355,63 @@ async fn adjacent_ranges_in_an_anonymous_map_read_back_as_two_ranges() -> nlink:
 /// encoder wrote the nflog half or the syslog half and dropped the other.
 #[tokio::test]
 async fn a_log_expr_whose_options_do_not_go_together_is_refused() -> nlink::Result<()> {
+    use nlink::netlink::nftables::LogFlags;
     require_root!();
     nlink::require_modules!("nf_tables", "nft_log", "nfnetlink_log");
     let (ns, nft) = ruleset("rg-nftlog", "table ip t {\n chain a { }\n}\n")?;
     let log = |expr: LogExpr| Rule::new("t", "a").family(Family::Ip).expr(expr);
 
-    // A snaplen and a queue threshold belong to a group, and none is set.
-    let groupless = nft
-        .add_rule(log(LogExpr::new().snaplen(64).queue_threshold(10)))
-        .await;
+    // A snaplen and a queue threshold belong to a group, and none is set;
+    // a level and flags belong to the syslog kind, and a group makes it
+    // nflog.
+    for (mixed, says) in [
+        (LogExpr::new().snaplen(64).queue_threshold(10), "need an nflog group"),
+        (LogExpr::new().queue_threshold(10), "a queue threshold needs an nflog group"),
+        (LogExpr::new().group(2).level(LogLevel::Info), "an nflog log, which takes no level"),
+        (LogExpr::new().group(2).flags(LogFlags::TCP_SEQUENCE), "which takes no flags"),
+    ] {
+        let refused = nft
+            .add_rule(log(mixed.clone()))
+            .await
+            .expect_err("a log of both kinds is refused");
+        assert!(refused.to_string().contains(says), "{mixed:?}: {refused}");
+        // The same through a transaction, which a declared rule uses.
+        let refused = nft
+            .transaction()
+            .add_rule(log(mixed.clone()))
+            .commit(&nft)
+            .await
+            .expect_err("a log of both kinds is refused in a transaction");
+        assert!(refused.to_string().contains(says), "{mixed:?}: {refused}");
+    }
     let listed = ns.exec("nft", &["list", "chain", "ip", "t", "a"])?;
-    known_bug!(
-        988,
-        groupless.is_err() || listed.contains("snaplen 64"),
-        "a snaplen with no group is refused, or kept (add: {}; nft lists `{}`)",
-        said(&groupless),
-        listed
-            .lines()
-            .find(|l| l.contains("log"))
-            .unwrap_or_default()
-            .trim()
-    );
+    assert!(!listed.contains("log"), "nothing was installed: {listed}");
 
-    // A level belongs to the syslog kind, and a group makes it nflog.
-    let mixed = nft
-        .add_rule(log(LogExpr::new().group(2).level(LogLevel::Info)))
-        .await;
-    known_bug!(
-        988,
-        mixed.is_err(),
-        "a group with a level is refused (add: {})",
-        said(&mixed)
+    // Each kind with its own options installs, and reads back as declared.
+    let whole = [
+        LogExpr::new().prefix("in: ").level(LogLevel::Info).flags(LogFlags::TCP_SEQUENCE),
+        LogExpr::new().prefix("q: ").group(2).snaplen(64).queue_threshold(10),
+        LogExpr::new().group(7),
+        LogExpr::new(),
+    ];
+    for expr in &whole {
+        nft.add_rule(log(expr.clone())).await?;
+    }
+    let back: Vec<LogExpr> = nft
+        .list_rules("t", Family::Ip)
+        .await?
+        .iter()
+        .flat_map(|rule| rule.expressions())
+        .filter_map(|expr| match expr {
+            nlink::netlink::nftables::RuleExpr::Log(log) => Some(log),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(back, whole, "each log reads back with the options it was given");
+    let listed = ns.exec("nft", &["list", "chain", "ip", "t", "a"])?;
+    assert!(
+        listed.contains("log prefix \"q: \" group 2 snaplen 64 queue-threshold 10"),
+        "{listed}"
     );
     Ok(())
 }

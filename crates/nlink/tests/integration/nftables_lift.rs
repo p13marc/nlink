@@ -724,10 +724,10 @@ fn nlink_rules() -> Vec<(Family, &'static str, Rule)> {
         add("a", r().limit_bytes(Bytes::kib(1), LimitUnit::Second));
         add("a", r().log(None));
         add("a", r().log(Some("p: ")));
-        add(
-            "a",
-            r().expr(LogExpr::new().group(2).snaplen(64).level(LogLevel::Debug)),
-        );
+        // An nflog log and a syslog one: one with options of both kinds is
+        // refused (#988).
+        add("a", r().expr(LogExpr::new().group(2).snaplen(64)));
+        add("a", r().expr(LogExpr::new().level(LogLevel::Debug)));
         add("a", r().match_fib_missing(FibFlags::SADDR | FibFlags::IIF));
         add("a", r().match_fib_type(FibFlags::DADDR, RouteType::Local));
         add("a", r().notrack());

@@ -1054,10 +1054,20 @@ impl Lowering {
                 Ok(())
             }
             Item::Expr(e) => {
+                Self::raw_check(e)?;
                 self.raw_loads(e);
                 self.out.push(e.clone());
                 Ok(())
             }
+        }
+    }
+
+    /// What a raw expression cannot be sent with: the encoder would write
+    /// something other than what the expression says.
+    fn raw_check(expr: &Expr) -> std::result::Result<(), String> {
+        match expr {
+            Expr::Log(log) => log.check(),
+            _ => Ok(()),
         }
     }
 
@@ -1408,7 +1418,10 @@ impl Lowering {
             Stmt::Counter => self.out.push(Expr::Counter),
             Stmt::Limit(limit) => self.out.push(limit.clone().into()),
             Stmt::Quota(quota) => self.out.push(quota.clone().into()),
-            Stmt::Log(log) => self.out.push(log.clone().into()),
+            Stmt::Log(log) => {
+                log.check()?;
+                self.out.push(log.clone().into());
+            }
             Stmt::Objref { object_type, name } => self.out.push(
                 ObjrefExpr::Named {
                     object_type: *object_type,
@@ -2099,6 +2112,84 @@ mod tests {
                 },
                 gt(&[1, 2]),
             ]
+        );
+    }
+
+    /// #988: a `log` with options of both kinds is refused, as a statement
+    /// and as a raw expression; each kind with its own options lowers.
+    #[test]
+    fn a_log_of_both_kinds_is_refused() {
+        use super::super::expr::{LogFlags, LogLevel};
+        let group = LogExpr::new().group(2);
+        for (log, why) in [
+            (
+                group.clone().level(LogLevel::Info),
+                "log: group 2 makes this an nflog log, which takes no level",
+            ),
+            (
+                group.clone().level(LogLevel::Info).flags(LogFlags::SKUID),
+                "log: group 2 makes this an nflog log, which takes no level or flags",
+            ),
+            (
+                LogExpr::new().snaplen(64),
+                "log: a snaplen needs an nflog group (`LogExpr::group`)",
+            ),
+            (
+                LogExpr::new().snaplen(64).queue_threshold(10),
+                "log: a snaplen and a queue threshold need an nflog group (`LogExpr::group`)",
+            ),
+        ] {
+            assert_eq!(refused(Stmt::Log(log.clone())), why);
+            assert_eq!(refused(Expr::Log(log)), why);
+        }
+        for log in [
+            LogExpr::new(),
+            LogExpr::new().prefix("p").level(LogLevel::Debug).flags(LogFlags::SKUID),
+            group.clone().snaplen(64).queue_threshold(10),
+            group.prefix("p"),
+        ] {
+            assert_eq!(
+                RuleSpec::new().then(Stmt::Log(log.clone())).lower_items().unwrap(),
+                [Expr::Log(log)]
+            );
+        }
+    }
+
+    /// #983: a raw redirect or NAT expression gets the loads its values
+    /// need, and a caller's own loads just ahead of it are kept.
+    #[test]
+    fn a_raw_redirect_or_nat_loads_what_it_carries() {
+        let imm = |dreg, data: &[u8]| Expr::Immediate {
+            dreg,
+            data: data.to_vec(),
+        };
+        let redir = Expr::Redirect(RedirExpr::new().port(3128));
+        assert_eq!(
+            RuleSpec::new().then(redir.clone()).lower_items().unwrap(),
+            [imm(Register::R0, &3128u16.to_be_bytes()), redir.clone()]
+        );
+        // The typed statement and the raw expression lower alike.
+        assert_eq!(
+            RuleSpec::new().then(redir.clone()).lower_items().unwrap(),
+            RuleSpec::new().then(Stmt::Redirect(Some(3128))).lower_items().unwrap()
+        );
+        let portless = Expr::Redirect(RedirExpr::new());
+        assert_eq!(RuleSpec::new().then(portless.clone()).lower_items().unwrap(), [portless]);
+
+        let dnat = Expr::Nat(NatExpr::dnat(Family::Ip).addr(Ipv4Addr::new(10, 0, 0, 9)).port(8080));
+        assert_eq!(
+            RuleSpec::new().then(dnat.clone()).lower_items().unwrap(),
+            [
+                imm(Register::R0, &[10, 0, 0, 9]),
+                imm(Register::R1, &8080u16.to_be_bytes()),
+                dnat.clone()
+            ]
+        );
+        // The caller loaded the address; only the port is added.
+        let own = imm(Register::R0, &[10, 0, 0, 7]);
+        assert_eq!(
+            RuleSpec::new().then(own.clone()).then(dnat.clone()).lower_items().unwrap(),
+            [own, imm(Register::R1, &8080u16.to_be_bytes()), dnat]
         );
     }
 

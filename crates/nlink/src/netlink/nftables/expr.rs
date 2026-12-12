@@ -741,8 +741,11 @@ impl From<LimitExpr> for Expr {
 /// A syslog `log` takes a [`level`](Self::level) and
 /// [`flags`](Self::flags); an `nflog` [`group`](Self::group) takes a
 /// [`snaplen`](Self::snaplen) and a
-/// [`queue_threshold`](Self::queue_threshold). The kernel refuses a `log`
-/// that mixes the two (#703).
+/// [`queue_threshold`](Self::queue_threshold). A `log` that mixes the two
+/// is refused when its rule is lowered, before anything is sent: a group
+/// with a level or flags, or a snaplen or a threshold with no group. Until
+/// 0.34 the half that did not fit was dropped and the rule installed
+/// without it, a forgotten `.group(..)` as a bare `log` to syslog (#988).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LogExpr {
@@ -804,6 +807,31 @@ impl LogExpr {
     pub fn queue_threshold(mut self, packets: u16) -> Self {
         self.queue_threshold = Some(packets);
         self
+    }
+
+    /// Why this `log` cannot be sent as written, if it cannot: options of
+    /// both kinds (#988). The encoder writes one kind's attributes, so the
+    /// other's would be dropped.
+    pub(crate) fn check(&self) -> std::result::Result<(), String> {
+        let syslog = match (self.level.is_some(), !self.flags.is_empty()) {
+            (true, true) => Some("level or flags"),
+            (true, false) => Some("level"),
+            (false, true) => Some("flags"),
+            (false, false) => None,
+        };
+        let nflog = match (self.snaplen.is_some(), self.queue_threshold.is_some()) {
+            (true, true) => Some("a snaplen and a queue threshold need"),
+            (true, false) => Some("a snaplen needs"),
+            (false, true) => Some("a queue threshold needs"),
+            (false, false) => None,
+        };
+        match (self.group, syslog, nflog) {
+            (Some(group), Some(syslog), _) => Err(format!(
+                "log: group {group} makes this an nflog log, which takes no {syslog}"
+            )),
+            (None, _, Some(nflog)) => Err(format!("log: {nflog} an nflog group (`LogExpr::group`)")),
+            _ => Ok(()),
+        }
     }
 }
 

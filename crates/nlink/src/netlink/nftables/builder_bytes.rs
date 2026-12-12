@@ -315,7 +315,9 @@ fn cases() -> Vec<(&'static str, Rule)> {
         ("log_prefix", r().log(Some("p: "))),
         (
             "log_expr",
-            r().expr(LogExpr::new().group(2).snaplen(64).level(LogLevel::Debug)),
+            // An nflog log. This set a level too, which the encoder dropped
+            // without a word; lowering refuses that now (#988).
+            r().expr(LogExpr::new().group(2).snaplen(64)),
         ),
         (
             "fib_missing",
