@@ -98,8 +98,9 @@ pub(crate) fn lower(range: &Range) -> Vec<WireElement> {
 /// order — back into inclusive ranges.
 ///
 /// Sorted by key, with an end before a start of the same key (adjacent
-/// ranges share that key): an end closes the open start; a start with no
-/// end runs to the maximum value. An end with no open start is dropped:
+/// ranges share that key): an end closes the open start; a start followed
+/// by another start ends just below it; the last start, with no end, runs
+/// to the maximum value. An end with no open start is dropped:
 /// that is the all-zero "null" element `nft` adds in front of a set's first
 /// range, or an orphan.
 #[cfg(test)]
@@ -130,8 +131,16 @@ pub(crate) fn pair_elements(elements: &[SetElement]) -> Vec<SetElement> {
             }
         } else {
             if let Some(start) = open.take() {
-                // Two starts in a row: the first can only run to the top.
-                ranges.push(to_top(start));
+                // Two starts in a row: the first ends just below the second.
+                // That is how a lookup reads them, and how nft writes two
+                // adjacent ranges of an anonymous set: start, start, end.
+                // This closed the first at the top of the key space, so
+                // `10.0.0.0/24 : jump a` read as `10.0.0.0-255.255.255.255`
+                // (#984).
+                match decrement(element.key()) {
+                    Some(end) => ranges.push(start.clone().ending_at(end)),
+                    None => ranges.push(to_top(start)),
+                }
             }
             open = Some(element);
         }
@@ -332,6 +341,38 @@ mod tests {
                 (vec![40], vec![255]),
             ]
         );
+    }
+
+    /// #984: a start followed by a start ends just below it. nft writes
+    /// two adjacent ranges of an anonymous set as start, start, end.
+    #[test]
+    fn a_start_followed_by_a_start_ends_just_below_it() {
+        // 10.0.0.0/24 and 10.0.1.0/24, as nft sends them.
+        let dump = [
+            el(&[10, 0, 0, 0], false),
+            el(&[10, 0, 1, 0], false),
+            el(&[10, 0, 2, 0], true),
+        ];
+        assert_eq!(
+            pair(&dump),
+            [
+                (vec![10, 0, 0, 0], vec![10, 0, 0, 255]),
+                (vec![10, 0, 1, 0], vec![10, 0, 1, 255]),
+            ]
+        );
+        // Three in a row, the last open to the top.
+        assert_eq!(
+            pair(&[el(&[10], false), el(&[20], false), el(&[30], false)]),
+            [(vec![10], vec![19]), (vec![20], vec![29]), (vec![30], vec![255])]
+        );
+    }
+
+    /// #981: the catch-all element is no range, and comes after them.
+    #[test]
+    fn the_catch_all_element_is_not_paired() {
+        let star = SetElement::catchall();
+        let paired = pair_elements(&[star.clone(), el(&[10], false), el(&[21], true)]);
+        assert_eq!(paired, [SetElement::range(vec![10], vec![20]), star]);
     }
 
     #[test]

@@ -467,12 +467,12 @@ async fn adjacent_ranges_in_an_anonymous_map_read_back_as_two_ranges() -> nlink:
         second.is_some_and(|e| e.key_end() == Some(&[10, 0, 1, 255][..])),
         "the second range is 10.0.1.0-10.0.1.255: {elements:?}"
     );
-    known_bug!(
-        984,
-        first.key_end() == Some(&[10, 0, 0, 255][..]),
-        "the first range ends at 10.0.0.255 (it ends at {:?})",
-        first.key_end()
+    assert_eq!(
+        first.key_end(),
+        Some(&[10, 0, 0, 255][..]),
+        "the first range ends at 10.0.0.255"
     );
+    assert_eq!(elements.len(), 2, "{elements:?}");
     Ok(())
 }
 
