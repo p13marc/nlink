@@ -151,16 +151,26 @@ it must fail:
   `WireguardConfig`; `ip_json` reads the kernel through something other
   than nlink;
 - `events::expect_event{,_without}` — an expected event that does not
-  arrive is a failure.
+  arrive is a failure;
+- `known_bug!(N, condition, "what should hold")` — an assertion expected
+  to fail while issue #N is open. It prints `known bug #N still present`
+  and the test passes; once the condition holds it fails and says to make
+  it an `assert!`. It inverts that one assertion only: the setup around
+  it keeps its `?` and `assert!`, so a test that breaks for another
+  reason still fails. `scripts/audit-known-bugs.sh` lists every marker.
 
 The 0.31 audit filed 53 bugs that a suite of ~2400 tests missed, nearly
 all in shapes no test exercised: a declared value changed **A→B** in place
 (the echo tests only re-applied), a removal of something still
 **referenced**, traffic through **ingress/forwarding**, an event that
-**never came** (`events.rs` accepted that "due to timing"). So a bug fix
-lands with a test that **fails without the fix** — run it against the
-unfixed code first and say so in the PR — written in the shape that
-missed it. A test that needs a module outside the CI strict list adds it
+**never came** (`events.rs` accepted that "due to timing"). So **a bug
+that is found gets its test first**, in the shape that missed it, stating
+what should hold and marked `known_bug!` (`tests/integration/regress_*.rs`
+hold the 2026-12-12 review's). The PR that fixes the bug turns the marker
+into `assert!`: master's CI was the red run, and the PR's is the green
+one. A fix for a bug with no marker still lands with a test that **fails
+without the fix** — run it against the unfixed code first and say so in
+the PR. A test that needs a module outside the CI strict list adds it
 to both the guard step and `NLINK_TEST_STRICT_MODULES` in
 `.forgejo/workflows/integration.yml`, or it skips there and reports `ok`.
 
@@ -1293,7 +1303,8 @@ flow the 0.27–0.29 cuts used, on this Forgejo forge with `fj`:
 1. Pre-flight: `fj` signed in, clean tree on an up-to-date master, workspace
    version == X.Y.Z, no tag yet, fragments or a non-empty `[Unreleased]`, the migration
    guide for a minor release (and its row in the guides' README), README in
-   sync.
+   sync. It lists the `known_bug!` markers still open and asks before going
+   on with any.
 2. A `release/X.Y.Z` branch with one commit `X.Y.Z`: the `changelog.d/`
    fragments folded into `[Unreleased]`, that promoted to `[X.Y.Z] - date`,
    plus the CLAUDE.md "Active work" update, made while the script waits.

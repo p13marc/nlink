@@ -104,7 +104,8 @@ jobs:
                    act_vlan act_mpls act_skbmod act_skbedit act_connmark act_csum act_nat act_pedit \
                    act_simple act_sample act_ctinfo act_ife \
                    sch_multiq sch_red sch_choke sch_gred sch_sfb sch_codel sch_fq sch_hhf sch_etf sch_cbs \
-                   sch_skbprio sch_ets sch_mqprio sch_taprio cls_route cls_basic cls_flow em_cmp em_u32; do
+                   sch_skbprio sch_ets sch_mqprio sch_taprio cls_route cls_basic cls_flow em_cmp em_u32 \
+                   xfrm_user esp4 netlink_diag; do
             if [ -d "/sys/module/$m" ] || grep -qE "(^|/)$m\.ko" $idx 2>/dev/null; then
               continue
             fi
@@ -147,7 +148,8 @@ jobs:
             act_vlan,act_mpls,act_skbmod,act_skbedit,act_connmark,act_csum,act_nat,act_pedit,
             act_simple,act_sample,act_ctinfo,act_ife,
             sch_multiq,sch_red,sch_choke,sch_gred,sch_sfb,sch_codel,sch_fq,sch_hhf,sch_etf,sch_cbs,
-            sch_skbprio,sch_ets,sch_mqprio,sch_taprio,cls_route,cls_basic,cls_flow,em_cmp,em_u32
+            sch_skbprio,sch_ets,sch_mqprio,sch_taprio,cls_route,cls_basic,cls_flow,em_cmp,em_u32,
+            xfrm_user,esp4,netlink_diag
           # The suite runs as root here, so a test that skips for want of it
           # means the job lost root. Fail it, rather than pass every root
           # test without running it (#885).

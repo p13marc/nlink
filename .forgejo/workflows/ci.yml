@@ -151,6 +151,9 @@ jobs:
       - run: bash scripts/audit-socket-io.sh
       - run: bash scripts/audit-send-futures.sh
       - run: bash scripts/audit-doc-examples.sh
+      # The ledger of `known_bug!` markers: what the suite knows to be
+      # broken, by issue. It lists; it fails only on a marker with no issue.
+      - run: bash scripts/audit-known-bugs.sh
 
   # Supply-chain lint (fleet standard, myserver#33): advisories, licenses,
   # bans, sources — config in deny.toml.

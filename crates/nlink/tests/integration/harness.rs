@@ -126,6 +126,22 @@ fn require_root_fails_instead_of_skipping_under_strict_root() {
     );
 }
 
+/// `known_bug!` passes while its condition is false, and fails, naming the
+/// issue and the `assert!` to write, once the condition holds.
+#[test]
+fn known_bug_passes_on_the_bug_and_fails_once_it_is_fixed() {
+    let holds = |v: bool| std::hint::black_box(v);
+    known_bug!(0, holds(false), "the bug is {}", "there");
+
+    let fixed = std::panic::catch_unwind(|| known_bug!(0, holds(true), "the bug is gone"));
+    let panic = fixed.expect_err("a condition that holds must fail the marker");
+    let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(
+        message.contains("#0 no longer reproduces (the bug is gone)") && message.contains("`assert!`"),
+        "{message}"
+    );
+}
+
 /// The test [`require_root_fails_instead_of_skipping_under_strict_root`]
 /// runs as a child. Anywhere else it does nothing.
 #[tokio::test]
