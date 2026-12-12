@@ -405,6 +405,52 @@ async fn an_icmpv6_conntrack_entry_installs_with_its_type_code_and_id() -> nlink
     Ok(())
 }
 
+/// Found with #972: an ICMP entry added with no reply tuple gets the reply
+/// the kernel itself would track. An echo request is answered by an echo
+/// reply, another type, so the reply tuple of a `type=8` entry is
+/// `type=0`, and of a `type=128` ICMPv6 one `type=129`. The mirrored
+/// tuple kept the request's type, which no reply packet has, so the entry
+/// never saw its replies.
+#[tokio::test]
+async fn a_mirrored_icmp_reply_tuple_has_the_replys_type() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_conntrack", "nf_conntrack_netlink");
+    let ns = TestNamespace::new("rg-cticmpreply")?;
+    let nf: Connection<Netfilter> = Connection::new_in(ns.name())?;
+    nf.add_conntrack(icmp6_entry(7)).await?;
+    nf.add_conntrack(
+        ConntrackBuilder::new_v4(IpProtocol::Icmp)
+            .orig(ConntrackTuple::v4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)).icmp(8, 0, 9))
+            .status(ConntrackStatus::CONFIRMED)
+            .timeout(Duration::from_secs(120)),
+    )
+    .await?;
+
+    // What the kernel tracks for a real ping, as `conntrack -L` prints it:
+    // the original direction, then the reply.
+    let v6 = conntrack_list(&ns, "ipv6");
+    assert!(
+        v6.contains("src=fd00::1 dst=fd00::2 type=128 code=0 id=7")
+            && v6.contains("src=fd00::2 dst=fd00::1 type=129 code=0 id=7"),
+        "an ICMPv6 echo's reply tuple is an echo reply: {v6}"
+    );
+    let v4 = conntrack_list(&ns, "ipv4");
+    assert!(
+        v4.contains("src=10.0.0.1 dst=10.0.0.2 type=8 code=0 id=9")
+            && v4.contains("src=10.0.0.2 dst=10.0.0.1 type=0 code=0 id=9"),
+        "an ICMP echo's reply tuple is an echo reply: {v4}"
+    );
+
+    // And it reads back so, which is what a delete by entry sends.
+    let entries = nf.get_conntrack_v6().await?;
+    let echo = entries.iter().find(|e| e.proto == IpProtocol::Icmpv6).expect("the ICMPv6 entry");
+    assert_eq!((echo.orig.icmp_type, echo.reply.icmp_type), (Some(128), Some(129)));
+    nf.del_conntrack_entry(echo).await?;
+    assert!(!conntrack_list(&ns, "ipv6").contains("id=7"), "the entry is deleted");
+    assert!(conntrack_list(&ns, "ipv4").contains("id=9"), "the IPv4 one is not");
+    Ok(())
+}
+
 /// #973: a TCP entry in `SYN_SENT2` installs in that state and reads back
 /// in it. The enum numbered it 10; the kernel's `TCP_CONNTRACK_SYN_SENT2`
 /// is 9, which read back as `Listen`.

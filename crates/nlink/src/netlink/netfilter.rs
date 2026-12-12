@@ -276,6 +276,10 @@ impl ConntrackTuple {
 
     /// Return the mirrored tuple — src/dst swapped, ports swapped. Useful
     /// for synthesising the reply tuple of a NAT-less injection.
+    ///
+    /// It keeps an ICMP type as it is, since a tuple does not know its
+    /// protocol. For an ICMP or ICMPv6 flow use [`reply`](Self::reply):
+    /// the reply to an echo request has another type.
     pub fn mirror(&self) -> Self {
         Self {
             src_ip: self.dst_ip,
@@ -286,6 +290,49 @@ impl ConntrackTuple {
             icmp_type: self.icmp_type,
             icmp_code: self.icmp_code,
         }
+    }
+}
+
+impl ConntrackTuple {
+    /// The reply tuple the kernel tracks for this original one, with no
+    /// NAT: [`mirror`](Self::mirror), and for ICMP and ICMPv6 the type of
+    /// the reply. An echo request (8, or 128 for ICMPv6) is answered by an
+    /// echo reply (0, or 129), so that is the type a reply packet is
+    /// looked up by; the kernel's table has the same pairs for timestamp,
+    /// information and address-mask requests, and for ICMPv6 node
+    /// information queries. A type with no pair is kept.
+    ///
+    /// [`ConntrackBuilder`] uses this when an entry is added with no reply
+    /// tuple. Until 0.34 it mirrored the type as well, and the entry never
+    /// matched a reply.
+    pub fn reply(&self, proto: IpProtocol) -> Self {
+        let mut reply = self.mirror();
+        if let Some(kind) = reply.icmp_type {
+            reply.icmp_type = Some(icmp_reply_type(proto, kind));
+        }
+        reply
+    }
+}
+
+/// The ICMP type that answers `kind`, or `kind` when nothing does:
+/// `invmap` in `nf_conntrack_proto_icmp.c` and `nf_conntrack_proto_icmpv6.c`.
+fn icmp_reply_type(proto: IpProtocol, kind: u8) -> u8 {
+    match (proto, kind) {
+        // Echo, timestamp, information and address-mask: request, reply.
+        (IpProtocol::Icmp, 8) => 0,
+        (IpProtocol::Icmp, 0) => 8,
+        (IpProtocol::Icmp, 13) => 14,
+        (IpProtocol::Icmp, 14) => 13,
+        (IpProtocol::Icmp, 15) => 16,
+        (IpProtocol::Icmp, 16) => 15,
+        (IpProtocol::Icmp, 17) => 18,
+        (IpProtocol::Icmp, 18) => 17,
+        // Echo and node information.
+        (IpProtocol::Icmpv6, 128) => 129,
+        (IpProtocol::Icmpv6, 129) => 128,
+        (IpProtocol::Icmpv6, 139) => 140,
+        (IpProtocol::Icmpv6, 140) => 139,
+        (_, kind) => kind,
     }
 }
 
@@ -674,7 +721,7 @@ impl ConntrackBuilder {
         let reply: Option<&ConntrackTuple> = match (&self.reply, mirror_reply) {
             (Some(r), _) => Some(r),
             (None, true) if !self.orig.is_empty() => {
-                mirrored = self.orig.mirror();
+                mirrored = self.orig.reply(self.proto);
                 Some(&mirrored)
             }
             _ => None,
@@ -2507,6 +2554,33 @@ mod tests {
                 "{proto:?}"
             );
         }
+    }
+
+    /// The reply to an ICMP query has the reply's type; ports and
+    /// addresses swap as in `mirror`, and other protocols are untouched.
+    #[test]
+    fn a_reply_tuple_has_the_type_that_answers_the_request() {
+        let v4 = ConntrackTuple::v4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        for (proto, request, reply) in [
+            (IpProtocol::Icmp, 8, 0),
+            (IpProtocol::Icmp, 13, 14),
+            (IpProtocol::Icmp, 17, 18),
+            (IpProtocol::Icmpv6, 128, 129),
+            (IpProtocol::Icmpv6, 139, 140),
+            // No pair: destination unreachable stays what it is.
+            (IpProtocol::Icmp, 3, 3),
+            (IpProtocol::Icmpv6, 1, 1),
+        ] {
+            let there = v4.clone().icmp(request, 0, 7).reply(proto);
+            assert_eq!((there.icmp_type, there.icmp_code, there.icmp_id), (Some(reply), Some(0), Some(7)));
+            assert_eq!(there.src_ip, v4.dst_ip);
+            // And back again.
+            assert_eq!(there.reply(proto).icmp_type, Some(request), "{proto:?} {request}");
+        }
+        let udp = v4.clone().ports(1000, 2000).reply(IpProtocol::Udp);
+        assert_eq!((udp.src_port, udp.dst_port, udp.icmp_type), (Some(2000), Some(1000), None));
+        // `mirror` does not know the protocol and keeps the type.
+        assert_eq!(v4.icmp(8, 0, 7).mirror().icmp_type, Some(8));
     }
 
     #[test]
