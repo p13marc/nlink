@@ -200,14 +200,18 @@ pub struct XfrmUsersaId {
     pub _pad: u8,
 }
 
-/// `xfrm_usersa_flush` — body of `XFRM_MSG_FLUSHSA`. Just the
-/// `proto` byte (0 = IPSEC_PROTO_ANY → flush everything); padded
-/// to 8 bytes for the kernel's `sizeof`-rounded read.
+/// `xfrm_usersa_flush`: body of `XFRM_MSG_FLUSHSA`. One `proto` byte
+/// (0 = `IPSEC_PROTO_ANY`, flush everything), padded to the 4 bytes a
+/// netlink message body is aligned to.
+///
+/// It was 8 bytes until 0.34. The kernel reads what follows the struct as
+/// attributes, so every flush logged "netlink: 4 bytes leftover after
+/// parsing attributes" (#974).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct XfrmUsersaFlush {
     pub proto: u8,
-    pub _pad: [u8; 7],
+    pub _pad: [u8; 3],
 }
 
 /// `xfrm_userpolicy_id` — body of `XFRM_MSG_DELPOLICY` /
@@ -1338,6 +1342,17 @@ impl XfrmUsersaId {
     }
 }
 
+/// `XFRM_MSG_FLUSHSA` for one protocol, or 0 for all.
+fn flush_sa_request(proto: u8) -> MessageBuilder {
+    let mut b = MessageBuilder::new(XFRM_MSG_FLUSHSA, NLM_F_REQUEST | NLM_F_ACK);
+    let body = XfrmUsersaFlush {
+        proto,
+        _pad: [0; 3],
+    };
+    b.append_bytes(body.as_bytes());
+    b
+}
+
 impl XfrmUsersaFlush {
     fn as_bytes(&self) -> &[u8] {
         <Self as IntoBytes>::as_bytes(self)
@@ -1903,13 +1918,7 @@ impl Connection<Xfrm> {
     }
 
     async fn flush_sa_inner(&self, proto: u8) -> Result<()> {
-        let mut b = MessageBuilder::new(XFRM_MSG_FLUSHSA, NLM_F_REQUEST | NLM_F_ACK);
-        let body = XfrmUsersaFlush {
-            proto,
-            _pad: [0; 7],
-        };
-        b.append_bytes(body.as_bytes());
-        self.send_ack(b).await
+        self.send_ack(flush_sa_request(proto)).await
     }
 
     /// Fetch the Security Association a key names. Returns `Ok(None)` if
@@ -2852,7 +2861,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<XfrmMark>(), 8);
         // New write-path structs:
         assert_eq!(std::mem::size_of::<XfrmUsersaId>(), 24);
-        assert_eq!(std::mem::size_of::<XfrmUsersaFlush>(), 8);
+        assert_eq!(std::mem::size_of::<XfrmUsersaFlush>(), 4);
         // Plan 153.1 XFRMA_OFFLOAD_DEV — 4-byte ifindex + 1 byte
         // flags + 3 bytes pad = 8 bytes per kernel UAPI.
         assert_eq!(std::mem::size_of::<XfrmUserOffload>(), 8);
@@ -3063,6 +3072,18 @@ mod tests {
 
     /// #971: the encapsulation is `espinudp` whatever the peer's port. A
     /// port other than 4500 chose type 1, which the kernel refuses.
+    /// #974: a flush request is the header and `struct xfrm_usersa_flush`,
+    /// one byte padded to four. Anything after that the kernel parses as
+    /// attributes, and logs "4 bytes leftover after parsing attributes"
+    /// for what is not one.
+    #[test]
+    fn a_flush_request_ends_where_the_kernels_struct_does() {
+        let msg = flush_sa_request(IpsecProtocol::Esp.number()).finish();
+        assert_eq!(msg.len(), 16 + 4, "nlmsghdr + NLMSG_ALIGN(sizeof(xfrm_usersa_flush))");
+        assert_eq!(u32::from_ne_bytes(msg[0..4].try_into().unwrap()), 20);
+        assert_eq!(msg[16..], [50, 0, 0, 0]);
+    }
+
     #[test]
     fn nat_t_is_espinudp_to_any_peer_port() {
         for dport in [4500, 54321, 1] {
@@ -3132,15 +3153,9 @@ mod tests {
 
     #[test]
     fn xfrm_flush_sa_proto_zero_means_all() {
-        let mut b = MessageBuilder::new(XFRM_MSG_FLUSHSA, NLM_F_REQUEST | NLM_F_ACK);
-        let body = XfrmUsersaFlush {
-            proto: 0,
-            _pad: [0; 7],
-        };
-        b.append_bytes(body.as_bytes());
-        let frame = b.finish();
+        let frame = flush_sa_request(0).finish();
 
-        assert!(frame.len() >= 16 + 8);
+        assert_eq!(frame.len(), 16 + 4);
         assert_eq!(frame[16], 0, "proto=0 = IPSEC_PROTO_ANY");
     }
 
@@ -3227,20 +3242,14 @@ mod tests {
 
     #[test]
     fn xfrm_flush_sa_proto_writes_specific_proto_byte() {
-        // Frame layout: 16-byte nlmsghdr + 8-byte XfrmUsersaFlush;
+        // Frame layout: 16-byte nlmsghdr + 4-byte XfrmUsersaFlush;
         // the proto byte sits at offset 16.
-        let mut b = MessageBuilder::new(XFRM_MSG_FLUSHSA, NLM_F_REQUEST | NLM_F_ACK);
-        let body = XfrmUsersaFlush {
-            proto: IpsecProtocol::Esp.number(),
-            _pad: [0; 7],
-        };
-        b.append_bytes(body.as_bytes());
-        let frame = b.finish();
+        let frame = flush_sa_request(IpsecProtocol::Esp.number()).finish();
 
-        assert!(frame.len() >= 16 + 8);
+        assert_eq!(frame.len(), 16 + 4);
         assert_eq!(frame[16], 50, "proto=ESP=50");
         // Padding bytes stay zero.
-        for &b in &frame[17..24] {
+        for &b in &frame[17..20] {
             assert_eq!(b, 0, "flush body padding must be zero");
         }
     }
