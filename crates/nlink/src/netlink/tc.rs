@@ -8681,12 +8681,13 @@ impl HtbClassConfig {
     }
 
     /// The declared priority, if any.
-    pub(crate) fn priority(&self) -> Option<u32> {
-        self.prio
+    /// The priority the kernel keeps: 0 when none is declared, since
+    /// every request carries one, and at most 7 (`TC_HTB_NUMPRIO - 1`).
+    pub(crate) fn priority_as_kept(&self) -> u32 {
+        self.prio.unwrap_or(0).min(7)
     }
 
-    /// The declared quantum, if any; the kernel's (rate / r2q) otherwise,
-    /// and not compared (#789).
+    /// The declared quantum, if any; the kernel's (rate / r2q) otherwise.
     pub(crate) fn quantum_declared(&self) -> Option<u32> {
         self.quantum
     }
@@ -8701,13 +8702,16 @@ impl HtbClassConfig {
         self.linklayer as u8
     }
 
-    /// The declared ceil burst as a dump reads it back (through the tick
-    /// round trip at the ceil rate), if one is declared; the default the
-    /// kernel derives is not compared.
-    pub(crate) fn cburst_as_dumped(&self) -> Option<u32> {
+    /// The ceil burst as a dump reads it back (through the tick round trip
+    /// at the ceil rate): the declared one, or the default every request
+    /// without one carries (#950).
+    pub(crate) fn cburst_as_dumped(&self) -> u32 {
         let (_, ceil) = self.rates_bps();
-        let cburst = self.cburst?.as_u32_saturating();
-        Some(psched::tc_calc_xmitsize(ceil, psched::tc_calc_xmittime(ceil, cburst)))
+        let cburst = self
+            .cburst
+            .map(|b| b.as_u32_saturating())
+            .unwrap_or_else(|| (ceil / psched::hz()) as u32 + self.mtu);
+        psched::tc_calc_xmitsize(ceil, psched::tc_calc_xmittime(ceil, cburst))
     }
 
     pub(crate) fn burst_as_dumped(&self) -> u32 {

@@ -151,6 +151,17 @@ pub(crate) async fn dump_live_tree(conn: &Connection<Route>, ifindex: u32) -> Re
     Ok(tree)
 }
 
+/// A live HTB qdisc's options.
+pub(crate) fn htb_qdisc_options(qdisc: &TcMessage) -> Option<HtbOptions> {
+    if qdisc.kind()? != "htb" {
+        return None;
+    }
+    match qdisc.options()? {
+        QdiscOptions::Htb(opts) => Some(opts),
+        _ => None,
+    }
+}
+
 /// Get the parsed HTB qdisc options from a live root qdisc, if present.
 pub(crate) fn root_htb_options(tree: &LiveTree) -> Option<HtbOptions> {
     let root = tree.root_qdisc.as_ref()?;

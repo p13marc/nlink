@@ -13,12 +13,13 @@ use nlink::netlink::Route;
 use nlink::netlink::config::{ApplyResult, NetworkConfig};
 use nlink::netlink::filter::{FwFilter, MatchallFilter, U32Filter};
 use nlink::netlink::tc::{
-    CakeConfig, DrrConfig, EtfConfig, EtsConfig, FqPieConfig, HtbClassConfig, HtbQdiscConfig,
-    QdiscConfig, TbfConfig,
+    CakeConfig, DrrClassConfig, DrrConfig, EtfConfig, EtsConfig, FqPieConfig, HtbClassConfig,
+    HtbQdiscConfig, QdiscConfig, QfqClassConfig, TbfConfig,
 };
 use nlink::{Bytes, EthProto, FilterPriority, Rate, TcHandle};
 
 use crate::common::TestNamespace;
+use crate::common::converge::{assert_transition, assert_transition_with_previous};
 use crate::common::known_bug::said;
 
 fn h(major: u16, minor: u16) -> TcHandle {
@@ -179,51 +180,119 @@ async fn adding_a_filter_that_exists_is_refused() -> nlink::Result<()> {
     Ok(())
 }
 
-/// #950: a declared class that drops its `prio` goes back to the default.
-/// The diff read an unset field as "anything", so dropping one converged
-/// with the old value still in the kernel.
+/// The words of class `classid`'s line in `tc -d class show dev <dev>` that
+/// follow each of `keys`.
+fn class_words(ns: &TestNamespace, dev: &str, classid: &str, keys: &[&str]) -> Vec<Option<String>> {
+    let text = tc_show(ns, "class", dev);
+    let line = text
+        .lines()
+        .find(|l| l.split_whitespace().nth(2) == Some(classid))
+        .unwrap_or_else(|| panic!("no class {classid} on {dev}: {text}"));
+    keys.iter().map(|k| word_after(line, k)).collect()
+}
+
+/// #950: a declared class that drops its `prio`, ceil burst and quantum
+/// goes back to what a class made without them has. The diff read an unset
+/// field as "anything", so dropping one converged with the old value still
+/// in the kernel. The expectation is the class tc makes on `d1`.
 #[tokio::test]
 async fn a_declared_class_that_drops_its_prio_goes_back_to_the_default() -> nlink::Result<()> {
     require_root!();
     nlink::require_modules!("dummy", "sch_htb");
-    let ns = TestNamespace::new("rg-classprio")?;
-    let conn = ns.connection()?;
+    let (ns, _conn) = two_dummies("rg-classprio")?;
+    ns.exec(
+        "tc",
+        &["qdisc", "add", "dev", "d1", "root", "handle", "1:", "htb"],
+    )?;
+    ns.exec(
+        "tc",
+        &[
+            "class", "add", "dev", "d1", "parent", "1:", "classid", "1:10", "htb", "rate", "1mbit",
+        ],
+    )?;
     let with = htb_base().tc("d0", |t| {
         t.class(
             h(1, 0),
             h(1, 0x10),
             HtbClassConfig::new(Rate::mbit(1))
                 .prio(3)
-                .cburst(Bytes::kb(64)),
+                .cburst(Bytes::kb(64))
+                .quantum(5000),
         )
     });
     let without = htb_base().tc("d0", |t| {
         t.class(h(1, 0), h(1, 0x10), HtbClassConfig::new(Rate::mbit(1)))
     });
-    assert!(
-        with.apply(&conn).await?.is_success(),
-        "the tree with prio 3 applies"
-    );
-    let prio = || word_after(&tc_show(&ns, "class", "d0"), "prio");
-    assert_eq!(
-        prio().as_deref(),
-        Some("3"),
-        "the declared prio reached the kernel"
-    );
+    let keys = ["prio", "quantum", "cburst"];
+    assert_transition(&ns, &[with, without], false, async |i, _conn| {
+        let have = class_words(&ns, "d0", "1:10", &keys);
+        if i == 0 {
+            let cburst = have[2].as_deref().unwrap_or_default();
+            if have[0].as_deref() != Some("3")
+                || have[1].as_deref() != Some("5000")
+                || !cburst.starts_with("64000b")
+            {
+                return Err(format!("1:10's {keys:?} are {have:?}, want 3, 5000, 64000b"));
+            }
+            return Ok(());
+        }
+        let want = class_words(&ns, "d1", "1:10", &keys);
+        if have != want {
+            return Err(format!("1:10's {keys:?} are {have:?}, want tc's {want:?}"));
+        }
+        Ok(())
+    })
+    .await
+}
 
-    let second = without.apply(&conn).await;
-    assert!(
-        matches!(&second, Ok(r) if r.is_success()),
-        "the tree without prio applies: {}",
-        applied(&second)
-    );
-
-    known_bug!(
-        950,
-        prio().as_deref() == Some("0"),
-        "class 1:10 has prio 0 once the declaration drops `prio(3)` (tc reports prio {:?})",
-        prio()
-    );
+/// #950: a DRR quantum and a QFQ `lmax` (tc prints `maxpkt`) that a declaration drops go back
+/// to what a class made without them has. No dump says what that default
+/// is (the device's MTU plus its header), so the drop is seen against the
+/// previous declaration. The expectation is the class tc makes on `d1`.
+#[tokio::test]
+async fn a_declared_drr_or_qfq_class_that_drops_its_size_goes_back_to_the_default()
+-> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_drr", "sch_qfq");
+    for (kind, key) in [("drr", "quantum"), ("qfq", "maxpkt")] {
+        let (ns, _conn) = two_dummies(&format!("rg-{kind}drop"))?;
+        ns.exec(
+            "tc",
+            &["qdisc", "add", "dev", "d1", "root", "handle", "1:", kind],
+        )?;
+        ns.exec(
+            "tc",
+            &["class", "add", "dev", "d1", "parent", "1:", "classid", "1:1", kind],
+        )?;
+        let tree = |sized: bool| {
+            let base = NetworkConfig::new().link("d0", |l| l.dummy().up());
+            let size = Bytes::new(3000);
+            if kind == "drr" {
+                let class = DrrClassConfig::new();
+                base.qdisc("d0", |q| q.drr()).tc("d0", |t| {
+                    t.class(h(1, 0), h(1, 1), if sized { class.quantum(size) } else { class })
+                })
+            } else {
+                let class = QfqClassConfig::new();
+                base.qdisc("d0", |q| q.qfq()).tc("d0", |t| {
+                    t.class(h(1, 0), h(1, 1), if sized { class.lmax(size) } else { class })
+                })
+            }
+        };
+        assert_transition_with_previous(&ns, &[tree(true), tree(false)], async |i, _conn| {
+            let have = class_words(&ns, "d0", "1:1", &[key]);
+            let want = if i == 0 {
+                vec![Some(if kind == "drr" { "3000b" } else { "3000" }.to_string())]
+            } else {
+                class_words(&ns, "d1", "1:1", &[key])
+            };
+            if have != want {
+                return Err(format!("{kind} 1:1's {key} is {have:?}, want {want:?}"));
+            }
+            Ok(())
+        })
+        .await?;
+    }
     Ok(())
 }
 
