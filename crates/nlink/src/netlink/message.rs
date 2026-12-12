@@ -70,9 +70,10 @@ impl NlMsgHdr {
         }
     }
 
-    /// Get the payload length (total length minus header).
+    /// Get the payload length (total length minus header). A header that
+    /// claims less than its own length has none (#948).
     pub fn payload_len(&self) -> usize {
-        self.nlmsg_len as usize - NLMSG_HDRLEN
+        (self.nlmsg_len as usize).saturating_sub(NLMSG_HDRLEN)
     }
 
     /// Check if this is an error message.
@@ -628,6 +629,26 @@ fn parse_ext_ack(attrs: AttrIter<'_>) -> ParsedExtAck {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    /// #948: a header that claims less than its own 16 bytes has no
+    /// payload. The subtraction panicked in debug builds and wrapped to
+    /// nearly `usize::MAX` in release.
+    #[test]
+    fn a_header_shorter_than_itself_has_no_payload() {
+        let mut header = NlMsgHdr::new(16, 0);
+        assert_eq!(header.payload_len(), 0);
+        header.nlmsg_len = 20;
+        assert_eq!(header.payload_len(), 4);
+        for short in [0, 4, 15] {
+            header.nlmsg_len = short;
+            assert_eq!(header.payload_len(), 0, "nlmsg_len {short}");
+        }
+    }
 }
 
 #[cfg(test)]

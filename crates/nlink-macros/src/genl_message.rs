@@ -644,7 +644,12 @@ impl FieldSpec {
         let builder = quote! { builder };
         match &self.kind {
             WireKind::Optional(inner) => {
-                let value_expr = if inner.needs_reference_on_emit() {
+                // Flags are written through `.bits()`, a method call, which
+                // takes the reference as it is: `*v.bits()` dereferenced
+                // the integer (#948).
+                let value_expr = if inner.needs_reference_on_emit()
+                    || matches!(inner.as_ref(), WireKind::Bitflags { .. })
+                {
                     quote! { v }
                 } else {
                     quote! { *v }
@@ -707,6 +712,13 @@ impl FieldSpec {
                         // A value newer than the enum reads as an absent
                         // attribute, not a failed message (#727).
                         #ident = <#type_path as ::core::convert::TryFrom<_>>::try_from(__raw).ok();
+                    }
+                },
+                // The raw integer was assigned to the field (#948).
+                WireKind::Bitflags { type_path, .. } => quote! {
+                    __ty if __ty == (#attr) as u16 => {
+                        let __raw = #parse_fn(__attr_payload)?;
+                        #ident = ::core::option::Option::Some(#type_path::from_bits_retain(__raw));
                     }
                 },
                 WireKind::Nested { type_path } => quote! {

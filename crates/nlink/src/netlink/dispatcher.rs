@@ -52,7 +52,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -104,7 +104,7 @@ struct DispatcherInner {
 
     /// #134 — the background recv-driver task handle, spawned lazily
     /// on first dispatcher-mode use via [`Dispatcher::ensure_driver`].
-    driver: OnceLock<tokio::task::JoinHandle<()>>,
+    driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
 
     /// #134 — fires when the owning `Connection` is dropped so the
     /// driver task exits and releases its `Arc<NetlinkSocket>`.
@@ -113,7 +113,7 @@ struct DispatcherInner {
     /// #134 — the last fatal recv error's message, stored when the
     /// driver dies so awaiting requests (whose channels then close)
     /// can surface a meaningful error instead of a bare "closed".
-    fatal: Mutex<Option<String>>,
+    fatal: Mutex<Option<Fatal>>,
 
     /// #134 (stage: streams) — raw-frame fan-out for `events()` /
     /// `into_events()` streams running in dispatcher mode. Each event
@@ -166,7 +166,7 @@ impl Dispatcher {
             inner: Arc::new(DispatcherInner {
                 subscribers: RwLock::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
-                driver: OnceLock::new(),
+                driver: Mutex::new(None),
                 shutdown: Notify::new(),
                 fatal: Mutex::new(None),
                 event_listeners: Mutex::new(HashMap::new()),
@@ -346,6 +346,8 @@ impl Dispatcher {
     ///   preserving the "see-everything-then-filter" `events()` semantics);
     /// - unicast with a registered seq → forward the whole buffer to that
     ///   request's channel;
+    /// - unicast with seq 0, which no request has → the event listeners
+    ///   (#943);
     /// - otherwise (unknown / late / post-cancel seq) → drop.
     pub(crate) fn route_buffer(&self, buf: Arc<Vec<u8>>, multicast: bool) {
         let Some((header, _)) = MessageIter::new(&buf).flatten().next() else {
@@ -367,6 +369,13 @@ impl Dispatcher {
             // between the driver's lookup and now (cancellation race);
             // the guard's Drop will clean up the map entry.
             let _ = tx.send(buf);
+        } else if seq == 0 {
+            // Unicast that answers no request: no request has seq 0. It
+            // is how the kernel delivers what a socket asked to be sent
+            // rather than subscribed to, an NFLOG group's packets for one,
+            // and it belongs to the event stream (#943).
+            drop(pending);
+            self.fan_out_events(buf);
         } else {
             tracing::trace!(seq, "dispatcher: dropping frame for unregistered seq");
         }
@@ -467,8 +476,15 @@ impl Dispatcher {
     /// dropping the senders closes their channels, so an awaiting
     /// request's `rx.recv()` returns `None` and surfaces the error via
     /// [`take_fatal_error`](Self::take_fatal_error).
+    #[cfg(test)]
     fn fail_all(&self, message: String) {
-        *self.inner.fatal.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+        self.fail_all_with(None, message);
+    }
+
+    /// [`fail_all`](Self::fail_all), keeping the errno of the error that
+    /// stopped the driver (#948).
+    fn fail_all_with(&self, errno: Option<i32>, message: String) {
+        *self.inner.fatal.lock().unwrap_or_else(|p| p.into_inner()) = Some(Fatal { errno, message });
         self.inner
             .pending
             .lock()
@@ -597,7 +613,7 @@ impl Dispatcher {
             return ControlFlow::Continue(());
         }
         tracing::warn!(error = %e, "dispatcher driver: fatal recv error");
-        self.fail_all(e.to_string());
+        self.fail_all_with(e.errno(), e.to_string());
         ControlFlow::Break(())
     }
 
@@ -612,7 +628,13 @@ impl Dispatcher {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         match msg {
-            Some(m) => Error::from(std::io::Error::other(format!(
+            // With its errno, so the predicates answer as they would have
+            // for the error itself: a string of it answered none (#948).
+            Some(Fatal {
+                errno: Some(errno), ..
+            }) => Error::from(std::io::Error::from_raw_os_error(errno))
+                .with_context("netlink dispatcher driver stopped"),
+            Some(Fatal { message: m, .. }) => Error::from(std::io::Error::other(format!(
                 "netlink dispatcher driver stopped: {m}"
             ))),
             None => Error::from(std::io::Error::other(
@@ -622,14 +644,28 @@ impl Dispatcher {
     }
 
     /// Spawn the background recv-driver task if it isn't already
-    /// running (idempotent via `OnceLock`). Must be called from within
+    /// running (idempotent). Must be called from within
     /// a Tokio runtime context (the request inners are `async`, so
     /// `Handle::current()` is always valid there).
     pub(crate) fn ensure_driver(&self, socket: Arc<NetlinkSocket>) {
-        self.inner.driver.get_or_init(|| {
+        let mut driver = self.inner.driver.lock().unwrap_or_else(|p| p.into_inner());
+        // A driver ends with the runtime it was spawned on, which is the
+        // one of the connection's first request and need not be the one
+        // the connection lives on; and it ends on an error it could not
+        // read past. Either way nothing reads the socket any more, and a
+        // request would wait out its timeout: start another, here (#948).
+        if driver.as_ref().is_none_or(|task| task.is_finished()) {
+            if driver.is_some() {
+                tracing::debug!("dispatcher driver: ended, starting another");
+                // The new driver records its own, if it meets one. A
+                // request the old driver failed, which has not read the
+                // error yet, gets the generic one: keeping the old error
+                // would hand it to whoever fails next, for another reason.
+                *self.inner.fatal.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            }
             let dispatcher = self.clone();
-            tokio::spawn(async move { run_driver(socket, dispatcher).await })
-        });
+            *driver = Some(tokio::spawn(async move { run_driver(socket, dispatcher).await }));
+        }
     }
 
     /// Signal the driver task to exit. Called from `Connection`'s
@@ -652,7 +688,11 @@ impl Dispatcher {
 
     /// `true` once the background driver has been spawned.
     pub(crate) fn driver_started(&self) -> bool {
-        self.inner.driver.get().is_some()
+        self.inner
+            .driver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
     }
 
     /// Test/lab accessor: number of in-flight registered seqs.
@@ -792,6 +832,13 @@ impl Drop for EventGuard {
 /// while in dispatcher mode: reads each datagram and demuxes it to the
 /// matching per-seq channel (unicast) or the multicast subscribers
 /// (`seq == 0`).
+/// The error that stopped the driver, for every caller after it.
+#[derive(Debug, Clone)]
+struct Fatal {
+    errno: Option<i32>,
+    message: String,
+}
+
 async fn run_driver(socket: Arc<NetlinkSocket>, dispatcher: Dispatcher) {
     loop {
         tokio::select! {
@@ -839,6 +886,43 @@ impl std::fmt::Debug for Dispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #948: the error that stopped the driver reaches the next caller with
+    /// its errno, so `is_permission_denied()` and the rest still answer. It
+    /// was kept as a string.
+    #[tokio::test]
+    async fn a_fatal_receive_error_keeps_its_errno() {
+        let d = Dispatcher::new();
+        let stopped = d.on_recv_error(Error::from(std::io::Error::from_raw_os_error(libc::EBADF)));
+        assert!(stopped.is_break());
+        let e = d.take_fatal_error();
+        assert_eq!(e.errno(), Some(libc::EBADF), "{e}");
+        assert!(e.to_string().contains("dispatcher driver stopped"), "{e}");
+        // It stays for every later caller.
+        assert_eq!(d.take_fatal_error().errno(), Some(libc::EBADF));
+    }
+
+    /// #943: a unicast frame no request waits for goes to the event
+    /// listeners when it carries sequence number 0, which no request has:
+    /// that is how NFLOG delivers a packet. A late reply (any other seq)
+    /// is still dropped.
+    #[tokio::test]
+    async fn a_unicast_frame_with_seq_zero_reaches_the_event_listeners() {
+        let frame = |seq: u32| {
+            let mut header = crate::netlink::message::NlMsgHdr::new(0x0400, 0);
+            header.nlmsg_seq = seq;
+            Arc::new(zerocopy::IntoBytes::as_bytes(&header).to_vec())
+        };
+        let d = Dispatcher::new();
+        let mut events = d.subscribe_events();
+        d.route_buffer(frame(7), false);
+        assert!(events.rx.try_recv().is_err(), "a late reply is not an event");
+        d.route_buffer(frame(0), false);
+        assert!(
+            matches!(events.rx.try_recv(), Ok(EventFrame::Data(_))),
+            "a unicast frame with seq 0 is delivered"
+        );
+    }
 
     #[tokio::test]
     async fn dispatcher_starts_empty() {

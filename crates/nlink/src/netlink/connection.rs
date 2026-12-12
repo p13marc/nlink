@@ -128,6 +128,9 @@ pub struct Connection<P: ProtocolState> {
     /// #505 — whether a mutex-mode event stream holds `request_lock`,
     /// so a request fails fast instead of waiting out the stream.
     event_claim: std::sync::Arc<EventClaim>,
+    /// What dumps leave on the socket: one not read to its end, and the
+    /// streams that hold the request lock (#937, #938).
+    dumps: DumpState,
     /// Plan 234 — per-Connection dispatcher. Routes ENOBUFS into
     /// `ResyncMarker::ResyncStart` for every active multicast
     /// subscriber and fans out multicast frames to per-group
@@ -172,6 +175,79 @@ impl Drop for EventLock {
         self.claim
             .active
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// What a connection's dumps leave behind (#937, #938).
+///
+/// The kernel ends a dump at its `NLMSG_DONE` or when the socket closes,
+/// and answers a second dump on that socket with `EBUSY` until then. A
+/// dump whose reader went away (a [`DumpStream`](super::dump_stream::DumpStream)
+/// dropped early, an eager dump's future cancelled or timed out) is
+/// therefore still running, and the next dump has to read it out first.
+#[derive(Default)]
+pub(crate) struct DumpState {
+    /// `1 << 32 | seq` of a dump that was sent and not seen to end; 0 for
+    /// none.
+    open: std::sync::atomic::AtomicU64,
+    /// Live dump streams. Each holds the request lock.
+    streams: std::sync::atomic::AtomicUsize,
+}
+
+const DUMP_OPEN: u64 = 1 << 32;
+
+impl DumpState {
+    /// A dump request went out as `seq`.
+    pub(crate) fn sent(&self, seq: u32) {
+        self.open
+            .store(DUMP_OPEN | u64::from(seq), std::sync::atomic::Ordering::Release);
+    }
+
+    /// The dump sent as `seq` was read to its end.
+    pub(crate) fn ended(&self, seq: u32) {
+        let _ = self.open.compare_exchange(
+            DUMP_OPEN | u64::from(seq),
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// The seq of a dump not seen to end.
+    fn open_seq(&self) -> Option<u32> {
+        let open = self.open.load(std::sync::atomic::Ordering::Acquire);
+        (open != 0).then_some(open as u32)
+    }
+
+    /// Clear the mark if `data` holds the end of the open dump.
+    fn saw(&self, data: &[u8]) {
+        if let Some(seq) = self.open_seq()
+            && MessageIter::new(data)
+                .flatten()
+                .any(|(header, _)| ends_dump(header, seq))
+        {
+            self.ended(seq);
+        }
+    }
+
+    /// Count a dump stream for as long as the returned guard lives.
+    pub(crate) fn stream(&self) -> LiveDumpStream<'_> {
+        self.streams.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        LiveDumpStream(self)
+    }
+
+    fn has_stream(&self) -> bool {
+        self.streams.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+}
+
+/// A [`DumpStream`](super::dump_stream::DumpStream)'s entry in
+/// [`DumpState`]'s count.
+pub(crate) struct LiveDumpStream<'a>(&'a DumpState);
+
+impl Drop for LiveDumpStream<'_> {
+    fn drop(&mut self) {
+        self.0.streams.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -242,12 +318,21 @@ impl RecvSession {
     ) -> Result<Option<Vec<u8>>> {
         use tokio::sync::mpsc::error::TryRecvError;
         match self {
-            RecvSession::Direct(_) => conn.socket().try_recv_unicast(),
+            RecvSession::Direct(_) => {
+                let queued = conn.socket().try_recv_unicast()?;
+                if let Some(data) = &queued {
+                    conn.dumps.saw(data);
+                }
+                Ok(queued)
+            }
             RecvSession::Dispatched { guard, .. } => {
                 let mut settled = false;
                 loop {
                     match guard.rx.try_recv() {
-                        Ok(buf) => return Ok(Some((*buf).clone())),
+                        Ok(buf) => {
+                            conn.dumps.saw(&buf);
+                            return Ok(Some((*buf).clone()));
+                        }
                         Err(TryRecvError::Empty) if !settled => {
                             conn.dispatcher().settle().await;
                             settled = true;
@@ -266,13 +351,17 @@ impl RecvSession {
     /// Prefer [`recv_with_timeout`](Self::recv_with_timeout); this is
     /// for callers that impose their own bound.
     pub(crate) async fn recv<P: ProtocolState>(&mut self, conn: &Connection<P>) -> Result<Vec<u8>> {
-        match self {
-            RecvSession::Direct(_) => conn.socket().recv_unicast().await,
+        let data = match self {
+            RecvSession::Direct(_) => conn.socket().recv_unicast().await?,
             RecvSession::Dispatched { guard, .. } => match guard.rx.recv().await {
-                Some(buf) => Ok((*buf).clone()),
-                None => Err(conn.socket().stamp(conn.dispatcher().take_fatal_error())),
+                Some(buf) => (*buf).clone(),
+                None => return Err(conn.socket().stamp(conn.dispatcher().take_fatal_error())),
             },
-        }
+        };
+        // A dump cycle that reads its `NLMSG_DONE` leaves nothing behind
+        // (#937).
+        conn.dumps.saw(&data);
+        Ok(data)
     }
 }
 
@@ -341,6 +430,7 @@ where
             timeout: Some(DEFAULT_OPERATION_TIMEOUT),
             request_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             event_claim: Default::default(),
+            dumps: DumpState::default(),
             dispatcher,
         })
     }
@@ -419,6 +509,7 @@ where
             timeout: Some(DEFAULT_OPERATION_TIMEOUT),
             request_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             event_claim: Default::default(),
+            dumps: DumpState::default(),
             dispatcher,
         })
     }
@@ -456,6 +547,7 @@ where
             timeout: Some(DEFAULT_OPERATION_TIMEOUT),
             request_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             event_claim: Default::default(),
+            dumps: DumpState::default(),
             dispatcher,
         })
     }
@@ -879,11 +971,116 @@ impl<P: ProtocolState> Connection<P> {
         {
             return Err(Error::event_stream_active());
         }
-        tokio::select! {
-            biased;
-            guard = self.request_lock.clone().lock_owned() => Ok(guard),
-            () = claimed => Err(Error::event_stream_active()),
+        // The common case, with no timer to arm.
+        if let Ok(guard) = self.request_lock.clone().try_lock_owned() {
+            return Ok(guard);
         }
+        self.bounded_lock(async {
+            tokio::select! {
+                biased;
+                guard = self.request_lock.clone().lock_owned() => Ok(guard),
+                () = claimed => Err(Error::event_stream_active()),
+            }
+        })
+        .await
+    }
+
+    /// Wait for the request lock no longer than the operation timeout
+    /// (#938). The wait of a dump was outside it: a dump issued while a
+    /// [`DumpStream`](super::dump_stream::DumpStream) was alive on the
+    /// connection waited for the stream for ever, and from the task that
+    /// reads the stream that is a deadlock.
+    async fn bounded_lock<F, T>(&self, lock: F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        match self.timeout {
+            Some(dur) => match tokio::time::timeout(dur, lock).await {
+                Ok(locked) => locked,
+                Err(_) => Err(self.socket.stamp(self.lock_timeout())),
+            },
+            None => lock.await,
+        }
+    }
+
+    /// The error of a request that waited out its timeout for the request
+    /// lock: the dump stream that holds it, when one does.
+    fn lock_timeout(&self) -> Error {
+        if self.dumps.has_stream() {
+            Error::dump_stream_active()
+        } else {
+            Error::timeout()
+        }
+    }
+
+    /// The dump-serialization lock of a dispatcher-mode dump, waited for
+    /// no longer than the operation timeout.
+    async fn lock_dump(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        if let Ok(guard) = self.request_lock.clone().try_lock_owned() {
+            return Ok(guard);
+        }
+        self.bounded_lock(async { Ok(self.request_lock.clone().lock_owned().await) })
+            .await
+    }
+
+    /// This connection's dump bookkeeping.
+    pub(crate) fn dumps(&self) -> &DumpState {
+        &self.dumps
+    }
+
+    /// Read out a dump whose reader went away, so the kernel takes the
+    /// next one (#937). Call with the request lock held, before a dump is
+    /// sent.
+    ///
+    /// The kernel fills a dump's next datagram inside the `recvmsg` that
+    /// makes room for it, so a socket read until it has nothing more holds
+    /// no running dump: either its `NLMSG_DONE` was among what was read, or
+    /// there was none to begin with. Nothing here waits for the kernel.
+    pub(crate) async fn finish_open_dump(&self) {
+        let Some(seq) = self.dumps.open_seq() else {
+            return;
+        };
+        if self.dispatcher_mode {
+            // The driver owns the socket and drops the frames of a seq
+            // nobody waits for; let it read the socket dry.
+            self.ensure_driver();
+            self.dispatcher.settle().await;
+        } else {
+            let mut read = 0u32;
+            let mut overruns = 0u32;
+            loop {
+                let data = match self.socket.try_recv_unicast() {
+                    Ok(Some(data)) => data,
+                    Ok(None) => break,
+                    // A subscribed socket that fell behind says so once;
+                    // the dump's frames are still queued behind that.
+                    Err(e) if e.is_no_buffer_space() && overruns < 16 => {
+                        overruns += 1;
+                        continue;
+                    }
+                    // Not read out: the mark stays, and the next dump
+                    // tries again before it sends.
+                    Err(e) => {
+                        tracing::warn!(seq, error = %e, "could not read out an unfinished dump");
+                        return;
+                    }
+                };
+                if MessageIter::new(&data)
+                    .flatten()
+                    .any(|(header, _)| ends_dump(header, seq))
+                {
+                    break;
+                }
+                // The rest of a large dump is many datagrams: let other
+                // tasks run.
+                read += 1;
+                if read.is_multiple_of(64) {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        tracing::debug!(seq, "read out a dump that was left unfinished");
+        self.dumps.ended(seq);
     }
 
     /// Take the request lock for a mutex-mode event stream's lifetime.
@@ -954,14 +1151,21 @@ impl<P: ProtocolState> Connection<P> {
     /// (the lock already serializes everything).
     pub(crate) async fn recv_session_dump(&self, seq: u32) -> Result<RecvSession> {
         if self.dispatcher_mode {
-            let dump_lock = self.request_lock.clone().lock_owned().await;
+            let dump_lock = self.lock_dump().await?;
             self.ensure_driver();
+            self.finish_open_dump().await;
+            self.dumps.sent(seq);
             Ok(RecvSession::Dispatched {
                 guard: self.dispatcher.register(seq),
                 _dump_lock: Some(dump_lock),
             })
         } else {
-            Ok(RecvSession::Direct(self.lock_request().await?))
+            let guard = self.lock_request().await?;
+            self.finish_open_dump().await;
+            // Marked before the caller sends: a cycle that never sends
+            // costs the next dump one empty read.
+            self.dumps.sent(seq);
+            Ok(RecvSession::Direct(guard))
         }
     }
 
@@ -993,9 +1197,15 @@ impl<P: ProtocolState> Connection<P> {
         F: std::future::Future<Output = Result<T>>,
     {
         let result = match self.timeout {
-            Some(dur) => tokio::time::timeout(dur, fut)
-                .await
-                .unwrap_or_else(|_| Err(Error::timeout())),
+            Some(dur) => tokio::time::timeout(dur, fut).await.unwrap_or_else(|_| {
+                // In mutex mode a live dump stream holds the request lock,
+                // so what timed out was waiting for it (#938).
+                Err(if self.dispatcher_mode {
+                    Error::timeout()
+                } else {
+                    self.lock_timeout()
+                })
+            }),
             None => fut.await,
         };
         result.map_err(|e| self.socket.stamp(e))
@@ -1015,6 +1225,7 @@ impl<P: ProtocolState> Connection<P> {
             timeout: Some(DEFAULT_OPERATION_TIMEOUT),
             request_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             event_claim: Default::default(),
+            dumps: DumpState::default(),
             dispatcher,
             dispatcher_mode: false,
         }
@@ -1267,6 +1478,8 @@ impl<P: ProtocolState> Connection<P> {
     async fn send_dump_mutex(&self, mut builder: MessageBuilder) -> Result<Vec<Vec<u8>>> {
         // F1 fix — see send_request_inner.
         let _guard = self.lock_request().await?;
+        // A dump whose reader went away is still running (#937).
+        self.finish_open_dump().await;
 
         let seq = self.socket.next_seq();
         builder.set_seq(seq);
@@ -1275,7 +1488,18 @@ impl<P: ProtocolState> Connection<P> {
 
         let msg = builder.finish();
         self.socket.send(&msg).await?;
+        // Until its end is read, the dump is on record: this future can be
+        // dropped at any `await` below, and a timeout returns through `?`.
+        self.dumps.sent(seq);
+        let read = self.read_dump_mutex(seq).await;
+        if read.as_ref().map_or_else(Error::is_dump_interrupted, |_| true) {
+            self.dumps.ended(seq);
+        }
+        read
+    }
 
+    /// The reading half of [`send_dump_mutex`](Self::send_dump_mutex).
+    async fn read_dump_mutex(&self, seq: u32) -> Result<Vec<Vec<u8>>> {
         let mut responses = Vec::new();
         let mut interrupted = false;
 
@@ -1476,17 +1700,32 @@ impl<P: ProtocolState> Connection<P> {
         // Unicast `send_request`/`send_ack` don't take it — they pipeline
         // freely, which is the headline #134 win. For genuinely parallel
         // dumps, use `ConnectionPool<P>` (one socket per task).
-        let _dump_guard = self.request_lock.lock().await;
+        let _dump_guard = self.lock_dump().await?;
+        // A dump whose reader went away is still running (#937).
+        self.finish_open_dump().await;
 
         let seq = self.socket.next_seq();
         builder.set_seq(seq);
         builder.set_pid(self.socket.pid());
         tracing::Span::current().record("seq", seq);
 
-        let mut guard = self.dispatcher.register(seq);
+        let guard = self.dispatcher.register(seq);
         let msg = builder.finish();
         self.socket.send(&msg).await?;
+        self.dumps.sent(seq);
+        let read = self.read_dump_dispatch(seq, guard).await;
+        if read.as_ref().map_or_else(Error::is_dump_interrupted, |_| true) {
+            self.dumps.ended(seq);
+        }
+        read
+    }
 
+    /// The reading half of [`send_dump_dispatch`](Self::send_dump_dispatch).
+    async fn read_dump_dispatch(
+        &self,
+        seq: u32,
+        mut guard: super::dispatcher::PendingGuard,
+    ) -> Result<Vec<Vec<u8>>> {
         let mut responses = Vec::new();
         let mut interrupted = false;
         'outer: loop {

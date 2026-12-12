@@ -1,7 +1,12 @@
 //! Netlink batching for bulk operations.
 //!
 //! Send multiple netlink messages in a single `sendmsg()` to reduce syscall
-//! overhead. For 1000 routes, this reduces 1000 round-trips to ~5.
+//! overhead. For 1000 routes, this reduces 1000 round-trips to about ten:
+//! the kernel queues one reply per operation before the first is read, so a
+//! chunk holds what the socket's receive buffer has room to answer (about
+//! 120 small operations at the default size; raise it with
+//! [`NetlinkSocket::set_rcvbuf`](super::NetlinkSocket::set_rcvbuf) for
+//! larger chunks).
 //!
 //! # Example
 //!
@@ -35,7 +40,8 @@ use super::{
     },
     neigh::NeighborConfig,
     protocol::Route,
-    route::RouteConfig,
+    interface_ref::InterfaceRef,
+    route::{ResolvedRouteInterfaces, RouteConfig},
     tc::QdiscConfig,
     types::{
         link::IfInfoMsg,
@@ -46,11 +52,16 @@ use super::{
 /// Maximum batch size before auto-splitting (200KB).
 const MAX_BATCH_SIZE: usize = 200 * 1024;
 
+/// What a chunk's replies may take when the socket's receive buffer cannot
+/// be read: three quarters of the kernel's default, 212992 bytes.
+const DEFAULT_REPLY_ROOM: usize = 159_744;
+
 /// A batch of netlink operations to execute in minimal syscalls.
 ///
 /// Operations are buffered and sent as concatenated messages in a single
 /// `sendmsg()`. The kernel processes them sequentially and returns one
-/// ACK per message. Auto-splits at 200KB to stay within socket buffer limits.
+/// ACK per message. Auto-splits at 200KB, and at what the receive buffer
+/// can hold of the replies, to stay within socket buffer limits.
 ///
 /// # Example
 ///
@@ -98,6 +109,37 @@ struct BatchOp {
     msg: Vec<u8>,
 }
 
+impl BatchOp {
+    /// What this operation's reply can take of the socket's receive
+    /// buffer. The kernel charges an skb's `truesize`: the `sk_buff`
+    /// (about 256 bytes) and its data, in a power-of-two slab, which holds
+    /// the `skb_shared_info` (320), the `nlmsgerr` (36), the request
+    /// echoed back when it failed, and an extended ACK's text.
+    fn reply_cost(&self) -> usize {
+        256 + (320 + 36 + 100 + self.msg.len()).next_power_of_two()
+    }
+}
+
+/// A route's devices as indices, for a batch, which resolves no name
+/// (#939).
+fn route_interfaces<R: RouteConfig>(config: &R) -> Result<ResolvedRouteInterfaces> {
+    let index = |device: &InterfaceRef| match device {
+        InterfaceRef::Index(index) => Ok(*index),
+        InterfaceRef::Name(name) => Err(Error::invalid_message(format!(
+            "batch: route device `{name}` is a name, and a batch resolves none; \
+             look the index up first and use `dev_index()`"
+        ))),
+    };
+    Ok(ResolvedRouteInterfaces {
+        oif: config.device_ref().map(index).transpose()?,
+        multipath: config
+            .multipath_device_refs()
+            .into_iter()
+            .map(|device| device.map(index).transpose())
+            .collect::<Result<_>>()?,
+    })
+}
+
 #[nlink_macros::send_futures]
 impl<'a> Batch<'a> {
     pub(crate) fn new(conn: &'a Connection<Route>) -> Self {
@@ -113,21 +155,39 @@ impl<'a> Batch<'a> {
     ///
     /// Note: interface references must be pre-resolved to indices (use `dev_index()`
     /// instead of `dev()`) since batching cannot perform async name resolution.
+    ///
+    /// A device given by name is refused: the operation's result is an
+    /// error that says so, and nothing is sent for it. Until 0.34 the
+    /// device was dropped whatever it was, so every device route in a
+    /// batch failed `ENODEV` (#939).
     pub fn add_route<R: RouteConfig>(mut self, config: R) -> Self {
         let mut builder = MessageBuilder::new(
             NlMsgType::RTM_NEWROUTE,
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
         );
-        config.write_add(&mut builder, &Default::default());
-        self.push(builder);
+        match route_interfaces(&config) {
+            Ok(interfaces) => {
+                config.write_add(&mut builder, &interfaces);
+                self.push(builder);
+            }
+            Err(e) => self.push_encode_error(e),
+        }
         self
     }
 
     /// Delete a route in the batch.
+    ///
+    /// The route's devices have to be indices (`dev_index()`), as for
+    /// [`add_route`](Self::add_route).
     pub fn del_route<R: RouteConfig>(mut self, config: R) -> Self {
         let mut builder = MessageBuilder::new(NlMsgType::RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK);
-        config.write_delete(&mut builder);
-        self.push(builder);
+        match route_interfaces(&config) {
+            Ok(interfaces) => {
+                config.write_delete_with_interfaces(&mut builder, &interfaces);
+                self.push(builder);
+            }
+            Err(e) => self.push_encode_error(e),
+        }
         self
     }
 
@@ -293,6 +353,12 @@ impl<'a> Batch<'a> {
     }
 
     fn push(&mut self, mut builder: MessageBuilder) {
+        // An attribute past what `nla_len` can say: refused here as every
+        // other send path refuses it (#500, #947).
+        if let Err(e) = builder.check_size() {
+            self.push_encode_error(e);
+            return;
+        }
         let seq = self.conn.socket().next_seq();
         builder.set_seq(seq);
         builder.set_pid(self.conn.socket().pid());
@@ -315,7 +381,8 @@ impl<'a> Batch<'a> {
 
     /// Execute all operations, returning per-operation results.
     ///
-    /// Auto-splits into chunks if the total size exceeds 200KB.
+    /// Auto-splits into chunks if the total size exceeds 200KB, or if the
+    /// replies would not fit the socket's receive buffer (#940).
     /// Only returns `Err` for transport-level errors (socket failure).
     /// Individual operation failures are captured in `BatchResults`.
     #[tracing::instrument(level = "debug", skip_all, fields(ops = self.ops.len()))]
@@ -333,18 +400,35 @@ impl<'a> Batch<'a> {
             });
         }
 
+        // The kernel handles a chunk inside its `sendmsg` and queues one
+        // reply per operation before the first is read, so a chunk is also
+        // bounded by what its replies take of the receive buffer: past it
+        // the kernel drops replies, the read fails `ENOBUFS` and every
+        // result of the chunk is lost (#940). Three quarters of the buffer,
+        // since the estimate is one.
+        let reply_room = self
+            .conn
+            .socket()
+            .rcvbuf()
+            .map_or(DEFAULT_REPLY_ROOM, |rcvbuf| rcvbuf / 4 * 3);
+
         let mut all_results = Vec::with_capacity(self.ops.len());
         let mut chunk_start = 0;
         let mut chunk_size = 0;
+        let mut chunk_replies = 0;
 
         for (i, op) in self.ops.iter().enumerate() {
-            if chunk_size + op.msg.len() > MAX_BATCH_SIZE && chunk_size > 0 {
+            let full = chunk_size + op.msg.len() > MAX_BATCH_SIZE
+                || chunk_replies + op.reply_cost() > reply_room;
+            if full && chunk_size > 0 {
                 let chunk_results = self.send_chunk(&self.ops[chunk_start..i]).await?;
                 all_results.extend(chunk_results);
                 chunk_start = i;
                 chunk_size = 0;
+                chunk_replies = 0;
             }
             chunk_size += op.msg.len();
+            chunk_replies += op.reply_cost();
         }
 
         // Send remaining chunk

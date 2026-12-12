@@ -207,16 +207,19 @@ pub fn get_time(s: &str) -> Result<Duration> {
     // Duration::from_secs_f64(-1.0) aborts with "value is negative".
     let num = parse_non_negative(num_str, &s)?;
 
-    let duration = match unit {
+    let seconds = match unit {
         // Bare == microseconds. See the doc note above.
-        "" | "us" | "usec" | "usecs" => Duration::from_secs_f64(num / 1_000_000.0),
-        "s" | "sec" | "secs" => Duration::from_secs_f64(num),
-        "ms" | "msec" | "msecs" => Duration::from_secs_f64(num / 1000.0),
-        "ns" | "nsec" | "nsecs" => Duration::from_nanos(num as u64),
+        "" | "us" | "usec" | "usecs" => num / 1_000_000.0,
+        "s" | "sec" | "secs" => num,
+        "ms" | "msec" | "msecs" => num / 1000.0,
+        "ns" | "nsec" | "nsecs" => return Ok(Duration::from_nanos(num as u64)),
         _ => return Err(ParseError::UnknownUnit(unit.to_string())),
     };
 
-    Ok(duration)
+    // A value no `Duration` holds is not merely wrong either: `from_secs_f64`
+    // panics on it (#946).
+    Duration::try_from_secs_f64(seconds)
+        .map_err(|_| ParseError::OutOfRange(format!("`{s}` is longer than a duration can hold")))
 }
 
 /// A time as tc(8) writes it, which [`get_time`] reads back as exactly

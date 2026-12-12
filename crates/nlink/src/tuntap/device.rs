@@ -522,31 +522,91 @@ impl FromRawFd for TunTap {
 fn lookup_user(name: &str) -> Result<u32> {
     let name_cstr = CString::new(name).map_err(|_| Error::InvalidName(name.to_string()))?;
 
-    // SAFETY: libc::getpwnam is a standard POSIX function. name_cstr.as_ptr()
-    // returns a valid null-terminated C string. The returned pointer is valid
-    // until the next getpwnam/getpwuid call (we read it immediately).
-    unsafe {
-        let pwd = libc::getpwnam(name_cstr.as_ptr());
-        if pwd.is_null() {
-            return Err(Error::UserNotFound(name.to_string()));
+    // `getpwnam_r`, into our own storage: `getpwnam` returns a pointer
+    // into a buffer every thread shares, which another thread's lookup
+    // overwrites while this one reads it (#948).
+    let mut buf = vec![0 as libc::c_char; 1024];
+    loop {
+        // SAFETY: all-zero is a valid `passwd`; it is only read after the
+        // call filled it in.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `name_cstr` is a NUL-terminated string, and `pwd`, `buf`
+        // and `found` are valid for writes of the sizes given.
+        let rc = unsafe {
+            libc::getpwnam_r(name_cstr.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut found)
+        };
+        match rc {
+            0 if found.is_null() => return Err(Error::UserNotFound(name.to_string())),
+            0 => return Ok(pwd.pw_uid),
+            // The entry does not fit: try a larger buffer.
+            libc::ERANGE if buf.len() < LOOKUP_BUF_MAX => buf.resize(buf.len() * 4, 0),
+            _ => return Err(Error::UserNotFound(name.to_string())),
         }
-        Ok((*pwd).pw_uid)
     }
 }
+
+/// The largest buffer a user or group lookup grows to: a group with
+/// thousands of members fits.
+const LOOKUP_BUF_MAX: usize = 1 << 20;
 
 /// Look up a group by name and return the GID.
 fn lookup_group(name: &str) -> Result<u32> {
     let name_cstr = CString::new(name).map_err(|_| Error::InvalidName(name.to_string()))?;
 
-    // SAFETY: libc::getgrnam is a standard POSIX function. name_cstr.as_ptr()
-    // returns a valid null-terminated C string. The returned pointer is valid
-    // until the next getgrnam/getgrgid call (we read it immediately).
-    unsafe {
-        let grp = libc::getgrnam(name_cstr.as_ptr());
-        if grp.is_null() {
-            return Err(Error::GroupNotFound(name.to_string()));
+    // `getgrnam_r`, for the reason `lookup_user` has.
+    let mut buf = vec![0 as libc::c_char; 1024];
+    loop {
+        // SAFETY: all-zero is a valid `group`; it is only read after the
+        // call filled it in.
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: `name_cstr` is a NUL-terminated string, and `grp`, `buf`
+        // and `found` are valid for writes of the sizes given.
+        let rc = unsafe {
+            libc::getgrnam_r(name_cstr.as_ptr(), &mut grp, buf.as_mut_ptr(), buf.len(), &mut found)
+        };
+        match rc {
+            0 if found.is_null() => return Err(Error::GroupNotFound(name.to_string())),
+            0 => return Ok(grp.gr_gid),
+            libc::ERANGE if buf.len() < LOOKUP_BUF_MAX => buf.resize(buf.len() * 4, 0),
+            _ => return Err(Error::GroupNotFound(name.to_string())),
         }
-        Ok((*grp).gr_gid)
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    /// #948: user and group names resolve through the reentrant lookups,
+    /// from many threads at once, each to its own answer.
+    #[test]
+    fn users_and_groups_resolve_from_many_threads() {
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        if i % 2 == 0 {
+                            assert_eq!(lookup_user("root").ok(), Some(0));
+                            assert_eq!(lookup_group("root").ok(), Some(0));
+                        } else {
+                            assert!(matches!(
+                                lookup_user("nlink-no-such-user"),
+                                Err(Error::UserNotFound(_))
+                            ));
+                            assert!(matches!(
+                                lookup_group("nlink-no-such-group"),
+                                Err(Error::GroupNotFound(_))
+                            ));
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("a lookup thread");
+        }
     }
 }
 

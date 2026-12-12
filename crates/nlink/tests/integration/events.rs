@@ -882,3 +882,81 @@ async fn an_event_says_which_group_and_namespace_it_came_from() -> Result<()> {
     assert_eq!((meta.group, meta.nsid), (Some(5), Some(42)), "RTNLGRP_IPV4_IFADDR: {meta:?}");
     Ok(())
 }
+
+/// #941: the resync drains what was queued before the overflow, all of it,
+/// before it takes its snapshot. With the default receive buffer that is
+/// hundreds of datagrams, more than tokio lets one poll read: the drain
+/// took "no budget left" for "nothing queued", took its snapshot, and
+/// delivered the rest of the backlog on top of it. Here every address is
+/// gone by then, and the stale `NewAddress` events put them back.
+#[tokio::test]
+async fn a_resync_drains_a_backlog_longer_than_one_poll() -> Result<()> {
+    use nlink::netlink::resync::ResyncMarker;
+    use nlink::netlink::resync::{ConnectionFactory, ResyncedEvent};
+    use nlink::netlink::Route;
+    use std::collections::BTreeSet;
+    use std::net::IpAddr;
+    use std::sync::Arc;
+    use tokio_stream::StreamExt;
+    require_root!();
+    nlink::require_module!("dummy");
+
+    let ns = TestNamespace::new("resync-backlog")?;
+    ns.exec("ip", &["link", "add", "dm0", "type", "dummy"])?;
+    let name = ns.name().to_string();
+    let factory: ConnectionFactory<Route> = Arc::new(move || {
+        let name = name.clone();
+        Box::pin(async move { nlink::Connection::<Route>::new_in(&name) })
+    });
+    let conn = ns.connection()?;
+    let mut stream = conn.into_events_with_resync(factory).await?;
+
+    // 3000 addresses come and go, and nothing is read meanwhile. The buffer
+    // holds the first few hundred `NewAddress`; the overflow drops the rest
+    // and every `DelAddress`.
+    ns.exec(
+        "sh",
+        &[
+            "-c",
+            "i=0; while [ $i -lt 3000 ]; do echo \"addr add 10.45.$((i/250)).$((i%250))/32 dev dm0\"; i=$((i+1)); done | ip -batch -; ip addr flush dev dm0",
+        ],
+    )?;
+
+    let mut mirror: BTreeSet<IpAddr> = BTreeSet::new();
+    let mut resyncs = 0;
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
+        let Ok(Some(item)) = next else { break };
+        match item? {
+            ResyncedEvent::Marker(ResyncMarker::ResyncStart) => {
+                resyncs += 1;
+                mirror.clear();
+            }
+            ResyncedEvent::Event(NetworkEvent::NewAddress(a))
+            | ResyncedEvent::Resynced(NetworkEvent::NewAddress(a)) => {
+                mirror.extend(a.address().copied());
+            }
+            ResyncedEvent::Event(NetworkEvent::DelAddress(a)) => {
+                if let Some(address) = a.address() {
+                    mirror.remove(address);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(resyncs > 0, "6000 events should have overflowed the receive buffer");
+    let fresh: BTreeSet<IpAddr> = ns
+        .connection()?
+        .get_addresses()
+        .await?
+        .iter()
+        .filter_map(|a| a.address().copied())
+        .collect();
+    assert_eq!(
+        mirror.len(),
+        fresh.len(),
+        "the mirror holds what a fresh dump lists, not the backlog's stale addresses"
+    );
+    assert_eq!(mirror, fresh);
+    Ok(())
+}

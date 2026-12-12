@@ -84,8 +84,14 @@ pub struct DumpStream<'a, P: ProtocolState, T: FromNetlink + Unpin> {
     /// **dispatcher mode** it's the dump-serialization lock — the kernel
     /// serializes dumps per socket (`netlink_dump_start` returns `EBUSY`
     /// on a 2nd in-flight dump), so a streaming dump holds it for its
-    /// lifetime just like the eager `send_dump` path. Released on drop.
-    _guard: tokio::sync::OwnedMutexGuard<()>,
+    /// lifetime just like the eager `send_dump` path. Released when the
+    /// stream ends, or on drop: a stream read to its end and still in
+    /// scope does not hold the connection (#938).
+    ///
+    /// With it, this stream's entry in the connection's count of live
+    /// dump streams, which names the cause when a request waits out its
+    /// timeout for the lock.
+    held: Option<(tokio::sync::OwnedMutexGuard<()>, super::connection::LiveDumpStream<'a>)>,
     /// Inactivity deadline, reset by every frame that arrives.
     ///
     /// The streaming dump had **no timeout at all**: being poll-based
@@ -140,6 +146,9 @@ impl<'a, P: ProtocolState, T: FromNetlink + Unpin> DumpStream<'a, P, T> {
         // DumpStreams from racing `poll_recv`; in dispatcher mode it
         // serializes dumps (kernel `EBUSY`). Same lock, both roles.
         let guard = conn.lock_request().await?;
+        // A dump whose reader went away is still running, and the kernel
+        // answers another with `EBUSY` until it is read out (#937).
+        conn.finish_open_dump().await;
 
         let mut builder = MessageBuilder::new(msg_type, NLM_F_REQUEST | NLM_F_DUMP);
         if !body.is_empty() {
@@ -164,6 +173,9 @@ impl<'a, P: ProtocolState, T: FromNetlink + Unpin> DumpStream<'a, P, T> {
 
         let msg = builder.finish();
         socket.send(&msg).await?;
+        // On record until its end is read: a stream dropped before that
+        // leaves the dump running (#937).
+        conn.dumps().sent(seq);
 
         Ok(Self {
             conn,
@@ -175,7 +187,7 @@ impl<'a, P: ProtocolState, T: FromNetlink + Unpin> DumpStream<'a, P, T> {
             idle: conn
                 .operation_timeout()
                 .map(|d| Box::pin(tokio::time::sleep(d))),
-            _guard: guard,
+            held: Some((guard, conn.dumps().stream())),
             dispatched,
             _marker: PhantomData,
         })
@@ -288,6 +300,7 @@ impl<'a, P: ProtocolState, T: FromNetlink + Unpin> DumpStream<'a, P, T> {
                         // itself failed. Always fuse here regardless
                         // of skip_malformed; the caller wants to know
                         // their dump errored at the source.
+                        self.conn.dumps().ended(self.expected_seq);
                         self.pending
                             .push_back(Err(err.to_error(header.nlmsg_flags, payload)));
                         self.errored = true;
@@ -309,6 +322,8 @@ impl<'a, P: ProtocolState, T: FromNetlink + Unpin> DumpStream<'a, P, T> {
             }
 
             if header.is_done() {
+                // The kernel's dump is over, whatever its result (#937).
+                self.conn.dumps().ended(self.expected_seq);
                 // NLMSG_DONE carries the dump's result code. Ending the
                 // stream without reading it turns a dump that gave up
                 // into a short, successful-looking one — and here that
@@ -363,8 +378,12 @@ impl<P: ProtocolState, T: FromNetlink + Unpin> Stream for DumpStream<'_, P, T> {
         let this = self.get_mut();
         // An error carries the socket's protocol and namespace (#718).
         let socket = this.conn.socket();
-        this.poll_unstamped(cx)
-            .map(|item| item.map(|r| r.map_err(|e| socket.stamp(e))))
+        let polled = this.poll_unstamped(cx);
+        if matches!(polled, Poll::Ready(None)) {
+            // Over: the connection is free for the next request.
+            this.held = None;
+        }
+        polled.map(|item| item.map(|r| r.map_err(|e| socket.stamp(e))))
     }
 }
 
@@ -446,7 +465,8 @@ impl<P: ProtocolState, T: FromNetlink + Unpin> DumpStream<'_, P, T> {
             }
             #[cfg(not(feature = "syscall_batch"))]
             {
-                match this.conn.socket().poll_recv(cx) {
+                // Not a notification, whatever its seq (#944).
+                match this.conn.socket().poll_recv_unicast(cx) {
                     Poll::Ready(Ok(data)) => {
                         this.reset_idle();
                         this.drain_into_pending(&data);
@@ -471,6 +491,47 @@ impl<P: ProtocolState, T: FromNetlink + Unpin> DumpStream<'_, P, T> {
 
 impl<P: ProtocolState, T: FromNetlink + Unpin> Unpin for DumpStream<'_, P, T> {}
 
+#[nlink_macros::send_futures]
+impl<'a, P: ProtocolState, T: FromNetlink + Unpin + Send> DumpStream<'a, P, T> {
+    /// Stop the dump here: read what is left of it out of the socket and
+    /// release the connection.
+    ///
+    /// Dropping the stream leaves that reading to the next dump on the
+    /// connection, which does it before it sends (#937). `cancel` does it
+    /// now, which is what a connection going back to a pool, or one that
+    /// will only send non-dump requests for a while, wants. Nothing here
+    /// waits for the kernel: it fills a dump's next datagram inside the
+    /// read that makes room for it.
+    ///
+    /// ```no_run
+    /// use tokio_stream::StreamExt;
+    /// # async fn run() -> nlink::Result<()> {
+    /// let conn = nlink::Connection::<nlink::Route>::new()?;
+    /// let mut links = conn.stream_links().await?;
+    /// let first = links.next().await.transpose()?;
+    /// links.cancel().await;
+    /// # let _ = first;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn cancel(self) {
+        // The stream itself is gone before the first await: in dispatcher
+        // mode that stops asking for this dump's frames, and the driver
+        // drops what nobody waits for. The lock stays held meanwhile.
+        let (conn, guard) = self.into_lock();
+        if guard.is_some() {
+            conn.finish_open_dump().await;
+        }
+        drop(guard);
+    }
+
+    /// The connection and the lock the stream holds on it, if it has not
+    /// ended; the rest is dropped.
+    fn into_lock(self) -> (&'a Connection<P>, Option<tokio::sync::OwnedMutexGuard<()>>) {
+        (self.conn, self.held.map(|(guard, _)| guard))
+    }
+}
+
 /// Convenience: build a dump_stream from an arbitrary message type
 /// when the typed wrappers don't cover the user's case.
 ///
@@ -488,11 +549,23 @@ impl<P: ProtocolState> Connection<P> {
     ///
     /// # Cancellation
     ///
-    /// Dropping the stream is safe. The kernel terminates the
-    /// dump when no more frames are read; any in-flight frames sit
-    /// in the kernel socket buffer briefly until they age out. The
-    /// next request on this connection has a different sequence
-    /// number so stale frames are skipped.
+    /// The stream can be dropped before it ends. The kernel ends a dump
+    /// only at its `NLMSG_DONE` and refuses another on the socket until
+    /// then, so the connection remembers the unfinished dump and the next
+    /// dump on it reads the rest out first, without waiting for the
+    /// kernel. [`DumpStream::cancel`] does that at once. Until 0.34 nothing
+    /// did, and the dumps that followed an early drop failed with `EBUSY`
+    /// (#937).
+    ///
+    /// # One stream, one connection
+    ///
+    /// The stream owns the connection until it ends or is dropped: the
+    /// kernel runs one dump per socket. A request made on the connection
+    /// meanwhile waits for it, and from the task that reads the stream
+    /// that wait cannot end; it fails after the operation timeout with an
+    /// error [`Error::is_dump_stream_active`] recognizes (#938). Collect
+    /// the stream first, or send the inner requests on a second
+    /// connection.
     ///
     /// # Errors
     ///
@@ -580,7 +653,7 @@ mod tests {
             errored: false,
             skip_malformed: false,
             idle: None,
-            _guard: guard,
+            held: Some((guard, conn.dumps().stream())),
             dispatched: None,
             _marker: PhantomData,
         }
@@ -666,7 +739,7 @@ mod tests {
             errored: false,
             skip_malformed: false,
             idle: None,
-            _guard: guard,
+            held: Some((guard, conn.dumps().stream())),
             dispatched: None,
             _marker: PhantomData,
         }

@@ -249,20 +249,37 @@ impl Rate {
     /// Parse a tc-style rate string (e.g., `"100mbit"`, `"1gbit"`,
     /// `"500kbit"`, `"1.5gibit"`, `"100"` for bare bits/sec).
     ///
-    /// Accepted units (case-insensitive):
-    /// - `bit`, `bps` — bits per second
-    /// - `kbit`, `kbps`, `k` — 1000 bits/sec
-    /// - `mbit`, `mbps`, `m` — 1_000_000 bits/sec
-    /// - `gbit`, `gbps`, `g` — 1_000_000_000 bits/sec
-    /// - `tbit`, `tbps`, `t` — 1_000_000_000_000 bits/sec
-    /// - `kibit`, `kibps` — 1024 bits/sec
-    /// - `mibit`, `mibps` — 1024² bits/sec
-    /// - `gibit`, `gibps` — 1024³ bits/sec
-    /// - `tibit`, `tibps` — 1024⁴ bits/sec
+    /// Accepted units (case-insensitive), as `tc(8)` reads them. A unit
+    /// that ends in `bit` counts **bits** per second, and so does a bare
+    /// number or prefix:
+    /// - none, `bit` — bits per second
+    /// - `kbit`, `k` — 1000 bits/sec
+    /// - `mbit`, `m` — 1_000_000 bits/sec
+    /// - `gbit`, `g` — 1_000_000_000 bits/sec
+    /// - `tbit`, `t` — 1_000_000_000_000 bits/sec
+    /// - `kibit`, `mibit`, `gibit`, `tibit` — 1024, 1024², 1024³, 1024⁴
+    ///   bits/sec
     ///
-    /// All units are interpreted as **bits** per second on input
-    /// (matching `tc(8)` convention) and converted to bytes/sec
-    /// internally.
+    /// A unit that ends in `bps` counts **bytes** per second, eight times
+    /// as much:
+    /// - `bps` — bytes per second
+    /// - `kbps`, `mbps`, `gbps`, `tbps` — 1000, 1000², 1000³, 1000⁴
+    ///   bytes/sec
+    /// - `kibps`, `mibps`, `gibps`, `tibps` — 1024, 1024², 1024³, 1024⁴
+    ///   bytes/sec
+    ///
+    /// So `1mbps` is one megabyte per second, not one megabit. This list
+    /// used to call every unit bits per second (#946).
+    ///
+    /// ```
+    /// use nlink::Rate;
+    ///
+    /// assert_eq!("1mbit".parse::<Rate>()?, Rate::bytes_per_sec(125_000));
+    /// assert_eq!("1mbps".parse::<Rate>()?, Rate::bytes_per_sec(1_000_000));
+    /// assert_eq!("1mbps".parse::<Rate>()?, Rate::mbit(8));
+    /// assert_eq!("1kibps".parse::<Rate>()?, Rate::bytes_per_sec(1024));
+    /// # Ok::<(), nlink::util::rate::RateParseError>(())
+    /// ```
     pub fn parse(s: &str) -> Result<Self, RateParseError> {
         let bits_per_sec = crate::util::parse::get_rate(s.trim())
             .map_err(|_| RateParseError::Invalid(s.to_string()))?;

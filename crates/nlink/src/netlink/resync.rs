@@ -589,6 +589,19 @@ where
     inner: S,
     resync: F,
     state: ResyncState<'a, T>,
+    /// Events discarded by drains, for the drain's own yielding.
+    drained: u32,
+}
+
+/// How many events a drain discards before it lets other tasks run.
+const DRAIN_YIELD_EVERY: u32 = 256;
+
+/// Poll `stream` with no cooperative budget, so that `Pending` means it
+/// has nothing ready rather than that the task has read enough for one
+/// poll.
+fn poll_unconstrained<S: Stream + Unpin>(stream: &mut S, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
+    let mut next = tokio::task::unconstrained(std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)));
+    Pin::new(&mut next).poll(cx)
 }
 
 impl<'a, S, T, F> Stream for ResyncStream<'a, S, T, F>
@@ -650,9 +663,24 @@ where
                     };
                 }
 
-                ResyncState::Draining => match Pin::new(&mut this.inner).poll_next(cx) {
+                // Polled outside tokio's cooperative budget: with none
+                // left a ready socket answers `Pending` too, and the drain
+                // read that as "nothing queued", took its snapshot, and
+                // delivered the rest of the backlog on top of it. With the
+                // default receive buffer the backlog is hundreds of
+                // datagrams, the budget 128 (#941).
+                ResyncState::Draining => match poll_unconstrained(&mut this.inner, cx) {
                     // Older than the overflow: superseded by the snapshot.
-                    Poll::Ready(Some(Ok(_))) => this.state = ResyncState::Draining,
+                    Poll::Ready(Some(Ok(_))) => {
+                        this.state = ResyncState::Draining;
+                        // The budget is what lets other tasks run; a
+                        // long drain yields on its own count instead.
+                        this.drained += 1;
+                        if this.drained.is_multiple_of(DRAIN_YIELD_EVERY) {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                    }
                     Poll::Ready(Some(Err(e))) if e.is_no_buffer_space() => {
                         this.state = ResyncState::Draining;
                     }
@@ -863,6 +891,7 @@ where
         inner: events,
         resync,
         state: ResyncState::Forwarding,
+        drained: 0,
     }
 }
 

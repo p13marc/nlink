@@ -290,6 +290,26 @@ impl NetnsCommand {
                             }
                             report(wr, b'P', cmd as u32);
                             libc::close(wr);
+                            // Everything else the caller had open is the
+                            // caller's: held here it stays open for as
+                            // long as the command runs, so a pipe never
+                            // reaches its end and a listening socket
+                            // stays bound (#942).
+                            libc::dup2(devnull_raw, 0);
+                            libc::dup2(devnull_raw, 1);
+                            libc::dup2(devnull_raw, 2);
+                            if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0 {
+                                // Before Linux 5.9: one by one, up to
+                                // the limit on open descriptors.
+                                let mut limit: libc::rlimit = std::mem::zeroed();
+                                let top = match libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) {
+                                    0 => limit.rlim_cur.min(1 << 20) as libc::c_int,
+                                    _ => 4096,
+                                };
+                                for fd in 3..top {
+                                    libc::close(fd);
+                                }
+                            }
                             let mut status = 0;
                             while libc::waitpid(cmd, &mut status, 0) < 0 && *libc::__errno_location() == libc::EINTR {}
                             let code = if libc::WIFEXITED(status) {
