@@ -405,8 +405,9 @@ async fn an_icmpv6_conntrack_entry_installs_with_its_type_code_and_id() -> nlink
     Ok(())
 }
 
-/// #973: a TCP entry in `SYN_SENT2` installs in that state. The enum
-/// numbered it 10; the kernel's `TCP_CONNTRACK_SYN_SENT2` is 9.
+/// #973: a TCP entry in `SYN_SENT2` installs in that state and reads back
+/// in it. The enum numbered it 10; the kernel's `TCP_CONNTRACK_SYN_SENT2`
+/// is 9, which read back as `Listen`.
 #[tokio::test]
 async fn a_tcp_conntrack_entry_in_syn_sent2_installs_in_that_state() -> nlink::Result<()> {
     require_root!();
@@ -425,12 +426,22 @@ async fn a_tcp_conntrack_entry_in_syn_sent2_installs_in_that_state() -> nlink::R
         listed.contains("ESTABLISHED"),
         "the established entry is listed: {listed}"
     );
-    known_bug!(
-        973,
+    assert!(
         added.is_ok() && listed.contains("SYN_SENT2"),
         "an entry created in SynSent2 is listed as SYN_SENT2 (got {})",
         said(&added)
     );
+
+    // Each reads back in the state it was created in.
+    let entries = nf.get_conntrack().await?;
+    let state_of = |sport: u16| {
+        entries
+            .iter()
+            .find(|e| e.orig.src_port == Some(sport))
+            .and_then(|e| e.tcp_state)
+    };
+    assert_eq!(state_of(5001), Some(TcpConntrackState::Established));
+    assert_eq!(state_of(5002), Some(TcpConntrackState::SynSent2));
     Ok(())
 }
 

@@ -85,6 +85,12 @@ UnixShow = UDIAG_SHOW
     RqLen -> RQLEN
     MemInfo -> MEMINFO
 
+# ------------------------------------------------------------------ conntrack
+# nf_conntrack_tcp.h defines TCP_CONNTRACK_SYN_SENT2 as TCP_CONNTRACK_LISTEN,
+# inside the enum, so the audit knows the value under the old name only.
+TcpConntrackState = TCP_CONNTRACK
+    SynSent2 -> LISTEN
+
 # ------------------------------------------------------------------- nftables
 Family = NFPROTO
     Ip -> IPV4

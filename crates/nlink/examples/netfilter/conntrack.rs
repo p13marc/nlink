@@ -332,7 +332,7 @@ async fn show_table(nf: &Connection<Netfilter>) -> nlink::Result<()> {
                 TcpConntrackState::LastAck => "LAST_ACK",
                 TcpConntrackState::TimeWait => "TIME_WAIT",
                 TcpConntrackState::Close => "CLOSE",
-                TcpConntrackState::Listen => "LISTEN",
+                TcpConntrackState::SynSent2 => "SYN_SENT2",
                 _ => "-",
             })
             .unwrap_or("-");

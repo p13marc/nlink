@@ -161,25 +161,41 @@ impl IpProtocol {
     }
 }
 
-/// TCP connection tracking state.
+/// TCP connection tracking state: `enum tcp_conntrack`
+/// (`linux/netfilter/nf_conntrack_tcp.h`), what `CTA_PROTOINFO_TCP_STATE`
+/// carries.
+///
+/// The numbers are the header's, and `scripts/audit-uapi-constants.sh`
+/// checks them. Until 0.34 the enum had both `Listen` and `SynSent2`, at
+/// 9 and 10, and everything after them one too high: the header defines
+/// `TCP_CONNTRACK_SYN_SENT2` *as* `TCP_CONNTRACK_LISTEN`, 9. So an entry
+/// created in `SynSent2` was refused (`ERANGE`), one the kernel reported
+/// in it read back as `Listen`, and `Ignore`, `Retrans` and `Unack` were
+/// each the next value (#973). `Listen` is gone: the kernel has had no
+/// such state since 2.6.31.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[repr(u8)]
 pub enum TcpConntrackState {
-    None,
-    SynSent,
-    SynRecv,
-    Established,
-    FinWait,
-    CloseWait,
-    LastAck,
-    TimeWait,
-    Close,
-    Listen,
-    SynSent2,
-    Max,
-    Ignore,
-    Retrans,
-    Unack,
+    None = 0,
+    SynSent = 1,
+    SynRecv = 2,
+    Established = 3,
+    FinWait = 4,
+    CloseWait = 5,
+    LastAck = 6,
+    TimeWait = 7,
+    Close = 8,
+    /// A SYN seen in the reply direction of a connection still in
+    /// `SynSent`: a simultaneous open.
+    SynSent2 = 9,
+    /// `TCP_CONNTRACK_MAX`: the number of states, not one of them.
+    Max = 10,
+    /// The three below index the kernel's timeout table; a connection is
+    /// never in one.
+    Ignore = 11,
+    Retrans = 12,
+    Unack = 13,
     Unknown(u8),
 }
 
@@ -195,12 +211,11 @@ impl TcpConntrackState {
             6 => Self::LastAck,
             7 => Self::TimeWait,
             8 => Self::Close,
-            9 => Self::Listen,
-            10 => Self::SynSent2,
-            11 => Self::Max,
-            12 => Self::Ignore,
-            13 => Self::Retrans,
-            14 => Self::Unack,
+            9 => Self::SynSent2,
+            10 => Self::Max,
+            11 => Self::Ignore,
+            12 => Self::Retrans,
+            13 => Self::Unack,
             other => Self::Unknown(other),
         }
     }
@@ -341,12 +356,11 @@ impl TcpConntrackState {
             Self::LastAck => 6,
             Self::TimeWait => 7,
             Self::Close => 8,
-            Self::Listen => 9,
-            Self::SynSent2 => 10,
-            Self::Max => 11,
-            Self::Ignore => 12,
-            Self::Retrans => 13,
-            Self::Unack => 14,
+            Self::SynSent2 => 9,
+            Self::Max => 10,
+            Self::Ignore => 11,
+            Self::Retrans => 12,
+            Self::Unack => 13,
             Self::Unknown(v) => v,
         }
     }
