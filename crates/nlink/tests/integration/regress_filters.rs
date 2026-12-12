@@ -133,11 +133,22 @@ async fn a_gact_netrand_value_is_the_one_tc_sends() -> nlink::Result<()> {
 
     assert!(by_tc.is_some(), "tc reports the action's `val`");
     added?;
-    known_bug!(
-        960,
+    assert!(
         by_nlink == by_tc,
         "`gact pass random netrand drop 25` has tc's value (tc {by_tc:?}, nlink {by_nlink:?})"
     );
+    // The builder says the same thing: one packet in 25.
+    let (_, added, by_builder) = action_by_tc_and_nlink(
+        &ns,
+        &conn,
+        "gact",
+        &words,
+        GactAction::pass().random_drop_one_in(25),
+        |text| word_after(text, "val"),
+    )
+    .await?;
+    added?;
+    assert_eq!(by_builder, by_tc, "`random_drop_one_in(25)` is tc's `netrand drop 25`");
     Ok(())
 }
 
@@ -179,8 +190,7 @@ async fn pedit_munge_writes_the_keys_tc_writes() -> nlink::Result<()> {
         let (by_tc, added, by_nlink) =
             action_by_tc_and_nlink(&ns, &conn, "pedit", words, action, keys).await?;
         assert!(!by_tc.is_empty(), "tc lists the keys of `pedit {line}`");
-        known_bug!(
-            962,
+        assert!(
             added.is_ok() && by_nlink == by_tc,
             "`pedit {line}` has tc's keys (tc {by_tc:?}; nlink {}, {by_nlink:?})",
             said(&added)

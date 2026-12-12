@@ -184,9 +184,9 @@ fn size_param(kind: &str, field: &str, bytes: u64) -> Result<String> {
 /// // Pipe to next action
 /// let pipe = GactAction::pipe();
 ///
-/// // Random drop with 10% probability
+/// // Drop one packet in ten, at random
 /// let random_drop = GactAction::new(nlink::netlink::types::tc::action::TC_ACT_OK)
-///     .random_drop(10)
+///     .random_drop_one_in(10)
 ///     .build();
 /// ```
 #[derive(Debug, Clone)]
@@ -195,7 +195,8 @@ pub struct GactAction {
     action: i32,
     /// Probability type for random actions.
     prob_type: u16,
-    /// Probability value (1-10000 for deterministic, 0-65535 for random).
+    /// One packet in this many takes `prob_action`: every Nth for
+    /// `determ`, each with probability 1/N for `netrand`. 0 is never.
     prob_val: u16,
     /// Action to take on probability match.
     prob_action: i32,
@@ -246,20 +247,29 @@ impl GactAction {
         Self::new(tc_act_goto_chain(chain))
     }
 
-    /// Add random probability for an alternate action.
+    /// One packet in `one_in_n`, chosen at random, takes `action` instead
+    /// (`random netrand <action> <one_in_n>`).
     ///
-    /// The probability is a percentage (0-100).
-    pub fn random(mut self, percent: u16, action: i32) -> Self {
+    /// The value is a divisor, not a percentage: the kernel takes the
+    /// alternate verdict when a random number is a multiple of it, so 10
+    /// is 10 % of packets, 4 is 25 %, 1 is every packet and 0 is none.
+    /// `tc` refuses a value above 10000, and so does
+    /// [`parse_params`](Self::parse_params); the kernel takes any.
+    ///
+    /// Until 0.34 this was `random(percent, action)`, which sent the
+    /// percentage scaled to 65535: `random_drop(10)` dropped one packet in
+    /// 6553 (#960).
+    pub fn random_one_in(mut self, one_in_n: u16, action: i32) -> Self {
         self.prob_type = gact::PGACT_NETRAND;
-        // Convert percentage to 0-65535 range
-        self.prob_val = ((percent as u32 * 65535) / 100).min(65535) as u16;
+        self.prob_val = one_in_n;
         self.prob_action = action;
         self
     }
 
-    /// Add random drop probability.
-    pub fn random_drop(self, percent: u16) -> Self {
-        self.random(percent, action::TC_ACT_SHOT)
+    /// Drop one packet in `one_in_n`, chosen at random. See
+    /// [`random_one_in`](Self::random_one_in).
+    pub fn random_drop_one_in(self, one_in_n: u16) -> Self {
+        self.random_one_in(one_in_n, action::TC_ACT_SHOT)
     }
 
     /// Add deterministic probability (1 in N packets).
@@ -280,8 +290,10 @@ impl GactAction {
     ///   `stolen`, `continue`, or `goto_chain <n>`.
     /// - `random determ <verdict> <one-in-N>` — every Nth matching
     ///   packet takes `<verdict>` instead of the primary verdict.
-    /// - `random netrand <verdict> <percent>` — `<percent>` (0-100)
-    ///   of matching packets take `<verdict>`.
+    /// - `random netrand <verdict> <one-in-N>` — one matching packet
+    ///   in N, at random, takes `<verdict>`.
+    ///
+    /// Either value is at most 10000, as for `tc`.
     ///
     /// Stricter than the legacy `add_gact_options` parser: unknown
     /// tokens, missing values, and unparseable verdicts return
@@ -341,9 +353,15 @@ impl GactAction {
                             "gact: invalid random value `{val_s}` (expected u16)"
                         ))
                     })?;
+                    // tc's limit (`m_gact.c`); the kernel has none.
+                    if val > 10000 {
+                        return Err(Error::invalid_message(format!(
+                            "gact: invalid random value `{val_s}` (at most 10000: it is one packet in N)"
+                        )));
+                    }
                     act = match kind {
                         "determ" => act.deterministic(val, verdict),
-                        "netrand" => act.random(val, verdict),
+                        "netrand" => act.random_one_in(val, verdict),
                         other => {
                             return Err(Error::invalid_message(format!(
                                 "gact: unknown random kind `{other}` (expected `determ` or `netrand`)"
@@ -390,25 +408,18 @@ impl ActionConfig for GactAction {
                 )));
             }
         };
-        // `random netrand` takes a percentage and stores it scaled to
-        // 0..=65535; write the one that scales to this value.
-        let value = if self.prob_type == gact::PGACT_NETRAND {
-            (0..=100u32)
-                .find(|p| (p * 65535 / 100) as u16 == self.prob_val)
-                .ok_or_else(|| {
-                    Error::not_supported(format!(
-                        "gact: random probability {}/65535 is no whole percentage",
-                        self.prob_val
-                    ))
-                })?
-        } else {
-            u32::from(self.prob_val)
-        };
+        // The token parser has tc's limit, so a larger value has no token.
+        if self.prob_val > 10000 {
+            return Err(Error::not_supported(format!(
+                "gact: random value {} has no token (tc takes at most 10000)",
+                self.prob_val
+            )));
+        }
         out.extend([
             "random".to_string(),
             kind.to_string(),
             verdict_param("gact", self.prob_action)?,
-            value.to_string(),
+            self.prob_val.to_string(),
         ]);
         Ok(out)
     }
@@ -7120,8 +7131,10 @@ mod tests {
         let pass = GactAction::pass();
         assert_eq!(pass.action, action::TC_ACT_OK);
 
-        let random = GactAction::new(action::TC_ACT_OK).random_drop(10).build();
+        let random = GactAction::new(action::TC_ACT_OK).random_drop_one_in(10).build();
         assert_eq!(random.prob_type, gact::PGACT_NETRAND);
+        // One in ten, as the kernel reads it: not a share of 65535 (#960).
+        assert_eq!(random.prob_val, 10);
     }
 
     #[test]
@@ -7612,10 +7625,17 @@ mod tests {
     }
 
     #[test]
-    fn gact_parse_params_random_netrand_percent() {
+    fn gact_parse_params_random_netrand_is_one_in_n() {
         let a = GactAction::parse_params(&["pass", "random", "netrand", "drop", "25"]).unwrap();
-        let b = GactAction::pass().random(25, action::TC_ACT_SHOT);
+        let b = GactAction::pass().random_one_in(25, action::TC_ACT_SHOT);
         assert_eq!(write_options_bytes(&a), write_options_bytes(&b));
+        assert_eq!(a.prob_val, 25);
+        // tc's limit, for both kinds.
+        for kind in ["netrand", "determ"] {
+            let err = GactAction::parse_params(&["pass", "random", kind, "drop", "10001"]).unwrap_err();
+            assert!(err.to_string().contains("at most 10000"), "{err}");
+            GactAction::parse_params(&["pass", "random", kind, "drop", "10000"]).unwrap();
+        }
     }
 
     #[test]
@@ -8780,19 +8800,18 @@ mod params_tests {
             GactAction::stolen(),
             GactAction::new(action::TC_ACT_UNSPEC),
             GactAction::goto_chain(7),
-            GactAction::pass().random_drop(25),
-            GactAction::pass().random(100, action::TC_ACT_PIPE),
+            GactAction::pass().random_drop_one_in(25),
+            GactAction::pass().random_one_in(100, action::TC_ACT_PIPE),
             GactAction::drop().deterministic(10, action::TC_ACT_OK),
         ] {
             round_trips(a);
         }
         assert_eq!(
-            round_trips(GactAction::pass().random_drop(25)),
+            round_trips(GactAction::pass().random_drop_one_in(25)),
             ["pass", "random", "netrand", "drop", "25"]
         );
-        // A probability no percentage scales to has no token.
-        let mut odd = GactAction::pass().random_drop(25);
-        odd.prob_val += 1;
+        // A value over tc's limit has no token.
+        let odd = GactAction::pass().random_drop_one_in(10001);
         assert!(ActionConfig::to_params(&odd).is_err());
         assert!(ActionConfig::to_params(&GactAction::new(action::TC_ACT_TRAP)).is_err());
     }
@@ -9319,7 +9338,7 @@ mod params_tests {
         let mac = [0x02, 0, 0, 0, 0, 0x01];
         let net = Ipv4Addr::new(10, 0, 0, 0);
         let actions: Vec<Box<dyn ActionConfigDyn>> = vec![
-            Box::new(GactAction::pass().random_drop(25)),
+            Box::new(GactAction::pass().random_drop_one_in(25)),
             Box::new(MirredAction::mirror_to_ingress(7).action(action::TC_ACT_SHOT)),
             Box::new(PoliceAction::new().rate(Rate::mbit(8)).burst(Bytes::kib(32))),
             Box::new(VlanAction::push(100).qinq()),

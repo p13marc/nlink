@@ -2913,7 +2913,7 @@ async fn a_filters_police_and_gact_parameters_are_compared() -> Result<()> {
             ("conform pipe", police().conform_pipe(), GactAction::pass()),
             ("peakrate", police().peakrate(Rate::mbit(2)), GactAction::pass()),
             ("avrate", police().avrate(Rate::mbit(1)), GactAction::pass()),
-            ("gact random", police(), GactAction::pass().random(10, 2 /* TC_ACT_SHOT */)),
+            ("gact random", police(), GactAction::pass().random_one_in(10, 2 /* TC_ACT_SHOT */)),
         ];
         for (what, p, g) in drifts {
             ns.exec("tc", &["filter", "del", "dev", "d0", "parent", "1:", "prio", "1"])?;

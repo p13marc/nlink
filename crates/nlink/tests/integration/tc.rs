@@ -4105,6 +4105,7 @@ async fn every_action_kinds_lines_install_as_tcs() -> Result<()> {
     let rows: &[(&str, &str)] = &[
         ("gact", "drop"),
         ("gact", "pass random determ drop 10"),
+        ("gact", "pass random netrand drop 25"),
         ("vlan", "pop"),
         ("vlan", "push id 100"),
         ("vlan", "push id 100 protocol 802.1ad priority 3"),
