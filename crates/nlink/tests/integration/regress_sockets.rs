@@ -12,8 +12,8 @@ use nlink::netlink::netfilter::{
     ConntrackBuilder, ConntrackStatus, ConntrackTuple, IpProtocol, TcpConntrackState,
 };
 use nlink::netlink::xfrm::{
-    IpsecProtocol, PolicyDirection, XfrmMode, XfrmSaBuilder, XfrmSelector, XfrmSpBuilder,
-    XfrmUserTmpl,
+    IpsecProtocol, PolicyDirection, XfrmMode, XfrmPolicyKey, XfrmPolicyType, XfrmSaBuilder,
+    XfrmSaKey, XfrmSelector, XfrmSpBuilder, XfrmUserTmpl,
 };
 use nlink::netlink::{Connection, Netfilter, Xfrm};
 
@@ -71,86 +71,195 @@ fn has_sa(ns: &TestNamespace, spi: u32) -> bool {
 }
 
 /// #970: an SA installed with a mark can be fetched and deleted. The
-/// kernel's lookup includes the mark, and neither call sent it.
+/// kernel's lookup includes the mark, and neither call could send it, so
+/// such an SA could only be flushed.
 #[tokio::test]
 async fn an_sa_with_a_mark_can_be_fetched_and_deleted() -> nlink::Result<()> {
     require_root!();
     nlink::require_modules!("xfrm_user", "esp4");
     let ns = TestNamespace::new("rg-xfrmmark")?;
     let xfrm: Connection<Xfrm> = Connection::new_in(ns.name())?;
+    let marked = sa(0x200).mark(5, 0xffff_ffff);
     xfrm.add_sa(sa(0x100)).await?;
-    xfrm.add_sa(sa(0x200).mark(5, 0xffff_ffff)).await?;
+    xfrm.add_sa(marked.clone()).await?;
+    xfrm.add_sa(sa(0x300).mark(0x10, 0xf0)).await?;
     assert!(
-        has_sa(&ns, 0x100) && has_sa(&ns, 0x200),
-        "both SAs are installed"
+        has_sa(&ns, 0x100) && has_sa(&ns, 0x200) && has_sa(&ns, 0x300),
+        "the three SAs are installed"
     );
 
-    let fetched = xfrm.get_sa(SRC, DST, 0x200, IpsecProtocol::Esp).await?;
-    known_bug!(
-        970,
-        fetched.is_some(),
-        "get_sa finds the SA that carries a mark"
-    );
-
-    let deleted = xfrm.del_sa(SRC, DST, 0x200, IpsecProtocol::Esp).await;
+    // The key the builder gives carries the mark.
+    let fetched = xfrm.get_sa(marked.key()).await?;
     assert!(
-        has_sa(&ns, 0x100),
-        "the unmarked SA is not what the delete named"
+        fetched.as_ref().and_then(|sa| sa.mark).is_some_and(|m| (m.v, m.m) == (5, 0xffff_ffff)),
+        "get_sa finds the SA that carries a mark (got {fetched:?})"
     );
-    known_bug!(
-        970,
+    // A key without it names an unmarked SA, and there is none at this SPI.
+    let bare = XfrmSaKey::new(SRC, DST, 0x200, IpsecProtocol::Esp);
+    assert!(xfrm.get_sa(bare).await?.is_none(), "no unmarked SA has SPI 0x200");
+    assert!(!xfrm.del_sa_if_exists(bare).await?, "and so none is deleted");
+    assert!(has_sa(&ns, 0x200), "the marked SA is still installed");
+
+    let deleted = xfrm.del_sa(bare.mark(5, 0xffff_ffff)).await;
+    assert!(
         deleted.is_ok() && !has_sa(&ns, 0x200),
         "del_sa removes the SA that carries a mark (got {})",
         said(&deleted)
     );
+
+    // An SA a dump returned is deleted by the key it gives, mask included.
+    let dumped = xfrm.get_security_associations().await?;
+    let third = dumped.iter().find(|sa| sa.spi == 0x300).expect("the SA at SPI 0x300 is listed");
+    let key = third.key().expect("an IPv4 SA has a key");
+    assert_eq!(key, sa(0x300).mark(0x10, 0xf0).key(), "the dumped SA's key is the builder's");
+    assert!(xfrm.del_sa_if_exists(key).await?, "the SA at SPI 0x300 is deleted by its dumped key");
+    assert!(
+        has_sa(&ns, 0x100) && !has_sa(&ns, 0x300),
+        "the unmarked SA is not what either delete named: {}",
+        ns.exec("ip", &["xfrm", "state"])?
+    );
     Ok(())
 }
 
+/// The policies `ip xfrm policy` lists, one block of text each.
+fn policies(ns: &TestNamespace) -> Vec<String> {
+    let listed = ns.exec("ip", &["xfrm", "policy"]).expect("ip xfrm policy");
+    let mut blocks: Vec<String> = Vec::new();
+    for line in listed.lines() {
+        match blocks.last_mut() {
+            Some(block) if line.starts_with(char::is_whitespace) => {
+                block.push('\n');
+                block.push_str(line);
+            }
+            _ => blocks.push(line.to_string()),
+        }
+    }
+    blocks
+}
+
+/// Whether `ip xfrm policy` lists a policy whose text has every one of
+/// `words`.
+fn has_policy(ns: &TestNamespace, words: &[&str]) -> bool {
+    policies(ns).iter().any(|p| words.iter().all(|w| p.contains(w)))
+}
+
+/// A policy for every IPv4 packet in `dir`, with one ESP tunnel template.
+fn policy(dir: PolicyDirection) -> XfrmSpBuilder {
+    let sel = XfrmSelector {
+        family: libc::AF_INET as u16,
+        ..Default::default()
+    };
+    XfrmSpBuilder::new(sel, dir)
+        .priority(100)
+        .template(XfrmUserTmpl::match_any(
+            SRC,
+            DST,
+            IpsecProtocol::Esp,
+            XfrmMode::Tunnel,
+            1,
+        ))
+}
+
 /// #970: a policy installed with an `if_id` can be fetched and deleted.
+/// The kernel compares the interface id, and neither call could send it:
+/// `del_sp_if_exists` answered `Ok(false)` with the policy still there.
 #[tokio::test]
 async fn a_policy_with_an_if_id_can_be_fetched_and_deleted() -> nlink::Result<()> {
     require_root!();
     nlink::require_modules!("xfrm_user", "esp4");
     let ns = TestNamespace::new("rg-xfrmifid")?;
     let xfrm: Connection<Xfrm> = Connection::new_in(ns.name())?;
+    let outbound = policy(PolicyDirection::Out).if_id(7);
+    xfrm.add_sp(policy(PolicyDirection::In)).await?;
+    xfrm.add_sp(outbound.clone()).await?;
+    assert!(
+        has_policy(&ns, &["dir in "]) && has_policy(&ns, &["dir out ", "if_id 0x7"]),
+        "both policies are installed"
+    );
+
+    let fetched = xfrm.get_sp(outbound.key()).await?;
+    assert!(
+        fetched.as_ref().is_some_and(|p| p.if_id == Some(7) && p.direction == PolicyDirection::Out),
+        "get_sp finds the policy that carries an if_id (got {fetched:?})"
+    );
+    // A key without the interface id names another policy, which is not
+    // there.
     let sel = XfrmSelector {
         family: libc::AF_INET as u16,
         ..Default::default()
     };
-    let policy = |dir| {
-        XfrmSpBuilder::new(sel, dir)
-            .priority(100)
-            .template(XfrmUserTmpl::match_any(
-                SRC,
-                DST,
-                IpsecProtocol::Esp,
-                XfrmMode::Tunnel,
-                1,
-            ))
-    };
-    xfrm.add_sp(policy(PolicyDirection::In)).await?;
-    xfrm.add_sp(policy(PolicyDirection::Out).if_id(7)).await?;
-    let has = |dir: &str| {
-        let policies = ns.exec("ip", &["xfrm", "policy"]).expect("ip xfrm policy");
-        policies.contains(&format!("dir {dir} "))
-    };
-    assert!(has("in") && has("out"), "both policies are installed");
+    let bare = XfrmPolicyKey::new(sel, PolicyDirection::Out);
+    assert!(xfrm.get_sp(bare).await?.is_none(), "no outbound policy is without an if_id");
+    assert!(!xfrm.del_sp_if_exists(bare).await?, "and so none is deleted");
+    assert!(has_policy(&ns, &["dir out "]), "the outbound policy is still installed");
 
-    let fetched = xfrm.get_sp(sel, PolicyDirection::Out).await?;
-    known_bug!(
-        970,
-        fetched.is_some(),
-        "get_sp finds the policy that carries an if_id"
-    );
-
-    let deleted = xfrm.del_sp_if_exists(sel, PolicyDirection::Out).await;
-    assert!(has("in"), "the inbound policy is not what the delete named");
-    known_bug!(
-        970,
-        matches!(deleted, Ok(true)) && !has("out"),
+    let deleted = xfrm.del_sp_if_exists(bare.if_id(7)).await;
+    assert!(has_policy(&ns, &["dir in "]), "the inbound policy is not what the delete named");
+    assert!(
+        matches!(deleted, Ok(true)) && !has_policy(&ns, &["dir out "]),
         "del_sp_if_exists removes the policy that carries an if_id (got {deleted:?}, still listed: {})",
-        has("out")
+        has_policy(&ns, &["dir out "])
     );
+    Ok(())
+}
+
+/// #970: a policy is deleted by the key a dump gives it, which is its
+/// index with its mark and its type. `del_sp` could not delete by index,
+/// nor name a mark, nor reach the sub-policy database.
+#[tokio::test]
+async fn a_dumped_policy_is_deleted_by_its_index_mark_and_type() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("xfrm_user", "esp4");
+    let ns = TestNamespace::new("rg-xfrmidx")?;
+    let xfrm: Connection<Xfrm> = Connection::new_in(ns.name())?;
+    xfrm.add_sp(policy(PolicyDirection::In)).await?;
+    xfrm.add_sp(policy(PolicyDirection::Forward).mark(3, 0xff)).await?;
+    // The same selector and direction as the first, in the sub-policy
+    // database: only the type tells them apart. nlink has no builder for
+    // one, so `ip` installs it.
+    #[rustfmt::skip]
+    ns.exec("ip", &[
+        "xfrm", "policy", "add", "dir", "in", "priority", "100", "ptype", "sub",
+        "tmpl", "src", "10.0.0.1", "dst", "10.0.0.2", "proto", "esp", "mode", "tunnel", "reqid", "1",
+    ])?;
+    assert!(
+        has_policy(&ns, &["dir in ", "ptype main"])
+            && has_policy(&ns, &["dir in ", "ptype sub"])
+            && has_policy(&ns, &["dir fwd ", "mark 0x3/0xff"]),
+        "the three policies are installed: {:?}",
+        policies(&ns)
+    );
+
+    let dumped = xfrm.get_security_policies().await?;
+    let forward = dumped
+        .iter()
+        .find(|p| p.direction == PolicyDirection::Forward)
+        .expect("the forward policy is listed");
+    let sub = dumped
+        .iter()
+        .find(|p| p.policy_type == XfrmPolicyType::Sub)
+        .expect("the sub policy is listed with its type");
+    assert_ne!(forward.index, 0, "a dumped policy has an index");
+
+    // By index alone the marked policy is not found: the kernel compares
+    // the mark there too.
+    let by_index = XfrmPolicyKey::by_index(forward.index, PolicyDirection::Forward);
+    assert!(xfrm.get_sp(by_index).await?.is_none(), "an index without the mark finds nothing");
+    let found = xfrm.get_sp(forward.key()).await?;
+    assert!(
+        found.is_some_and(|p| p.index == forward.index && p.mark.is_some_and(|m| (m.v, m.m) == (3, 0xff))),
+        "the dumped key finds the marked policy"
+    );
+    xfrm.del_sp(forward.key()).await?;
+    assert!(!has_policy(&ns, &["dir fwd "]), "the marked policy is deleted by its dumped key");
+
+    xfrm.del_sp(sub.key()).await?;
+    assert!(
+        !has_policy(&ns, &["ptype sub"]) && has_policy(&ns, &["dir in ", "ptype main"]),
+        "the sub policy is deleted and the main one with its selector is not: {:?}",
+        policies(&ns)
+    );
+    assert_eq!(policies(&ns).len(), 1, "one policy is left: {:?}", policies(&ns));
     Ok(())
 }
 

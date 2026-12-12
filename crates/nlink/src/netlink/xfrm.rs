@@ -118,6 +118,10 @@ const XFRM_POLICY_FWD: u8 = 2;
 const XFRM_POLICY_ALLOW: u8 = 0;
 const XFRM_POLICY_BLOCK: u8 = 1;
 
+// Policy types (`XFRMA_POLICY_TYPE`, `struct xfrm_userpolicy_type`)
+const XFRM_POLICY_TYPE_MAIN: u8 = 0;
+const XFRM_POLICY_TYPE_SUB: u8 = 1;
+
 // Netlink header size
 const NLMSG_HDRLEN: usize = 16;
 
@@ -723,6 +727,42 @@ impl PolicyAction {
     }
 }
 
+/// A policy's type: the main policy database, or the sub-policy one
+/// (`CONFIG_XFRM_SUB_POLICY`, used by Mobile IPv6). The kernel looks a
+/// policy up in the database of its type, so a get or a delete has to
+/// name it ([`XfrmPolicyKey::policy_type`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum XfrmPolicyType {
+    /// `XFRM_POLICY_TYPE_MAIN`, what every policy is unless it says
+    /// otherwise.
+    #[default]
+    Main,
+    /// `XFRM_POLICY_TYPE_SUB`.
+    Sub,
+    /// Unknown type.
+    Unknown(u8),
+}
+
+impl XfrmPolicyType {
+    fn from_u8(val: u8) -> Self {
+        match val {
+            XFRM_POLICY_TYPE_MAIN => Self::Main,
+            XFRM_POLICY_TYPE_SUB => Self::Sub,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Convert back to the wire-format `u8`.
+    pub fn number(&self) -> u8 {
+        match self {
+            Self::Main => XFRM_POLICY_TYPE_MAIN,
+            Self::Sub => XFRM_POLICY_TYPE_SUB,
+            Self::Unknown(n) => *n,
+        }
+    }
+}
+
 /// A traffic selector.
 #[derive(Debug, Clone)]
 pub struct TrafficSelector {
@@ -814,7 +854,10 @@ pub struct SecurityAssociation {
 }
 
 /// A Security Policy (SP).
+///
+/// `#[non_exhaustive]` since 0.34 (#970), like [`SecurityAssociation`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SecurityPolicy {
     /// Traffic selector.
     pub selector: TrafficSelector,
@@ -832,6 +875,31 @@ pub struct SecurityPolicy {
     pub mark: Option<XfrmMark>,
     /// Interface ID.
     pub if_id: Option<u32>,
+    /// The database the policy is in (`XFRMA_POLICY_TYPE`).
+    pub policy_type: XfrmPolicyType,
+}
+
+impl SecurityAssociation {
+    /// What names this SA to the kernel, for [`Connection::get_sa`] and
+    /// [`Connection::del_sa`]: its addresses, SPI and protocol, and its
+    /// mark. `None` for an SA of an address family nlink does not read.
+    pub fn key(&self) -> Option<XfrmSaKey> {
+        let mut key = XfrmSaKey::new(self.src_addr?, self.dst_addr?, self.spi, self.protocol);
+        key.mark = self.mark.map(|m| (m.v, m.m));
+        Some(key)
+    }
+}
+
+impl SecurityPolicy {
+    /// What names this policy to the kernel, for [`Connection::get_sp`]
+    /// and [`Connection::del_sp`]: its index and direction, and its mark,
+    /// interface id and type.
+    pub fn key(&self) -> XfrmPolicyKey {
+        let mut key = XfrmPolicyKey::by_index(self.index, self.direction).policy_type(self.policy_type);
+        key.mark = self.mark.map(|m| (m.v, m.m));
+        key.if_id = self.if_id;
+        key
+    }
 }
 
 // ============================================================================
@@ -1111,6 +1179,19 @@ impl XfrmSaBuilder {
     }
 
     /// Address family inferred from `src`/`dst` (must match).
+    /// What names the SA this builder describes, for [`Connection::get_sa`]
+    /// and [`Connection::del_sa`]: its addresses, SPI and protocol, and
+    /// its mark if it has one.
+    pub fn key(&self) -> XfrmSaKey {
+        XfrmSaKey {
+            src: self.src,
+            dst: self.dst,
+            spi: self.spi,
+            proto: self.proto,
+            mark: self.mark,
+        }
+    }
+
     fn family(&self) -> u16 {
         family_for_pair(self.src, self.dst)
     }
@@ -1462,6 +1543,203 @@ impl XfrmSpBuilder {
             b.append_attr_u32(XFRMA_IF_ID, id);
         }
     }
+
+    /// What names the policy this builder describes, for
+    /// [`Connection::get_sp`] and [`Connection::del_sp`]: its selector and
+    /// direction, and its mark and interface id if it has them.
+    pub fn key(&self) -> XfrmPolicyKey {
+        XfrmPolicyKey {
+            sel: self.sel,
+            index: 0,
+            direction: self.direction,
+            mark: self.mark,
+            if_id: self.if_id,
+            policy_type: XfrmPolicyType::Main,
+        }
+    }
+}
+
+/// What names one Security Association to the kernel: the key of
+/// [`Connection::get_sa`], [`Connection::del_sa`] and
+/// [`Connection::del_sa_if_exists`].
+///
+/// The kernel finds an SA by destination, SPI, protocol and family, and
+/// then by its **mark**: an SA installed with a mark answers only a lookup
+/// that carries a mark it matches. A key without one finds unmarked SAs
+/// alone, so an SA added with [`XfrmSaBuilder::mark`] needs
+/// [`mark`](Self::mark) here, with the same value and mask. Until 0.34 the
+/// lookups could not send it, and a marked SA could be removed only by a
+/// flush (#970).
+///
+/// [`XfrmSaBuilder::key`] and [`SecurityAssociation::key`] build the key
+/// of an SA that was just described or just read.
+///
+/// ```
+/// use std::net::{IpAddr, Ipv4Addr};
+/// use nlink::netlink::xfrm::{IpsecProtocol, XfrmSaBuilder, XfrmSaKey};
+///
+/// let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+/// let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+/// let key = XfrmSaKey::new(src, dst, 0x100, IpsecProtocol::Esp).mark(5, 0xffff_ffff);
+/// let sa = XfrmSaBuilder::new(src, dst, 0x100, IpsecProtocol::Esp).mark(5, 0xffff_ffff);
+/// assert_eq!(sa.key(), key);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a key does nothing until it is passed to the connection"]
+pub struct XfrmSaKey {
+    src: IpAddr,
+    dst: IpAddr,
+    spi: u32,
+    proto: IpsecProtocol,
+    mark: Option<(u32, u32)>,
+}
+
+impl XfrmSaKey {
+    /// The SA from `src` to `dst` with this SPI and protocol, and no mark.
+    pub fn new(src: IpAddr, dst: IpAddr, spi: u32, proto: IpsecProtocol) -> Self {
+        Self {
+            src,
+            dst,
+            spi,
+            proto,
+            mark: None,
+        }
+    }
+
+    /// The SA's mark and mask, as it was installed
+    /// ([`XfrmSaBuilder::mark`]).
+    pub fn mark(mut self, mark: u32, mask: u32) -> Self {
+        self.mark = Some((mark, mask));
+        self
+    }
+
+    /// `xfrm_usersa_id`, `XFRMA_SRCADDR`, and `XFRMA_MARK` when there is
+    /// one: what `xfrm_user_state_lookup` reads.
+    fn write_into(&self, b: &mut MessageBuilder) {
+        let id = XfrmUsersaId {
+            daddr: ip_to_xfrm_addr(self.dst),
+            spi: self.spi.to_be(),
+            family: family_for_pair(self.src, self.dst),
+            proto: self.proto.number(),
+            _pad: 0,
+        };
+        b.append_bytes(id.as_bytes());
+        // The kernel looks an AH, ESP or IPcomp SA up without it;
+        // iproute2 sends it all the same.
+        let saddr = ip_to_xfrm_addr(self.src);
+        b.append_attr(XFRMA_SRCADDR, &saddr.bytes);
+        if let Some((mark, mask)) = self.mark {
+            let m = XfrmMark { v: mark, m: mask };
+            b.append_attr(XFRMA_MARK, m.as_bytes());
+        }
+    }
+}
+
+/// What names one Security Policy to the kernel: the key of
+/// [`Connection::get_sp`], [`Connection::del_sp`] and
+/// [`Connection::del_sp_if_exists`].
+///
+/// The kernel finds a policy by direction and by its selector
+/// ([`new`](Self::new)) or its index ([`by_index`](Self::by_index)), and
+/// then compares its **mark**, its **interface id** and its **type**: a
+/// policy installed with [`XfrmSpBuilder::mark`] or
+/// [`XfrmSpBuilder::if_id`] answers only a lookup that carries the same.
+/// Until 0.34 the lookups could send neither, so such a policy could be
+/// removed only by a flush, and `del_sp_if_exists` answered `Ok(false)`
+/// with the policy still installed (#970).
+///
+/// [`XfrmSpBuilder::key`] and [`SecurityPolicy::key`] build the key of a
+/// policy that was just described or just read. A policy with a security
+/// context is named by its index: a lookup by selector would have to send
+/// the context, which nlink does not model.
+///
+/// ```
+/// use nlink::netlink::xfrm::{PolicyDirection, XfrmPolicyKey, XfrmSelector};
+///
+/// let sel = XfrmSelector { family: libc::AF_INET as u16, ..Default::default() };
+/// // The outbound policy for `sel` on xfrm interface 7.
+/// let by_selector = XfrmPolicyKey::new(sel, PolicyDirection::Out).if_id(7);
+/// // The same one by the index a dump reported.
+/// let by_index = XfrmPolicyKey::by_index(9, PolicyDirection::Out).if_id(7);
+/// # let _ = (by_selector, by_index);
+/// ```
+#[derive(Debug, Clone, Copy)]
+#[must_use = "a key does nothing until it is passed to the connection"]
+pub struct XfrmPolicyKey {
+    sel: XfrmSelector,
+    index: u32,
+    direction: PolicyDirection,
+    mark: Option<(u32, u32)>,
+    if_id: Option<u32>,
+    policy_type: XfrmPolicyType,
+}
+
+impl XfrmPolicyKey {
+    /// The policy with this selector and direction, in the main database,
+    /// with no mark and no interface id.
+    pub fn new(sel: XfrmSelector, direction: PolicyDirection) -> Self {
+        Self {
+            sel,
+            index: 0,
+            direction,
+            mark: None,
+            if_id: None,
+            policy_type: XfrmPolicyType::Main,
+        }
+    }
+
+    /// The policy with this index ([`SecurityPolicy::index`]) and
+    /// direction. An index encodes its direction, so the two have to
+    /// agree; the kernel finds nothing otherwise.
+    pub fn by_index(index: u32, direction: PolicyDirection) -> Self {
+        Self {
+            index,
+            ..Self::new(XfrmSelector::default(), direction)
+        }
+    }
+
+    /// The policy's mark and mask, as it was installed
+    /// ([`XfrmSpBuilder::mark`]). The kernel compares both.
+    pub fn mark(mut self, mark: u32, mask: u32) -> Self {
+        self.mark = Some((mark, mask));
+        self
+    }
+
+    /// The policy's XFRM interface id ([`XfrmSpBuilder::if_id`]).
+    pub fn if_id(mut self, id: u32) -> Self {
+        self.if_id = Some(id);
+        self
+    }
+
+    /// The database the policy is in. Main unless said.
+    pub fn policy_type(mut self, policy_type: XfrmPolicyType) -> Self {
+        self.policy_type = policy_type;
+        self
+    }
+
+    /// `xfrm_userpolicy_id`, then `XFRMA_MARK`, `XFRMA_IF_ID` and
+    /// `XFRMA_POLICY_TYPE` for what is set: what `xfrm_get_policy` reads.
+    fn write_into(&self, b: &mut MessageBuilder) {
+        let id = XfrmUserpolicyId {
+            sel: self.sel,
+            index: self.index,
+            dir: self.direction.number(),
+            _pad: [0; 3],
+        };
+        b.append_bytes(id.as_bytes());
+        if let Some((mark, mask)) = self.mark {
+            let m = XfrmMark { v: mark, m: mask };
+            b.append_attr(XFRMA_MARK, m.as_bytes());
+        }
+        if let Some(id) = self.if_id {
+            b.append_attr_u32(XFRMA_IF_ID, id);
+        }
+        if self.policy_type != XfrmPolicyType::Main {
+            // struct xfrm_userpolicy_type { u8 type; u16 reserved1; u8
+            // reserved2; }: six bytes with its padding.
+            b.append_attr(XFRMA_POLICY_TYPE, &[self.policy_type.number(), 0, 0, 0, 0, 0]);
+        }
+    }
 }
 
 #[nlink_macros::send_futures]
@@ -1535,36 +1813,37 @@ impl Connection<Xfrm> {
         self.send_ack(b).await
     }
 
-    /// Delete a Security Association identified by its tuple.
+    /// Delete the Security Association a key names.
     ///
-    /// Sends `XFRM_MSG_DELSA`. The kernel matches on
-    /// (`daddr`, `spi`, `proto`, `family`); the source address is
-    /// not part of the lookup key.
+    /// Sends `XFRM_MSG_DELSA`. The kernel matches on (`daddr`, `spi`,
+    /// `proto`, `family`) and on the mark: see [`XfrmSaKey`] for an SA
+    /// that was installed with one. The source address is not part of the
+    /// lookup.
+    ///
+    /// ```no_run
+    /// # async fn example(
+    /// #     conn: &nlink::Connection<nlink::netlink::Xfrm>,
+    /// #     src: std::net::IpAddr,
+    /// #     dst: std::net::IpAddr,
+    /// # ) -> nlink::Result<()> {
+    /// use nlink::netlink::xfrm::{IpsecProtocol, XfrmSaKey};
+    ///
+    /// conn.del_sa(XfrmSaKey::new(src, dst, 0x100, IpsecProtocol::Esp)).await?;
+    /// // One that was added with `.mark(5, 0xffff_ffff)`:
+    /// conn.del_sa(XfrmSaKey::new(src, dst, 0x200, IpsecProtocol::Esp).mark(5, 0xffff_ffff)).await?;
+    /// // Every SA a dump returned:
+    /// for sa in conn.get_security_associations().await? {
+    ///     if let Some(key) = sa.key() {
+    ///         conn.del_sa(key).await?;
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "del_sa"))]
-    pub async fn del_sa(
-        &self,
-        src: IpAddr,
-        dst: IpAddr,
-        spi: u32,
-        proto: IpsecProtocol,
-    ) -> Result<()> {
+    pub async fn del_sa(&self, key: XfrmSaKey) -> Result<()> {
         let mut b = MessageBuilder::new(XFRM_MSG_DELSA, NLM_F_REQUEST | NLM_F_ACK);
-
-        // xfrm_usersa_id { daddr, spi, family, proto, _pad }
-        let id = XfrmUsersaId {
-            daddr: ip_to_xfrm_addr(dst),
-            spi: spi.to_be(),
-            family: family_for_pair(src, dst),
-            proto: proto.number(),
-            _pad: 0,
-        };
-        b.append_bytes(id.as_bytes());
-
-        // Optional XFRMA_SRCADDR — kernel doesn't require it for
-        // the lookup but iproute2 includes it for clarity.
-        let saddr = ip_to_xfrm_addr(src);
-        b.append_attr(XFRMA_SRCADDR, &saddr.bytes);
-
+        key.write_into(&mut b);
         self.send_ack(b).await
     }
 
@@ -1573,14 +1852,8 @@ impl Connection<Xfrm> {
     /// that with `ESRCH`, which [`Error::is_not_found`](crate::Error::is_not_found) reads as such for
     /// an xfrm SA request.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "del_sa_if_exists"))]
-    pub async fn del_sa_if_exists(
-        &self,
-        src: IpAddr,
-        dst: IpAddr,
-        spi: u32,
-        proto: IpsecProtocol,
-    ) -> Result<bool> {
-        match self.del_sa(src, dst, spi, proto).await {
+    pub async fn del_sa_if_exists(&self, key: XfrmSaKey) -> Result<bool> {
+        match self.del_sa(key).await {
             Ok(()) => Ok(true),
             Err(e) if e.is_not_found() => Ok(false),
             Err(e) => Err(e),
@@ -1633,32 +1906,17 @@ impl Connection<Xfrm> {
         self.send_ack(b).await
     }
 
-    /// Fetch a single Security Association by its tuple. Returns
-    /// `Ok(None)` if no SA matches (kernel returns ENOENT).
+    /// Fetch the Security Association a key names. Returns `Ok(None)` if
+    /// no SA matches (the kernel answers `ESRCH`).
     ///
-    /// Sends `XFRM_MSG_GETSA` with an `XfrmUsersaId` body — same
-    /// shape as [`Self::del_sa`]'s lookup key. The response is a
-    /// single `XFRM_MSG_NEWSA`-style message carrying the SA, or a
-    /// `NLMSG_ERROR` with `errno=ENOENT` when nothing matches.
+    /// Sends `XFRM_MSG_GETSA` with the same lookup key as
+    /// [`Self::del_sa`]: see [`XfrmSaKey`] for an SA that was installed
+    /// with a mark. The response is a single `XFRM_MSG_NEWSA`-style
+    /// message carrying the SA.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_sa"))]
-    pub async fn get_sa(
-        &self,
-        src: IpAddr,
-        dst: IpAddr,
-        spi: u32,
-        proto: IpsecProtocol,
-    ) -> Result<Option<SecurityAssociation>> {
+    pub async fn get_sa(&self, key: XfrmSaKey) -> Result<Option<SecurityAssociation>> {
         let mut b = MessageBuilder::new(XFRM_MSG_GETSA, NLM_F_REQUEST);
-        let id = XfrmUsersaId {
-            daddr: ip_to_xfrm_addr(dst),
-            spi: spi.to_be(),
-            family: family_for_pair(src, dst),
-            proto: proto.number(),
-            _pad: 0,
-        };
-        b.append_bytes(id.as_bytes());
-        let saddr = ip_to_xfrm_addr(src);
-        b.append_attr(XFRMA_SRCADDR, &saddr.bytes);
+        key.write_into(&mut b);
 
         match self.send_request(b).await {
             Ok(response) => Ok(Self::parse_sa_msg(&response)),
@@ -1697,18 +1955,34 @@ impl Connection<Xfrm> {
         self.send_ack(b).await
     }
 
-    /// Delete a Security Policy by `(selector, direction)`.
-    /// Sends `XFRM_MSG_DELPOLICY` with an `XfrmUserpolicyId` body.
+    /// Delete the Security Policy a key names: by selector and direction,
+    /// or by index.
+    ///
+    /// Sends `XFRM_MSG_DELPOLICY`. The kernel also compares the policy's
+    /// mark, interface id and type: see [`XfrmPolicyKey`] for a policy
+    /// that was installed with any of them.
+    ///
+    /// ```no_run
+    /// # async fn example(
+    /// #     conn: &nlink::Connection<nlink::netlink::Xfrm>,
+    /// #     sel: nlink::netlink::xfrm::XfrmSelector,
+    /// # ) -> nlink::Result<()> {
+    /// use nlink::netlink::xfrm::{PolicyDirection, XfrmPolicyKey};
+    ///
+    /// conn.del_sp(XfrmPolicyKey::new(sel, PolicyDirection::Out)).await?;
+    /// // One that was added with `.if_id(7)`:
+    /// conn.del_sp(XfrmPolicyKey::new(sel, PolicyDirection::In).if_id(7)).await?;
+    /// // Every policy a dump returned, by index:
+    /// for policy in conn.get_security_policies().await? {
+    ///     conn.del_sp(policy.key()).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "del_sp"))]
-    pub async fn del_sp(&self, sel: XfrmSelector, direction: PolicyDirection) -> Result<()> {
+    pub async fn del_sp(&self, key: XfrmPolicyKey) -> Result<()> {
         let mut b = MessageBuilder::new(XFRM_MSG_DELPOLICY, NLM_F_REQUEST | NLM_F_ACK);
-        let id = XfrmUserpolicyId {
-            sel,
-            index: 0,
-            dir: direction.number(),
-            _pad: [0; 3],
-        };
-        b.append_bytes(id.as_bytes());
+        key.write_into(&mut b);
         self.send_ack(b).await
     }
 
@@ -1716,8 +1990,8 @@ impl Connection<Xfrm> {
     /// was deleted, `Ok(false)` when none matched: the kernel answers that
     /// with `ENOENT`.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "del_sp_if_exists"))]
-    pub async fn del_sp_if_exists(&self, sel: XfrmSelector, direction: PolicyDirection) -> Result<bool> {
-        match self.del_sp(sel, direction).await {
+    pub async fn del_sp_if_exists(&self, key: XfrmPolicyKey) -> Result<bool> {
+        match self.del_sp(key).await {
             Ok(()) => Ok(true),
             Err(e) if e.is_not_found() => Ok(false),
             Err(e) => Err(e),
@@ -1732,22 +2006,15 @@ impl Connection<Xfrm> {
         self.send_ack(b).await
     }
 
-    /// Fetch a single Security Policy by `(selector, direction)`.
-    /// Returns `Ok(None)` if no policy matches.
+    /// Fetch the Security Policy a key names: by selector and direction,
+    /// or by index. Returns `Ok(None)` if no policy matches.
+    ///
+    /// The same lookup as [`Self::del_sp`]: see [`XfrmPolicyKey`] for a
+    /// policy that was installed with a mark or an interface id.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_sp"))]
-    pub async fn get_sp(
-        &self,
-        sel: XfrmSelector,
-        direction: PolicyDirection,
-    ) -> Result<Option<SecurityPolicy>> {
+    pub async fn get_sp(&self, key: XfrmPolicyKey) -> Result<Option<SecurityPolicy>> {
         let mut b = MessageBuilder::new(XFRM_MSG_GETPOLICY, NLM_F_REQUEST);
-        let id = XfrmUserpolicyId {
-            sel,
-            index: 0,
-            dir: direction.number(),
-            _pad: [0; 3],
-        };
-        b.append_bytes(id.as_bytes());
+        key.write_into(&mut b);
 
         match self.send_request(b).await {
             Ok(response) => Ok(Self::parse_policy_msg(&response)),
@@ -2138,6 +2405,7 @@ pub(crate) fn parse_sp_payload(msg_data: &[u8]) -> Option<SecurityPolicy> {
         flags: info.flags,
         mark: None,
         if_id: None,
+        policy_type: XfrmPolicyType::Main,
     };
 
     let attr_start = std::mem::size_of::<XfrmUserpolicyInfo>();
@@ -2159,6 +2427,10 @@ pub(crate) fn parse_sp_payload(msg_data: &[u8]) -> Option<SecurityPolicy> {
                         attr_data[2],
                         attr_data[3],
                     ]));
+                }
+                // struct xfrm_userpolicy_type: the type is its first byte.
+                XFRMA_POLICY_TYPE if !attr_data.is_empty() => {
+                    policy.policy_type = XfrmPolicyType::from_u8(attr_data[0]);
                 }
                 _ => {}
             }
@@ -3164,6 +3436,89 @@ mod tests {
         let (got, _) = XfrmUsersaId::ref_from_prefix(&frame[16..16 + 24]).unwrap();
         assert_eq!(u32::from_be(got.spi), 0x1234_5678);
         assert_eq!(got.proto, IpsecProtocol::Ah.number());
+    }
+
+    /// The attributes after a request's fixed header of `header` bytes,
+    /// as `(type, payload)`.
+    fn attrs_after(frame: &[u8], header: usize) -> Vec<(u16, Vec<u8>)> {
+        let mut input = &frame[16 + header..];
+        let mut attrs = Vec::new();
+        while let Some((kind, data)) = parse_nla(&mut input) {
+            attrs.push((kind, data.to_vec()));
+        }
+        attrs
+    }
+
+    /// #970: an SA key sends the mark the kernel's lookup compares, and
+    /// only when it has one.
+    #[test]
+    fn an_sa_key_sends_its_mark() {
+        let (src, dst): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.10".parse().unwrap());
+        let key = XfrmSaKey::new(src, dst, 0x1234_5678, IpsecProtocol::Esp);
+
+        let mut b = MessageBuilder::new(XFRM_MSG_DELSA, NLM_F_REQUEST | NLM_F_ACK);
+        key.write_into(&mut b);
+        let bare = attrs_after(&b.finish(), std::mem::size_of::<XfrmUsersaId>());
+        assert_eq!(bare.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [XFRMA_SRCADDR]);
+
+        let mut b = MessageBuilder::new(XFRM_MSG_DELSA, NLM_F_REQUEST | NLM_F_ACK);
+        key.mark(5, 0xff).write_into(&mut b);
+        let frame = b.finish();
+        let (id, _) = XfrmUsersaId::ref_from_prefix(&frame[16..]).unwrap();
+        assert_eq!((u32::from_be(id.spi), id.proto, id.family), (0x1234_5678, IPPROTO_ESP, 2));
+        let marked = attrs_after(&frame, std::mem::size_of::<XfrmUsersaId>());
+        assert_eq!(marked.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [XFRMA_SRCADDR, XFRMA_MARK]);
+        let mut mark = 5u32.to_ne_bytes().to_vec();
+        mark.extend_from_slice(&0xffu32.to_ne_bytes());
+        assert_eq!(marked[1].1, mark);
+
+        // A builder's key and a parsed SA's key are that key.
+        let built = XfrmSaBuilder::new(src, dst, 0x1234_5678, IpsecProtocol::Esp).mark(5, 0xff);
+        assert_eq!(built.key(), key.mark(5, 0xff));
+    }
+
+    /// #970: a policy key names the policy by selector or by index, and
+    /// sends the mark, the interface id and the type the kernel compares.
+    #[test]
+    fn a_policy_key_sends_its_index_mark_if_id_and_type() {
+        let header = std::mem::size_of::<XfrmUserpolicyId>();
+        let sel = XfrmSelector {
+            family: libc::AF_INET as u16,
+            prefixlen_d: 24,
+            ..Default::default()
+        };
+        let frame_of = |key: XfrmPolicyKey| {
+            let mut b = MessageBuilder::new(XFRM_MSG_DELPOLICY, NLM_F_REQUEST | NLM_F_ACK);
+            key.write_into(&mut b);
+            b.finish()
+        };
+
+        let frame = frame_of(XfrmPolicyKey::new(sel, PolicyDirection::Out));
+        let (id, _) = XfrmUserpolicyId::ref_from_prefix(&frame[16..]).unwrap();
+        let (index, dir, prefix) = (id.index, id.dir, id.sel.prefixlen_d);
+        assert_eq!((index, dir, prefix), (0, XFRM_POLICY_OUT, 24));
+        assert!(attrs_after(&frame, header).is_empty(), "a bare key sends no attribute");
+
+        let key = XfrmPolicyKey::by_index(0x19, PolicyDirection::Out)
+            .mark(3, 0xff)
+            .if_id(7)
+            .policy_type(XfrmPolicyType::Sub);
+        let frame = frame_of(key);
+        let (id, _) = XfrmUserpolicyId::ref_from_prefix(&frame[16..]).unwrap();
+        let (index, dir) = (id.index, id.dir);
+        assert_eq!((index, dir), (0x19, XFRM_POLICY_OUT));
+        let attrs = attrs_after(&frame, header);
+        assert_eq!(
+            attrs.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            [XFRMA_MARK, XFRMA_IF_ID, XFRMA_POLICY_TYPE]
+        );
+        assert_eq!(attrs[1].1, 7u32.to_ne_bytes());
+        // struct xfrm_userpolicy_type: six bytes, the type first.
+        assert_eq!(attrs[2].1, [XFRM_POLICY_TYPE_SUB, 0, 0, 0, 0, 0]);
+
+        // A builder's key is by selector, with what the builder set.
+        let built = XfrmSpBuilder::new(sel, PolicyDirection::In).mark(3, 0xff).if_id(7).key();
+        assert_eq!(frame_of(built), frame_of(XfrmPolicyKey::new(sel, PolicyDirection::In).mark(3, 0xff).if_id(7)));
     }
 }
 
