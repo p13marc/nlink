@@ -147,7 +147,7 @@ async fn a_userspace_path_manager_announces_removes_and_opens_and_closes_a_subfl
 
     // A connection, with data both ways so that it is fully established.
     let listener = TcpListener::from(mptcp_socket(&pair.b));
-    let bind = socket2_bind(&listener, SocketAddrV4::new(pair.b_addr, 0));
+    let bind = bind_and_listen(&listener, SocketAddrV4::new(pair.b_addr, 0));
     let port = bind.port();
     // The listener stays open: a join for a port nothing listens on is reset.
     let accepting = std::thread::spawn(move || -> std::io::Result<(TcpListener, TcpStream)> {
@@ -158,7 +158,7 @@ async fn a_userspace_path_manager_announces_removes_and_opens_and_closes_a_subfl
         Ok((listener, peer))
     });
     let mut stream = TcpStream::from(mptcp_socket(&pair.a));
-    socket2_connect(&stream, SocketAddrV4::new(pair.b_addr, port));
+    connect_to(&stream, SocketAddrV4::new(pair.b_addr, port));
     stream.write_all(b"x")?;
     let mut byte = [0u8; 1];
     stream.read_exact(&mut byte)?;
@@ -216,7 +216,7 @@ async fn a_userspace_path_manager_announces_removes_and_opens_and_closes_a_subfl
 }
 
 /// bind(2) and listen(2) on a socket made elsewhere; the address it got.
-fn socket2_bind(listener: &std::net::TcpListener, addr: std::net::SocketAddrV4) -> std::net::SocketAddrV4 {
+fn bind_and_listen(listener: &std::net::TcpListener, addr: std::net::SocketAddrV4) -> std::net::SocketAddrV4 {
     use std::os::fd::AsRawFd;
     let sin = sockaddr_in(addr);
     // SAFETY: `sin` is a sockaddr_in of the length given.
@@ -233,7 +233,7 @@ fn socket2_bind(listener: &std::net::TcpListener, addr: std::net::SocketAddrV4) 
 }
 
 /// connect(2) on a socket made elsewhere.
-fn socket2_connect(stream: &std::net::TcpStream, addr: std::net::SocketAddrV4) {
+fn connect_to(stream: &std::net::TcpStream, addr: std::net::SocketAddrV4) {
     use std::os::fd::AsRawFd;
     let sin = sockaddr_in(addr);
     // SAFETY: `sin` is a sockaddr_in of the length given.
