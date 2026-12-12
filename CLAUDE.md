@@ -70,8 +70,9 @@ union driver (`.gitattributes`), so two pull requests that add sections do
 not conflict on a rebase. Seven batches each needed that conflict resolved
 by hand before it was set (#1019). The driver never reports a conflict: a
 pull request that rewords or removes lines of a guide, where master changed
-the same lines, ends up with both versions. Read the guide after that
-rebase; `scripts/land-pr.sh` will not stop for it.
+the same or neighbouring lines, ends up with both versions, and a line it
+removed can come back. Read the guide after that rebase;
+`scripts/land-pr.sh` will not stop for it.
 
 **`scripts/land-pr.sh <n>` lands a pull request unattended.** Run it in the
 branch's checkout. It rebases when the branch is behind, waits for CI and

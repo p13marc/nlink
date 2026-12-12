@@ -3,8 +3,9 @@
 # conflict on a rebase, and scripts/land-pr.sh stops there. With the union
 # driver git keeps both sides' lines, which for added sections is what is
 # wanted. It never reports a conflict, though: when a branch rewords or
-# removes lines of a guide that master also changed, the result has both
-# versions and nothing says so. Read the guide after a rebase of such a
+# removes lines of a guide and master changed those lines or the ones
+# next to them, the result has both versions, a removed line can come
+# back, and nothing says so. Read the guide after a rebase of such a
 # branch. (Not for the lists branches also delete from, like the coverage
 # baseline: union would bring a deleted line back.)
 docs/migration_guide/*-to-*.md merge=union
