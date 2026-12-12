@@ -66,8 +66,9 @@ jobs:
           # nftables: tests that need a rule nlink did not write add it the
           # way a person does, with `nft` (#459).
           # ethtool: nlink's ethtool getters are compared with the CLI's (#839).
+          # python3: scripts/integration_report.py reads the test log.
           apt-get install -y --no-install-recommends iproute2 conntrack nodejs git iputils-ping \
-            nftables ethtool
+            nftables ethtool python3
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - name: Guard that kernel modules are available on the runner VM
         shell: bash
@@ -164,7 +165,18 @@ jobs:
           # privileged trial reached the same conclusion. Set it to 1 on
           # a lane that does run as host root, and those skips become
           # failures.
-        run: cargo test -p nlink --features lab,sockdiag,namespace_watcher,process,serde,replay -- --test-threads=1 --nocapture
+        run: |
+          set -o pipefail
+          cargo test -p nlink --features lab,sockdiag,namespace_watcher,process,serde,replay -- --test-threads=1 --nocapture 2>&1 \
+            | tee /tmp/integration.log
+      # A skipped test reports `ok`. The strict lists above fail the skips
+      # this lane must never have; this holds every other one to
+      # tests/integration/CI_SKIPS.txt: a test that skips and is not listed
+      # there, or is listed and ran, fails the job. It also prints the
+      # `known_bug!` markers still present.
+      - name: Every skip is on record
+        shell: bash
+        run: python3 scripts/integration_report.py /tmp/integration.log
       - name: Library tests
         shell: bash
         run: cargo test -p nlink --lib

@@ -200,8 +200,9 @@ impl EventMeta {
 ///
 /// Created by [`Connection::events()`]. In the default mutex mode the
 /// stream holds the connection's request lock until it is dropped, and a
-/// request on the connection meanwhile fails at once with
-/// [`Error::event_stream_active()`](crate::Error::event_stream_active()) (#505).
+/// request on the connection meanwhile fails at once with the error
+/// [`Error::is_event_stream_active`](crate::Error::is_event_stream_active)
+/// recognizes (#505).
 /// Send requests on a second connection, or build this one with
 /// [`Connection::with_dispatcher`], where events and requests share the
 /// socket.
@@ -603,8 +604,9 @@ impl<P: EventSource> Connection<P> {
     /// lifetime so concurrent streams (multiple `events()`, `events()` +
     /// `dump_stream()`) do not race on `poll_recv` and steal each other's
     /// frames. A request or dump on the connection while the stream is
-    /// alive fails at once with
-    /// [`Error::event_stream_active()`](crate::Error::event_stream_active()) (#505;
+    /// alive fails at once with the error
+    /// [`Error::is_event_stream_active`](crate::Error::is_event_stream_active)
+    /// recognizes (#505;
     /// it used to wait out the operation timeout), and a second `events()`
     /// waits until the first stream is dropped. Use a second connection,
     /// or [`with_dispatcher()`](Connection::with_dispatcher), where none of

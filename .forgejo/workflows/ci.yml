@@ -53,6 +53,11 @@ jobs:
         with:
           cache-targets: false
       - run: cargo clippy --workspace --all-targets --all-features -- --deny warnings
+      # What a dependent that asks for no feature builds. With every feature
+      # on, a derive reads a field or a gated module uses an import, and the
+      # warning only shows downstream: three dead fields shipped in 0.33.0
+      # that way (#916).
+      - run: cargo clippy -p nlink --all-targets -- --deny warnings
       # Features that pull in serde_json without `output`: every other build
       # here has `output` (default, --all-features), which hid #741.
       - run: cargo check -p nlink --features serde
@@ -105,7 +110,9 @@ jobs:
   docs:
     runs-on: ubuntu-24.04
     env:
-      RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links -D rustdoc::redundant_explicit_links
+      # private_intra_doc_links: a link from public documentation to a private
+      # item renders as plain text on docs.rs; eight had (#1017).
+      RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links -D rustdoc::redundant_explicit_links -D rustdoc::private_intra_doc_links
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/dtolnay/rust-toolchain@stable
@@ -154,6 +161,9 @@ jobs:
       # The ledger of `known_bug!` markers: what the suite knows to be
       # broken, by issue. It lists; it fails only on a marker with no issue.
       - run: bash scripts/audit-known-bugs.sh
+      # A public async fn that no integration test names is in the baseline,
+      # or the build fails; the baseline only shrinks.
+      - run: python3 scripts/audit_test_coverage.py
 
   # Supply-chain lint (fleet standard, myserver#33): advisories, licenses,
   # bans, sources — config in deny.toml.
@@ -182,7 +192,12 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-machete --locked && cargo machete
+      # A prebuilt binary, as for cargo-deny: `cargo install` compiled it
+      # from source on every run.
+      - uses: https://github.com/taiki-e/install-action@v2.87.7
+        with:
+          tool: cargo-machete
+      - run: cargo machete
 
   big-endian-check:
     runs-on: ubuntu-24.04

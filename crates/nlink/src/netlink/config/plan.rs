@@ -737,7 +737,7 @@ pub struct JournalEntry {
 
 impl super::ConfigDiff {
     /// The apply as steps, in the order it runs them (#518). See
-    /// [`plan`](super::plan).
+    /// [`Plan`].
     pub fn plan(&self) -> Plan {
         let mut steps = Vec::new();
         if self.is_empty() {

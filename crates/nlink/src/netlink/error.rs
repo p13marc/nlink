@@ -1608,7 +1608,7 @@ impl Error {
         matches!(self.detail(), ErrorDetail::Backpressure { .. })
     }
 
-    /// Check if this is an [`Error::event_stream_active()`] — a request on a
+    /// Check if this is the event-stream-active error: a request on a
     /// mutex-mode connection whose event stream owns it.
     ///
     /// Added in 0.31.0 (#505).

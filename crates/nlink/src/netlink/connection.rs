@@ -86,8 +86,8 @@ use crate::util::AddressFamily;
 ///
 /// A multicast `events()` stream on a plain connection holds the
 /// request lock for as long as it lives, so requests wait for it (or
-/// fail with [`Error::event_stream_active()`]
-/// where they cannot wait). For events and requests on one connection at
+/// fail, where they cannot wait, with the error
+/// [`Error::is_event_stream_active`] recognizes). For events and requests on one connection at
 /// once, opt into the per-seq response router with
 /// [`with_dispatcher`](Self::with_dispatcher) (#134), or use a second
 /// connection.

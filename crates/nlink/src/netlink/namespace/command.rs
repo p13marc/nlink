@@ -59,8 +59,8 @@ pub enum Overlay {
     BestEffort,
 }
 
-/// A process spawned in a network namespace (#521). See the
-/// [module docs](self).
+/// A process spawned in a network namespace (#521). Built by
+/// [`Netns::command`](super::Netns::command).
 #[derive(Debug)]
 #[must_use = "a command does nothing until spawned"]
 pub struct NetnsCommand {
