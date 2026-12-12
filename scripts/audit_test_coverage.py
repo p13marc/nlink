@@ -8,7 +8,8 @@
 A `pub async fn` in crates/nlink/src talks to the kernel, and only a test
 that calls it against a kernel says it works. The December 2026 review
 found 65 bugs, most of them in methods no test under crates/nlink/tests/
-named at all: 407 of 679. This is the ratchet on that number.
+named at all. This is the ratchet on that number: 402 of 727 functions
+when the gate landed (the baseline's first length).
 
 "Named" is a word match on the function's name in any file under
 crates/nlink/tests/. It cannot prove a test is good; it can prove there is

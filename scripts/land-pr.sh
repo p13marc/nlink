@@ -92,7 +92,8 @@ wait_for_ci() {
             tries=$((tries + 1))
             if (( tries > 40 )); then
                 echo "$out" | tail -n 5
-                echo "land-pr: no CI result after 20 minutes of asking" >&2
+                echo "land-pr: no CI result after 20 minutes of asking. If fj says \"unknown variant\"," >&2
+                echo "  a check has no state it knows (a job that never started); look at the run on the forge." >&2
                 return 1
             fi
             sleep 30

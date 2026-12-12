@@ -88,11 +88,12 @@ def read_ledger(path):
         if not line or line.startswith("#"):
             continue
         test, tab, message = line.partition("\t")
-        if not tab or not message.strip():
+        test = test.strip()
+        if not tab or not test or not message.strip():
             sys.exit(f"{path}:{number}: expected `<test><TAB><reason>`")
         if test in entries:
             sys.exit(f"{path}:{number}: {test} is listed twice")
-        entries[test.strip()] = message.strip()
+        entries[test] = message.strip()
     return entries
 
 

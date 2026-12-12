@@ -146,7 +146,8 @@ lists the `known_bug!` markers still present.
 `scripts/audit_test_coverage.py` (in the `audits` job) fails on a
 `pub async fn` in `crates/nlink/src` that no file under
 `crates/nlink/tests/` names. The 2026-12 review found 65 bugs, most in
-methods no test called: 407 of 679 names. Those are listed in
+methods no test called. What had no test when the gate landed (402 of
+727 functions) is listed in
 `scripts/audit-test-coverage.baseline`, which only shrinks: a line that is
 covered now also fails, until `--prune` removes it. New code gets its test;
 only what needs hardware is added there, with a `# reason`. `--report`
