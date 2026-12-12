@@ -106,17 +106,29 @@ impl Transceiver {
     }
 }
 
-/// MDI-X status.
+// `ETH_TP_MDI_*` (`ethtool.h`): what LINKINFO's two MDI-X attributes
+// carry. Named as the header names them, so the UAPI audit checks them.
+const ETH_TP_MDI_INVALID: u8 = 0;
+const ETH_TP_MDI: u8 = 1;
+const ETH_TP_MDI_X: u8 = 2;
+const ETH_TP_MDI_AUTO: u8 = 3;
+
+/// MDI-X status or control: the `ETH_TP_MDI_*` values of `ethtool.h`.
+///
+/// Until 0.34 `from_u8` started `Mdi` at 0, where the header has
+/// `ETH_TP_MDI_INVALID`: each status read as the one before it, and a
+/// device that reports none (a veth) read as `Mdi` (#974).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum MdiX {
-    /// MDI (straight-through).
+    /// MDI (straight-through), or as a control: force MDI.
     Mdi,
-    /// MDI-X (crossover).
+    /// MDI-X (crossover), or as a control: force MDI-X.
     MdiX,
-    /// Auto MDI-X.
+    /// Auto MDI-X. A control value only.
     Auto,
-    /// Unknown.
+    /// `ETH_TP_MDI_INVALID`: as a status, unknown or not applicable; as
+    /// a control, not supported. `ethtool` prints "Unknown".
     #[default]
     Unknown,
 }
@@ -125,22 +137,51 @@ impl MdiX {
     /// Parse from kernel value.
     pub fn from_u8(v: u8) -> Self {
         match v {
-            0x00 => MdiX::Mdi,
-            0x01 => MdiX::MdiX,
-            0x02 => MdiX::Auto,
+            ETH_TP_MDI => MdiX::Mdi,
+            ETH_TP_MDI_X => MdiX::MdiX,
+            ETH_TP_MDI_AUTO => MdiX::Auto,
+            // ETH_TP_MDI_INVALID, and anything a later kernel adds.
             _ => MdiX::Unknown,
+        }
+    }
+
+    /// The kernel's value: `ETH_TP_MDI_INVALID` for `Unknown`.
+    pub fn number(&self) -> u8 {
+        match self {
+            MdiX::Mdi => ETH_TP_MDI,
+            MdiX::MdiX => ETH_TP_MDI_X,
+            MdiX::Auto => ETH_TP_MDI_AUTO,
+            MdiX::Unknown => ETH_TP_MDI_INVALID,
         }
     }
 }
 
-/// Extended link state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+// `enum ethtool_link_ext_state` (`ethtool.h`), named as the header names
+// them, so the UAPI audit checks them.
+const ETHTOOL_LINK_EXT_STATE_AUTONEG: u8 = 0;
+const ETHTOOL_LINK_EXT_STATE_LINK_TRAINING_FAILURE: u8 = 1;
+const ETHTOOL_LINK_EXT_STATE_LINK_LOGICAL_MISMATCH: u8 = 2;
+const ETHTOOL_LINK_EXT_STATE_BAD_SIGNAL_INTEGRITY: u8 = 3;
+const ETHTOOL_LINK_EXT_STATE_NO_CABLE: u8 = 4;
+const ETHTOOL_LINK_EXT_STATE_CABLE_ISSUE: u8 = 5;
+const ETHTOOL_LINK_EXT_STATE_EEPROM_ISSUE: u8 = 6;
+const ETHTOOL_LINK_EXT_STATE_CALIBRATION_FAILURE: u8 = 7;
+const ETHTOOL_LINK_EXT_STATE_POWER_BUDGET_EXCEEDED: u8 = 8;
+const ETHTOOL_LINK_EXT_STATE_OVERHEAT: u8 = 9;
+const ETHTOOL_LINK_EXT_STATE_MODULE: u8 = 10;
+
+/// Why a link is down: `enum ethtool_link_ext_state`. A driver reports it
+/// only for a link that is down, so [`LinkState::ext_state`] is `None`
+/// for a link that is up and for a driver that says nothing.
+///
+/// Until 0.34 the enum had an `Ok` variant the kernel does not, and
+/// `from_u8` started `Autoneg` at 1 where the header starts it at 0: every
+/// state read as the one before it, and an autonegotiation failure as
+/// `Ok` (#974).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LinkExtState {
-    /// Link is up.
-    #[default]
-    Ok,
-    /// Autonegotiation in progress.
+    /// Autonegotiation did not complete.
     Autoneg,
     /// Link training failure.
     LinkTrainingFailure,
@@ -160,26 +201,29 @@ pub enum LinkExtState {
     PowerBudgetExceeded,
     /// Overheat.
     Overheat,
-    /// Module not present.
+    /// A problem with the module, `ETHTOOL_LINK_EXT_STATE_MODULE`: not
+    /// present, or one the port cannot use.
     ModuleNotPresent,
+    /// A state this version of nlink has no name for.
+    Unknown(u8),
 }
 
 impl LinkExtState {
     /// Parse from kernel value.
     pub fn from_u8(v: u8) -> Self {
         match v {
-            1 => LinkExtState::Autoneg,
-            2 => LinkExtState::LinkTrainingFailure,
-            3 => LinkExtState::LinkLogicalMismatch,
-            4 => LinkExtState::BadSignalIntegrity,
-            5 => LinkExtState::NoCable,
-            6 => LinkExtState::CableIssue,
-            7 => LinkExtState::EepromIssue,
-            8 => LinkExtState::CalibrationFailure,
-            9 => LinkExtState::PowerBudgetExceeded,
-            10 => LinkExtState::Overheat,
-            11 => LinkExtState::ModuleNotPresent,
-            _ => LinkExtState::Ok,
+            ETHTOOL_LINK_EXT_STATE_AUTONEG => LinkExtState::Autoneg,
+            ETHTOOL_LINK_EXT_STATE_LINK_TRAINING_FAILURE => LinkExtState::LinkTrainingFailure,
+            ETHTOOL_LINK_EXT_STATE_LINK_LOGICAL_MISMATCH => LinkExtState::LinkLogicalMismatch,
+            ETHTOOL_LINK_EXT_STATE_BAD_SIGNAL_INTEGRITY => LinkExtState::BadSignalIntegrity,
+            ETHTOOL_LINK_EXT_STATE_NO_CABLE => LinkExtState::NoCable,
+            ETHTOOL_LINK_EXT_STATE_CABLE_ISSUE => LinkExtState::CableIssue,
+            ETHTOOL_LINK_EXT_STATE_EEPROM_ISSUE => LinkExtState::EepromIssue,
+            ETHTOOL_LINK_EXT_STATE_CALIBRATION_FAILURE => LinkExtState::CalibrationFailure,
+            ETHTOOL_LINK_EXT_STATE_POWER_BUDGET_EXCEEDED => LinkExtState::PowerBudgetExceeded,
+            ETHTOOL_LINK_EXT_STATE_OVERHEAT => LinkExtState::Overheat,
+            ETHTOOL_LINK_EXT_STATE_MODULE => LinkExtState::ModuleNotPresent,
+            other => LinkExtState::Unknown(other),
         }
     }
 }

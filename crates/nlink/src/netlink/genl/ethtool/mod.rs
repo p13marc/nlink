@@ -925,6 +925,34 @@ mod uapi_conformance_tests {
         assert_eq!(EthtoolLinkinfoAttr::TpMdiCtrl as u16, 5);
     }
 
+    /// #974: `ETH_TP_MDI_INVALID` 0, `ETH_TP_MDI` 1, `ETH_TP_MDI_X` 2,
+    /// `ETH_TP_MDI_AUTO` 3. `from_u8` started MDI at 0, so each status read
+    /// as the one before it and a device with none read as MDI.
+    #[test]
+    fn mdix_values_are_the_headers() {
+        assert_eq!(MdiX::from_u8(0), MdiX::Unknown);
+        assert_eq!(MdiX::from_u8(1), MdiX::Mdi);
+        assert_eq!(MdiX::from_u8(2), MdiX::MdiX);
+        assert_eq!(MdiX::from_u8(3), MdiX::Auto);
+        assert_eq!(MdiX::from_u8(4), MdiX::Unknown);
+        for v in 0..4 {
+            assert_eq!(MdiX::from_u8(v).number(), v);
+        }
+    }
+
+    /// #974: `enum ethtool_link_ext_state` starts at 0 with `AUTONEG`.
+    /// `from_u8` started it at 1, so every state read as the one before
+    /// it, and an autonegotiation failure as "ok".
+    #[test]
+    fn link_ext_state_values_are_the_headers() {
+        assert_eq!(LinkExtState::from_u8(0), LinkExtState::Autoneg);
+        assert_eq!(LinkExtState::from_u8(1), LinkExtState::LinkTrainingFailure);
+        assert_eq!(LinkExtState::from_u8(4), LinkExtState::NoCable);
+        assert_eq!(LinkExtState::from_u8(9), LinkExtState::Overheat);
+        assert_eq!(LinkExtState::from_u8(10), LinkExtState::ModuleNotPresent);
+        assert_eq!(LinkExtState::from_u8(11), LinkExtState::Unknown(11));
+    }
+
     /// #227 — `ETH_SS_FEATURES` is 4. Omitting it made every set id from 4 up
     /// one too low, so a query for one string set returned a different one.
     #[test]

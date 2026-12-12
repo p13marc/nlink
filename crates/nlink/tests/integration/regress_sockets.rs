@@ -299,6 +299,34 @@ async fn a_fib_lookup_opens_in_a_namespace_and_reads_one_table() -> nlink::Resul
     Ok(())
 }
 
+/// #974: a device that reports no MDI-X status reads as `Unknown`, as
+/// `ethtool` prints it. `ETH_TP_MDI_INVALID` is 0, `ETH_TP_MDI` 1,
+/// `ETH_TP_MDI_X` 2 and `ETH_TP_MDI_AUTO` 3; nlink read 0 as MDI, 1 as
+/// MDI-X and 2 as auto, so a veth, which reports 0, was "MDI".
+#[tokio::test]
+async fn a_veths_mdix_status_is_unknown_as_ethtool_prints_it() -> nlink::Result<()> {
+    use nlink::netlink::Ethtool;
+    use nlink::netlink::genl::ethtool::MdiX;
+    use nlink::netlink::link::VethLink;
+
+    require_root!();
+    nlink::require_modules!("veth");
+    let ns = TestNamespace::new("rg-mdix")?;
+    ns.connection()?.add_link(VethLink::new("ve0", "ve1")).await?;
+    let ethtool: Connection<Ethtool> = Connection::new_in_async(ns.name()).await?;
+
+    let info = ethtool.get_link_info("ve0").await?;
+
+    let shown = ns.exec("ethtool", &["ve0"])?;
+    assert!(shown.contains("MDI-X: Unknown"), "ethtool reports no MDI-X status for a veth: {shown}");
+    assert_eq!(
+        (info.tp_mdix, info.tp_mdix_ctrl),
+        (Some(MdiX::Unknown), Some(MdiX::Unknown)),
+        "ETH_TP_MDI_INVALID is no status and no control"
+    );
+    Ok(())
+}
+
 const SRC: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 const DST: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
 
