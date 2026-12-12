@@ -290,8 +290,19 @@ impl ChainType {
 
 /// Chain priority (determines ordering).
 ///
-/// Two priorities are equal when they are the same number:
-/// `Priority::Custom(0) == Priority::Filter`.
+/// A name is the number nft gives it in the table's family
+/// ([`number`](Self::number)): `Filter` is 0 in an ip, ip6, inet, arp or
+/// netdev table and -200 in a bridge table, where `DstNat` is -300 and
+/// `SrcNat` 300. Until 0.34 every family got the ip numbers, so a bridge
+/// chain declared `Priority::Filter` sat at 0, after the chains nft calls
+/// `filter` there (#989).
+///
+/// Two priorities are equal when they are the same number in an ip table:
+/// `Priority::Custom(0) == Priority::Filter`. A priority does not know its
+/// table, so `==` is wrong for a bridge table's three names: there
+/// `Filter` is -200 and still equals `Custom(0)`, and not `Custom(-200)`,
+/// which is the same chain. Compare [`number`](Self::number) of both
+/// sides, as the diff does.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -308,6 +319,42 @@ pub enum Priority {
 }
 
 impl Priority {
+    /// The number this priority has in a `family` table, as nft names
+    /// them. Only the bridge family has numbers of its own: `dstnat` -300,
+    /// `filter` -200, `srcnat` 300. The names it does not have (`raw`,
+    /// `mangle`, `security`) keep their ip numbers there.
+    ///
+    /// ```
+    /// use nlink::netlink::nftables::{Family, Priority};
+    ///
+    /// assert_eq!(Priority::Filter.number(Family::Inet), 0);
+    /// assert_eq!(Priority::Filter.number(Family::Bridge), -200);
+    /// assert_eq!(Priority::named(-200, Family::Bridge), Priority::Filter);
+    /// ```
+    pub fn number(self, family: Family) -> i32 {
+        match (family, self) {
+            (Family::Bridge, Self::DstNat) => -300,
+            (Family::Bridge, Self::Filter) => -200,
+            (Family::Bridge, Self::SrcNat) => 300,
+            _ => self.to_i32(),
+        }
+    }
+
+    /// The priority numbered `n` in a `family` table, by the name nft
+    /// gives that number there when it has one: the inverse of
+    /// [`number`](Self::number), and what [`ChainInfo::kind`] reads back.
+    pub fn named(n: i32, family: Family) -> Self {
+        match (family, n) {
+            (Family::Bridge, -300) => Self::DstNat,
+            (Family::Bridge, -200) => Self::Filter,
+            (Family::Bridge, 300) => Self::SrcNat,
+            (Family::Bridge, n) => Self::Custom(n),
+            (_, n) => Self::from_i32(n),
+        }
+    }
+
+    /// The number this priority has in an ip, ip6 or inet table. For the
+    /// number in a table of any family, [`number`](Self::number).
     pub fn to_i32(self) -> i32 {
         match self {
             Self::Raw => -300,
@@ -320,8 +367,8 @@ impl Priority {
         }
     }
 
-    /// The priority numbered `n`, by its name when it has one: what
-    /// [`ChainInfo::kind`] reads back.
+    /// The priority numbered `n` in an ip, ip6 or inet table, by its name
+    /// when it has one. For a table of any family, [`named`](Self::named).
     pub fn from_i32(n: i32) -> Self {
         match n {
             -300 => Self::Raw,
@@ -2004,11 +2051,13 @@ pub enum NatType {
 /// use)` state unrepresentable — a v6 NAT loads its 16-byte address into `R0`
 /// but has no `Ipv4Addr` to carry, which [`Reg`](Self::Reg) expresses directly.
 ///
-/// Invariant: any variant other than `None` means an [`Expr::Immediate`]
-/// loading the address into `R0` **must** precede this expr in the rule.
-/// Constructing this without the matching load makes the encoder reference an
-/// empty register (`EINVAL` from the kernel). The `Rule::{snat,dnat,snat_v6,
-/// dnat_v6}` builders maintain this for you.
+/// Any variant other than `None` means an [`Expr::Immediate`] loading the
+/// address into `R0` precedes this expr in the rule. For [`V4`](Self::V4)
+/// the rule writes that load itself when it is lowered, and one for the
+/// port into `R1`, unless the caller pushed its own just ahead (#983). For
+/// [`Reg`](Self::Reg) the load is the caller's: without it the expression
+/// reads whatever the register held. The `Rule::{snat,dnat,snat_v6,
+/// dnat_v6}` builders load both.
 ///
 /// [`Expr::Immediate`]: super::expr::Expr::Immediate
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2673,7 +2722,7 @@ impl ChainInfo {
             chain_type: self.chain_type?,
             hook: Hook::from_number(self.family, number)?,
             devices,
-            priority: Priority::from_i32(self.priority.unwrap_or(0)),
+            priority: Priority::named(self.priority.unwrap_or(0), self.family),
             policy: self.policy.and_then(Policy::from_u32),
         }))
     }
@@ -4841,6 +4890,23 @@ impl SetElement {
         Self::new(addr.to_vec())
     }
 
+    /// The catch-all element, `*`: what a lookup finds when no other
+    /// element matches (kernel 5.13+). In a map it carries data like any
+    /// other element, `* : drop`:
+    ///
+    /// ```
+    /// use nlink::netlink::nftables::{SetElement, Verdict};
+    ///
+    /// let fallback = SetElement::catchall().verdict(Verdict::Drop);
+    /// assert!(fallback.is_catchall() && fallback.key().is_empty());
+    /// ```
+    ///
+    /// It has no key, and a set holds at most one. Until 0.34 it was read
+    /// back without its data and could not be written (#981).
+    pub fn catchall() -> Self {
+        Self::from_wire(Vec::new(), super::NFT_SET_ELEM_CATCHALL)
+    }
+
     /// A range `[start, end]`, both inclusive, as raw keys in the set's key
     /// layout. Only an interval set ([`Set::interval`]) takes ranges.
     pub fn range(start: Vec<u8>, end_inclusive: Vec<u8>) -> Self {
@@ -5026,7 +5092,15 @@ impl SetElement {
     /// its timeout are not checked, and not sent.
     pub(crate) fn check_for(&self, set: &Set, deleting: bool) -> Result<()> {
         let want = set.key_type.len() as usize;
-        if self.key.len() != want {
+        // The catch-all element has no key, whatever the set's.
+        if self.is_catchall() {
+            if !self.key.is_empty() || self.key_end.is_some() {
+                return Err(Error::invalid_message(format!(
+                    "set {}: the catch-all element has no key",
+                    set.name
+                )));
+            }
+        } else if self.key.len() != want {
             return Err(Error::invalid_message(format!(
                 "set {}: element key is {} bytes, but key type {:?} is {want}",
                 set.name,
@@ -5050,8 +5124,11 @@ impl SetElement {
             };
             // A host-order key compares as the number it is (#703).
             let (key, end) = if set.swaps_range_keys() {
+                // The swap drops an end equal to its start: a range of
+                // one value, which ends where it starts (#989).
                 let wire = self.host_to_wire();
-                (wire.key, wire.key_end.unwrap_or_default())
+                let end = wire.key_end.unwrap_or_else(|| wire.key.clone());
+                (wire.key, end)
             } else {
                 (self.key.clone(), end.clone())
             };

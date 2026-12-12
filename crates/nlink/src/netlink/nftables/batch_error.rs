@@ -10,9 +10,11 @@
 
 use super::{
     NFT_MSG_DELCHAIN, NFT_MSG_DELFLOWTABLE, NFT_MSG_DELOBJ, NFT_MSG_DELRULE, NFT_MSG_DELSET,
-    NFT_MSG_DELSETELEM, NFT_MSG_DELTABLE, NFT_MSG_NEWCHAIN, NFT_MSG_NEWFLOWTABLE, NFT_MSG_NEWOBJ,
-    NFT_MSG_NEWRULE, NFT_MSG_NEWSET, NFT_MSG_NEWSETELEM, NFT_MSG_NEWTABLE, NFTA_EXPR_NAME,
-    NFTA_LIST_ELEM, NFTA_RULE_EXPRESSIONS, NFTA_RULE_USERDATA,
+    NFT_MSG_DELSETELEM, NFT_MSG_DELTABLE, NFT_MSG_DESTROYCHAIN, NFT_MSG_DESTROYFLOWTABLE,
+    NFT_MSG_DESTROYOBJ, NFT_MSG_DESTROYRULE, NFT_MSG_DESTROYSET, NFT_MSG_DESTROYSETELEM,
+    NFT_MSG_DESTROYTABLE, NFT_MSG_NEWCHAIN, NFT_MSG_NEWFLOWTABLE, NFT_MSG_NEWOBJ, NFT_MSG_NEWRULE,
+    NFT_MSG_NEWSET, NFT_MSG_NEWSETELEM, NFT_MSG_NEWTABLE, NFTA_EXPR_NAME, NFTA_LIST_ELEM,
+    NFTA_RULE_EXPRESSIONS, NFTA_RULE_USERDATA,
 };
 use crate::netlink::attr::{AttrIter, get};
 use crate::netlink::error::{ErrorObject, strerror};
@@ -130,7 +132,9 @@ impl NftBatchFailure {
                 "the kernel does not know this expression: is its module (nft_*, or \
                  nf_log_syslog for `log`) available?",
             ),
-            libc::EBUSY if self.operation.starts_with("delete") => {
+            libc::EBUSY
+                if self.operation.starts_with("delete") || self.operation.starts_with("destroy") =>
+            {
                 Some("something still uses it (a rule, a map element, a jump)")
             }
             libc::EINVAL if self.operation == "commit" => Some(
@@ -159,16 +163,18 @@ fn object_of(message: &[u8]) -> Option<ErrorObject> {
     // flowtable's 2, and a rule's chain 2.
     let table = string(1);
     let in_table = |name_attr: u16| (family.clone(), table.clone(), string(name_attr));
+    // A `DESTROY*` (6.3+) is its `DEL*` that takes something already
+    // gone as deleted: the same attributes, the same object (#989).
     Some(match (msg_type & 0xFF) as u8 {
-        NFT_MSG_NEWTABLE | NFT_MSG_DELTABLE => ErrorObject::NftTable {
+        NFT_MSG_NEWTABLE | NFT_MSG_DELTABLE | NFT_MSG_DESTROYTABLE => ErrorObject::NftTable {
             family: family.clone(),
             name: table.clone(),
         },
-        NFT_MSG_NEWCHAIN | NFT_MSG_DELCHAIN => {
+        NFT_MSG_NEWCHAIN | NFT_MSG_DELCHAIN | NFT_MSG_DESTROYCHAIN => {
             let (family, table, name) = in_table(3);
             ErrorObject::NftChain { family, table, name }
         }
-        NFT_MSG_NEWRULE | NFT_MSG_DELRULE => ErrorObject::NftRule {
+        NFT_MSG_NEWRULE | NFT_MSG_DELRULE | NFT_MSG_DESTROYRULE => ErrorObject::NftRule {
             family: family.clone(),
             table: table.clone(),
             chain: string(2),
@@ -176,15 +182,16 @@ fn object_of(message: &[u8]) -> Option<ErrorObject> {
                 .find(|(t, _)| t & 0x7FFF == NFTA_RULE_USERDATA)
                 .and_then(|(_, p)| super::userdata::parse_nlink_comment(p)),
         },
-        NFT_MSG_NEWSET | NFT_MSG_DELSET | NFT_MSG_NEWSETELEM | NFT_MSG_DELSETELEM => {
+        NFT_MSG_NEWSET | NFT_MSG_DELSET | NFT_MSG_NEWSETELEM | NFT_MSG_DELSETELEM
+        | NFT_MSG_DESTROYSET | NFT_MSG_DESTROYSETELEM => {
             let (family, table, name) = in_table(2);
             ErrorObject::NftSet { family, table, name }
         }
-        NFT_MSG_NEWOBJ | NFT_MSG_DELOBJ => {
+        NFT_MSG_NEWOBJ | NFT_MSG_DELOBJ | NFT_MSG_DESTROYOBJ => {
             let (family, table, name) = in_table(2);
             ErrorObject::NftObject { family, table, name }
         }
-        NFT_MSG_NEWFLOWTABLE | NFT_MSG_DELFLOWTABLE => {
+        NFT_MSG_NEWFLOWTABLE | NFT_MSG_DELFLOWTABLE | NFT_MSG_DESTROYFLOWTABLE => {
             let (family, table, name) = in_table(2);
             ErrorObject::NftFlowtable { family, table, name }
         }
@@ -236,11 +243,15 @@ fn describe_operation(message: &[u8]) -> String {
     match (msg_type & 0xFF) as u8 {
         NFT_MSG_NEWTABLE => format!("{} table {family} {table}", verb("add")),
         NFT_MSG_DELTABLE => format!("delete table {family} {table}"),
+        NFT_MSG_DESTROYTABLE => format!("destroy table {family} {table}"),
         NFT_MSG_NEWCHAIN => named("chain", &verb("add"), 3),
         NFT_MSG_DELCHAIN => named("chain", "delete", 3),
-        NFT_MSG_NEWRULE | NFT_MSG_DELRULE => {
+        NFT_MSG_DESTROYCHAIN => named("chain", "destroy", 3),
+        NFT_MSG_NEWRULE | NFT_MSG_DELRULE | NFT_MSG_DESTROYRULE => {
             let verb = if msg_type & 0xFF == u16::from(NFT_MSG_DELRULE) {
                 "delete"
+            } else if msg_type & 0xFF == u16::from(NFT_MSG_DESTROYRULE) {
+                "destroy"
             } else if flags & NLM_F_REPLACE != 0 {
                 "replace"
             } else {
@@ -257,12 +268,16 @@ fn describe_operation(message: &[u8]) -> String {
         }
         NFT_MSG_NEWSET => named("set", &verb("add"), 2),
         NFT_MSG_DELSET => named("set", "delete", 2),
+        NFT_MSG_DESTROYSET => named("set", "destroy", 2),
         NFT_MSG_NEWSETELEM => named("set elements in", "add", 2),
         NFT_MSG_DELSETELEM => named("set elements in", "delete", 2),
+        NFT_MSG_DESTROYSETELEM => named("set elements in", "destroy", 2),
         NFT_MSG_NEWOBJ => named("object", &verb("add"), 2),
         NFT_MSG_DELOBJ => named("object", "delete", 2),
+        NFT_MSG_DESTROYOBJ => named("object", "destroy", 2),
         NFT_MSG_NEWFLOWTABLE => named("flowtable", &verb("add"), 2),
         NFT_MSG_DELFLOWTABLE => named("flowtable", "delete", 2),
+        NFT_MSG_DESTROYFLOWTABLE => named("flowtable", "destroy", 2),
         other => format!("message type {other} {family} {table}"),
     }
 }
@@ -379,6 +394,32 @@ mod tests {
             ]
         );
         assert_eq!(set_display(), "nftables set ip6 fw/blocked");
+    }
+
+    /// #989: a `destroy` is described and attributed like its `delete`.
+    /// It read "message type 27 inet fw" and named no object.
+    #[test]
+    fn a_destroy_is_described_like_its_delete() {
+        use crate::netlink::nftables::Family;
+        let tx = Transaction::new_for_test()
+            .destroy_table("fw", Family::Inet)
+            .destroy_chain("fw", "input", Family::Inet)
+            .destroy_set("fw", "blocked", Family::Inet);
+        let messages = tx.messages_for_test();
+        let said: Vec<String> = messages.iter().map(|m| describe_operation(m)).collect();
+        assert_eq!(
+            said,
+            ["destroy table inet fw", "destroy chain inet fw/input", "destroy set inet fw/blocked"]
+        );
+        let objects: Vec<_> = messages.iter().map(|m| object_of(m)).collect();
+        assert!(matches!(&objects[1], Some(ErrorObject::NftChain { name, .. }) if name == "input"));
+        assert!(matches!(&objects[2], Some(ErrorObject::NftSet { name, .. }) if name == "blocked"));
+        // And EBUSY means the same thing for one.
+        let mut failure =
+            NftBatchFailure::of_batch("destroy chain inet fw/input", libc::EBUSY, ParsedExtAck::default());
+        assert_eq!(failure.hint(), Some("something still uses it (a rule, a map element, a jump)"));
+        failure.operation = "add chain inet fw/input".into();
+        assert_eq!(failure.hint(), None);
     }
 
     fn set_display() -> String {

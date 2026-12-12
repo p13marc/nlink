@@ -465,8 +465,11 @@ impl DynsetOp {
 /// @flood { ip saddr limit rate over 10/second }` continues only for an
 /// address over its own rate (#703). They must be stateful — counter,
 /// limit, quota, connlimit — and the set dynamic. A set that declares its
-/// own element statements gives them to every element instead; then give
-/// the dynset none, or the same ones, which the kernel does not echo.
+/// own element statements gives them to every element the dynset adds
+/// when the dynset names none. A dynset may name its own as well, of the
+/// same kinds in the same order (anything else is `EOPNOTSUPP`): its
+/// elements get those, and the kernel reads them back with the rule, so a
+/// declared one converges and a changed value is applied (#987).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DynsetExpr {
@@ -741,8 +744,11 @@ impl From<LimitExpr> for Expr {
 /// A syslog `log` takes a [`level`](Self::level) and
 /// [`flags`](Self::flags); an `nflog` [`group`](Self::group) takes a
 /// [`snaplen`](Self::snaplen) and a
-/// [`queue_threshold`](Self::queue_threshold). The kernel refuses a `log`
-/// that mixes the two (#703).
+/// [`queue_threshold`](Self::queue_threshold). A `log` that mixes the two
+/// is refused when its rule is lowered, before anything is sent: a group
+/// with a level or flags, or a snaplen or a threshold with no group. Until
+/// 0.34 the half that did not fit was dropped and the rule installed
+/// without it, a forgotten `.group(..)` as a bare `log` to syslog (#988).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LogExpr {
@@ -804,6 +810,31 @@ impl LogExpr {
     pub fn queue_threshold(mut self, packets: u16) -> Self {
         self.queue_threshold = Some(packets);
         self
+    }
+
+    /// Why this `log` cannot be sent as written, if it cannot: options of
+    /// both kinds (#988). The encoder writes one kind's attributes, so the
+    /// other's would be dropped.
+    pub(crate) fn check(&self) -> std::result::Result<(), String> {
+        let syslog = match (self.level.is_some(), !self.flags.is_empty()) {
+            (true, true) => Some("level or flags"),
+            (true, false) => Some("level"),
+            (false, true) => Some("flags"),
+            (false, false) => None,
+        };
+        let nflog = match (self.snaplen.is_some(), self.queue_threshold.is_some()) {
+            (true, true) => Some("a snaplen and a queue threshold need"),
+            (true, false) => Some("a snaplen needs"),
+            (false, true) => Some("a queue threshold needs"),
+            (false, false) => None,
+        };
+        match (self.group, syslog, nflog) {
+            (Some(group), Some(syslog), _) => Err(format!(
+                "log: group {group} makes this an nflog log, which takes no {syslog}"
+            )),
+            (None, _, Some(nflog)) => Err(format!("log: {nflog} an nflog group (`LogExpr::group`)")),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -903,7 +934,10 @@ pub enum SocketKey {
     /// `socket wildcard`: the socket is bound to the wildcard address
     /// (1 byte).
     Wildcard = 2,
-    /// `socket cgroupv2 level N`: the socket's cgroup at a level.
+    /// `socket cgroupv2 level N`: the socket's cgroup at a level. Not
+    /// modelled: neither [`Expr::Socket`] nor a match carries the level
+    /// the kernel requires, so a rule with it is refused when it is
+    /// lowered, and one read back stays an unknown expression (#989).
     Cgroupv2 = 3,
 }
 
@@ -1046,12 +1080,40 @@ impl QueueExpr {
     }
 
     /// `queue num <first>-<last>`; an inverted range is taken as given.
+    ///
+    /// The kernel counts the queues in 16 bits, so a range holds 65535 of
+    /// them at most: `0-65534` or `1-65535`. All 65536, `range(0, 65535)`,
+    /// is refused when the rule is lowered. Its count used to wrap to 0:
+    /// a debug build panicked here, and a release build installed `queue
+    /// num 0` (#989).
     pub fn range(first: u16, last: u16) -> Self {
         Self {
             num: first.min(last),
-            total: first.abs_diff(last) + 1,
+            // 0 for the one range that does not fit, which `check` refuses.
+            total: first.abs_diff(last).checked_add(1).unwrap_or(0),
             ..Self::num(0)
         }
+    }
+
+    /// Whether the kernel can take this: at least one queue, and a last
+    /// one that is still a queue number (`nft_queue_init`: `EINVAL`,
+    /// `ERANGE`).
+    pub(crate) fn check(&self) -> std::result::Result<(), String> {
+        if self.sreg.is_some() {
+            return Ok(());
+        }
+        if self.total == 0 {
+            return Err("queue: a range holds 65535 queues at most (0-65534 or 1-65535): the \
+                        kernel counts them in 16 bits"
+                .to_string());
+        }
+        if u32::from(self.num) + u32::from(self.total) - 1 > u32::from(u16::MAX) {
+            return Err(format!(
+                "queue: {} queues from {} end past queue 65535",
+                self.total, self.num
+            ));
+        }
+        Ok(())
     }
 
     /// `queue to <register>`: the queue number from a register.
@@ -1106,9 +1168,14 @@ impl From<MasqExpr> for Expr {
     }
 }
 
-/// `redirect`, optionally to a port. The port is loaded into `R0` by an
-/// `Immediate` that [`Rule::redirect`](super::types::Rule::redirect) pushes
-/// ahead of this expression.
+/// `redirect`, optionally to a port.
+///
+/// The expression reads its port from `R0`. A rule loads it there: an
+/// `Immediate` goes ahead of this expression when the rule is lowered,
+/// unless the caller pushed one for `R0` just before it. Until 0.34 a
+/// `RedirExpr` given to [`Rule::expr`](super::types::Rule::expr) was sent
+/// with no load at all, and redirected to whatever the last match had left
+/// in the register (#983).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RedirExpr {
@@ -1473,18 +1540,15 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
         }
         Expr::NatRegs(nat) => write_nat_regs(builder, nat),
         Expr::Nat(nat) => {
-            // NAT needs to load address/port into registers first via Immediate,
-            // then reference those registers in the nat expression.
-            // The caller should prepend Immediate expressions to load values.
-            // Here we write the nat expression itself.
+            // The address and port are loaded into R0 and R1 by Immediates
+            // ahead of this expression: the rule's lowering writes them
+            // (`Lowering::raw_loads` for a raw `NatExpr`, #983). Here we
+            // write the nat expression itself.
             builder.append_attr_str(NFTA_EXPR_NAME, "nat");
             let data = builder.nest_start(NFTA_EXPR_DATA | 0x8000);
             builder.append_attr_u32_be(NFTA_NAT_TYPE, nat.nat_type as u32);
-            debug_assert!(
-                matches!(nat.family, Family::Ip | Family::Ip6),
-                "NAT family must be Ip or Ip6, got {:?} (Inet is not valid for NAT expressions)",
-                nat.family
-            );
+            // ip or ip6: the rule's lowering refuses another family
+            // (`Lowering::raw_check`, #989).
             builder.append_attr_u32_be(NFTA_NAT_FAMILY, nat.family as u32);
             // Emit MAX (= MIN for a single-value NAT) and the derived
             // flags explicitly: the kernel fills them in and echoes them
@@ -1512,8 +1576,8 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
             builder.append_attr_str(NFTA_EXPR_NAME, "redir");
             if port.is_some() {
                 // The port value itself is loaded into R0 by an Immediate that
-                // `Rule::redirect` pushes ahead of this expression — same shape
-                // as the Nat arm above. All we do here is point at that
+                // the rule's lowering writes ahead of this expression — same
+                // shape as the Nat arm above. All we do here is point at that
                 // register.
                 //
                 // This used to emit NFTA_NAT_REG_PROTO_MIN (= 5), an attribute

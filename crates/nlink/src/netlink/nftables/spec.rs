@@ -1054,9 +1054,77 @@ impl Lowering {
                 Ok(())
             }
             Item::Expr(e) => {
+                Self::raw_check(e)?;
+                self.raw_loads(e);
                 self.out.push(e.clone());
                 Ok(())
             }
+        }
+    }
+
+    /// What a raw expression cannot be sent with: the encoder would write
+    /// something other than what the expression says.
+    fn raw_check(expr: &Expr) -> std::result::Result<(), String> {
+        match expr {
+            Expr::Log(log) => log.check(),
+            Expr::Queue(queue) => queue.check(),
+            // The kernel takes ip or ip6 here and nothing else
+            // (`EAFNOSUPPORT`). The encoder asserted it, so a debug build
+            // panicked in `add_rule` and in a diff (#989).
+            Expr::Nat(nat) if !matches!(nat.family, Family::Ip | Family::Ip6) => Err(format!(
+                "nat: the family of a NAT expression is ip or ip6, the addresses it rewrites, \
+                 not {}",
+                nat.family
+            )),
+            // `nft_socket_init` refuses the key without a level (`EINVAL`),
+            // and `Expr::Socket` carries none (#989).
+            Expr::Socket {
+                key: SocketKey::Cgroupv2,
+                ..
+            } => Err("socket: cgroupv2 is not modelled by Expr::Socket: the kernel needs the \
+                      cgroup's level with it (NFTA_SOCKET_LEVEL)"
+                .to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The immediates a raw `redir` or `nat` expression's own values need
+    /// (#983). The expression names a register and carries the value
+    /// beside it, for the encoder's benefit only: pushed with
+    /// [`Rule::expr`](super::Rule::expr) and nothing ahead of it, it
+    /// redirected to whatever the rule's last match had left in the
+    /// register. A register the caller loaded just ahead is left alone.
+    fn raw_loads(&mut self, expr: &Expr) {
+        let loaded = |out: &[Expr], reg: Register| {
+            out.iter()
+                .rev()
+                .take_while(|e| matches!(e, Expr::Immediate { .. }))
+                .any(|e| matches!(e, Expr::Immediate { dreg, .. } if *dreg == reg))
+        };
+        // `redir` reads its port from the first register; `nat` reads its
+        // address there and its port from the second.
+        let port_bytes = |p: u16| p.to_be_bytes().to_vec();
+        let (first, second) = match expr {
+            Expr::Redirect(RedirExpr { port }) => (port.map(port_bytes), None),
+            Expr::Nat(nat) => {
+                let addr = match nat.addr {
+                    NatAddr::V4(a) => Some(a.octets().to_vec()),
+                    _ => None,
+                };
+                (addr, nat.port.map(port_bytes))
+            }
+            _ => return,
+        };
+        let had = (loaded(&self.out, Register::R0), loaded(&self.out, Register::R1));
+        if let Some(data) = first
+            && !had.0
+        {
+            self.immediate(Register::R0, data);
+        }
+        if let Some(data) = second
+            && !had.1
+        {
+            self.immediate(Register::R1, data);
         }
     }
 
@@ -1367,7 +1435,10 @@ impl Lowering {
             Stmt::Counter => self.out.push(Expr::Counter),
             Stmt::Limit(limit) => self.out.push(limit.clone().into()),
             Stmt::Quota(quota) => self.out.push(quota.clone().into()),
-            Stmt::Log(log) => self.out.push(log.clone().into()),
+            Stmt::Log(log) => {
+                log.check()?;
+                self.out.push(log.clone().into());
+            }
             Stmt::Objref { object_type, name } => self.out.push(
                 ObjrefExpr::Named {
                     object_type: *object_type,
@@ -1583,7 +1654,10 @@ impl Lowering {
             Stmt::FlowOffload(flowtable) => self.out.push(Expr::FlowOffload {
                 flowtable: flowtable.clone(),
             }),
-            Stmt::Queue(queue) => self.out.push(Expr::Queue(queue.clone())),
+            Stmt::Queue(queue) => {
+                queue.check()?;
+                self.out.push(Expr::Queue(queue.clone()));
+            }
             Stmt::Synproxy(synproxy) => self.out.push(Expr::Synproxy(synproxy.clone())),
         }
         Ok(())
@@ -1893,6 +1967,43 @@ mod tests {
         RuleSpec::new().then(item).lower_items().unwrap_err()
     }
 
+    /// #989: what the kernel can never take does not reach it, and does
+    /// not panic on the way: a queue range of all 65536 queues, a NAT
+    /// expression for a family without addresses, `socket cgroupv2`
+    /// without the level it needs.
+    #[test]
+    fn what_the_kernel_cannot_take_is_refused() {
+        use super::super::types::{NatExpr, Register};
+        let every_queue = QueueExpr::range(0, 65535);
+        let said = "queue: a range holds 65535 queues at most (0-65534 or 1-65535): the kernel \
+                    counts them in 16 bits";
+        assert_eq!(refused(Stmt::Queue(every_queue.clone())), said);
+        assert_eq!(refused(Expr::Queue(every_queue)), said);
+        let mut past = QueueExpr::num(65535);
+        past.total = 2;
+        assert_eq!(refused(Expr::Queue(past)), "queue: 2 queues from 65535 end past queue 65535");
+        for fits in [QueueExpr::range(0, 65534), QueueExpr::range(65535, 1), QueueExpr::num(65535)] {
+            assert_eq!((fits.total > 0, fits.check()), (true, Ok(())), "{fits:?}");
+        }
+        assert_eq!(QueueExpr::range(65535, 1).total, 65535);
+        assert_eq!(QueueExpr::register(Register::R1).check(), Ok(()));
+
+        assert_eq!(
+            refused(Expr::Nat(NatExpr::snat(Family::Inet))),
+            "nat: the family of a NAT expression is ip or ip6, the addresses it rewrites, not inet"
+        );
+        for family in [Family::Ip, Family::Ip6] {
+            let lowered = RuleSpec::new().then(Expr::Nat(NatExpr::snat(family))).lower_items();
+            assert!(lowered.is_ok(), "{family}: {lowered:?}");
+        }
+
+        let cgroup = Expr::Socket {
+            dreg: Register::R1,
+            key: SocketKey::Cgroupv2,
+        };
+        assert!(refused(cgroup).starts_with("socket: cgroupv2 is not modelled"));
+    }
+
     /// A value the field cannot hold, an operator its value does not take,
     /// a statement with nothing to act on: each says what is wrong, before
     /// anything is sent.
@@ -2058,6 +2169,84 @@ mod tests {
                 },
                 gt(&[1, 2]),
             ]
+        );
+    }
+
+    /// #988: a `log` with options of both kinds is refused, as a statement
+    /// and as a raw expression; each kind with its own options lowers.
+    #[test]
+    fn a_log_of_both_kinds_is_refused() {
+        use super::super::expr::{LogFlags, LogLevel};
+        let group = LogExpr::new().group(2);
+        for (log, why) in [
+            (
+                group.clone().level(LogLevel::Info),
+                "log: group 2 makes this an nflog log, which takes no level",
+            ),
+            (
+                group.clone().level(LogLevel::Info).flags(LogFlags::SKUID),
+                "log: group 2 makes this an nflog log, which takes no level or flags",
+            ),
+            (
+                LogExpr::new().snaplen(64),
+                "log: a snaplen needs an nflog group (`LogExpr::group`)",
+            ),
+            (
+                LogExpr::new().snaplen(64).queue_threshold(10),
+                "log: a snaplen and a queue threshold need an nflog group (`LogExpr::group`)",
+            ),
+        ] {
+            assert_eq!(refused(Stmt::Log(log.clone())), why);
+            assert_eq!(refused(Expr::Log(log)), why);
+        }
+        for log in [
+            LogExpr::new(),
+            LogExpr::new().prefix("p").level(LogLevel::Debug).flags(LogFlags::SKUID),
+            group.clone().snaplen(64).queue_threshold(10),
+            group.prefix("p"),
+        ] {
+            assert_eq!(
+                RuleSpec::new().then(Stmt::Log(log.clone())).lower_items().unwrap(),
+                [Expr::Log(log)]
+            );
+        }
+    }
+
+    /// #983: a raw redirect or NAT expression gets the loads its values
+    /// need, and a caller's own loads just ahead of it are kept.
+    #[test]
+    fn a_raw_redirect_or_nat_loads_what_it_carries() {
+        let imm = |dreg, data: &[u8]| Expr::Immediate {
+            dreg,
+            data: data.to_vec(),
+        };
+        let redir = Expr::Redirect(RedirExpr::new().port(3128));
+        assert_eq!(
+            RuleSpec::new().then(redir.clone()).lower_items().unwrap(),
+            [imm(Register::R0, &3128u16.to_be_bytes()), redir.clone()]
+        );
+        // The typed statement and the raw expression lower alike.
+        assert_eq!(
+            RuleSpec::new().then(redir.clone()).lower_items().unwrap(),
+            RuleSpec::new().then(Stmt::Redirect(Some(3128))).lower_items().unwrap()
+        );
+        let portless = Expr::Redirect(RedirExpr::new());
+        assert_eq!(RuleSpec::new().then(portless.clone()).lower_items().unwrap(), [portless]);
+
+        let dnat = Expr::Nat(NatExpr::dnat(Family::Ip).addr(Ipv4Addr::new(10, 0, 0, 9)).port(8080));
+        assert_eq!(
+            RuleSpec::new().then(dnat.clone()).lower_items().unwrap(),
+            [
+                imm(Register::R0, &[10, 0, 0, 9]),
+                imm(Register::R1, &8080u16.to_be_bytes()),
+                dnat.clone()
+            ]
+        );
+        // The caller loaded the address; only the port is added.
+        let own = imm(Register::R0, &[10, 0, 0, 7]);
+        assert_eq!(
+            RuleSpec::new().then(own.clone()).then(dnat.clone()).lower_items().unwrap(),
+            [own, imm(Register::R1, &8080u16.to_be_bytes()), dnat]
         );
     }
 

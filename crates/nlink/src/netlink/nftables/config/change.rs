@@ -15,8 +15,8 @@ use std::time::Duration;
 use super::super::expr::ElementStatement;
 use super::super::object::{ObjectConfig, ObjectInfo, ObjectType};
 use super::super::types::{
-    ChainInfo, ChainKind, Family, Flowtable, RuleInfo, SetDataType, SetElement, SetFlags, SetInfo,
-    SetKeyType, SetPolicy, Table,
+    ChainInfo, ChainKind, Family, Flowtable, RuleInfo, SetDataType, SetElement, SetElementData,
+    SetFlags, SetInfo, SetKeyType, SetPolicy, Table, Verdict,
 };
 use super::super::RuleSpec;
 use super::diff::{RuleHandle, RulePlacement};
@@ -421,9 +421,9 @@ pub enum Blocked {
         /// The rules it would delete.
         rules: Vec<NftRule>,
     },
-    /// A set, object or flowtable to recreate that a rule nlink did not
-    /// write uses: the kernel would refuse to delete it (`EBUSY`) and fail
-    /// the whole batch. Refuses.
+    /// A set, object, flowtable or chain to recreate that a rule nlink
+    /// did not write uses — for a chain, jumps to (#985): the kernel would
+    /// refuse to delete it (`EBUSY`) and fail the whole batch. Refuses.
     Bound {
         /// What is recreated.
         item: NftItem,
@@ -889,6 +889,11 @@ pub(crate) fn lines(
                 }
                 Change::Update { from, to } | Change::Recreate { from, to, .. } => {
                     let why = match parent {
+                        Some(NftChange::Chain(chain))
+                            if chain.to().is_some_and(|c| c.name != to.chain) =>
+                        {
+                            "the chain it jumps to is recreated"
+                        }
                         Some(NftChange::Chain(_)) => "its chain is recreated",
                         Some(NftChange::Set(_)) => "its set is recreated",
                         Some(NftChange::Object(_)) => "its object is recreated",
@@ -1302,7 +1307,7 @@ struct Builder<'a> {
 
 type Key<'a> = (Family, &'a str, &'a str);
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
     fn table(&self, s: &super::RulesetSnapshot, family: Family, name: &str) -> Option<NftTable> {
         s.tables
             .iter()
@@ -1441,20 +1446,37 @@ impl Builder<'_> {
                 chains.push(NftChange::Chain(Change::Remove(from)));
             }
         }
-        // Rules a recreate moves are in its cascade.
+        // Rules a recreate moves are in its cascade: the chain's own, and
+        // those in other chains that jump to it, with the map elements
+        // that do (#985).
         let mut moves: Vec<&super::RuleMove> = d.rules_to_move.iter().collect();
+        let mut forced_taken: Vec<&(NftItem, String, SetElement)> = Vec::new();
         for recreate in &d.chains_to_recreate {
             let key = (
                 recreate.family,
                 recreate.table.as_str(),
                 recreate.chain.name(),
             );
-            let cascade = self.take_moves(&mut moves, |m| {
-                m.reason == super::MoveReason::ChainRecreated
-                    && m.family == recreate.family
+            let mut cascade = self.take_moves(&mut moves, |m| {
+                m.family == recreate.family
                     && m.table == recreate.table
-                    && m.chain == recreate.chain.name()
+                    && match m.reason {
+                        super::MoveReason::ChainRecreated => m.chain == recreate.chain.name(),
+                        super::MoveReason::BoundToRecreatedChain => self.moved_references(m, |r| {
+                            super::diff::references_chain(r, recreate.chain.name())
+                        }),
+                        _ => false,
+                    }
             });
+            let (held, elements) = self.held_elements(recreate.family, &recreate.table, |e| {
+                matches!(
+                    e.data(),
+                    Some(SetElementData::Verdict(Verdict::JumpTo(c) | Verdict::GotoTo(c)))
+                        if c.as_str() == recreate.chain.name()
+                )
+            });
+            cascade.extend(elements);
+            forced_taken.extend(held);
             if let (Some(from), Some(to)) =
                 (self.chain(self.current, key), self.chain(self.echo, key))
             {
@@ -1533,7 +1555,6 @@ impl Builder<'_> {
 
         // Objects, and the object-map elements that hold a recreated one.
         let mut objects = Vec::new();
-        let mut forced_taken: Vec<&(NftItem, String, SetElement)> = Vec::new();
         for (table, family, object) in &d.objects_to_add {
             let ty = object.config().object_type();
             let key = (*family, table.as_str(), object.name());
@@ -1553,50 +1574,10 @@ impl Builder<'_> {
                             })
                     });
                     // The elements that hold it, out and back.
-                    let held: Vec<&(NftItem, String, SetElement)> = d
-                        .provenance
-                        .forced
-                        .iter()
-                        .filter(|(set, name, _)| {
-                            name == object.name() && matches!(set, NftItem::Set { table: t, family: f, .. } if t == table && f == family)
-                        })
-                        .collect();
-                    let mut by_set: Vec<(String, Vec<SetElement>)> = Vec::new();
-                    for (set, _, element) in &held {
-                        let NftItem::Set { name, .. } = set else { continue };
-                        match by_set.iter_mut().find(|(n, _)| n == name) {
-                            Some((_, elements)) => elements.push(element.clone()),
-                            None => by_set.push((name.clone(), vec![element.clone()])),
-                        }
-                    }
-                    for (set, elements) in by_set {
-                        let added: Vec<SetElement> = d
-                            .set_elements_to_add
-                            .iter()
-                            .filter(|c| {
-                                c.set.family == *family
-                                    && c.set.table == *table
-                                    && c.set.name == set
-                            })
-                            .flat_map(|c| c.elements.iter())
-                            .filter(|e| elements.iter().any(|h| h.identity() == e.identity()))
-                            .cloned()
-                            .collect();
-                        cascade.push(NftChange::Elements(Change::Remove(NftElements {
-                            family: *family,
-                            table: table.clone(),
-                            set: set.clone(),
-                            elements: elements.clone(),
-                        })));
-                        if !added.is_empty() {
-                            cascade.push(NftChange::Elements(Change::Add(NftElements {
-                                family: *family,
-                                table: table.clone(),
-                                set,
-                                elements: added,
-                            })));
-                        }
-                    }
+                    let (held, elements) = self.held_elements(*family, table, |e| {
+                        matches!(e.data(), Some(SetElementData::Object(name)) if name == object.name())
+                    });
+                    cascade.extend(elements);
                     forced_taken.extend(held);
                     objects.push(NftChange::Object(Change::Recreate {
                         from,
@@ -1843,6 +1824,62 @@ impl Builder<'_> {
     fn moved_references(&self, m: &super::RuleMove, pred: impl Fn(&RuleInfo) -> bool) -> bool {
         self.kernel_rule(m.family, &m.table, m.from)
             .is_some_and(pred)
+    }
+
+    /// The map elements of `table` the plan takes out and puts back
+    /// because of what they hold, where `holds` says they hold it: the
+    /// plan's records of them, and the changes for a recreate's cascade, a
+    /// removal per set and the addition that puts them back.
+    fn held_elements(
+        &self,
+        family: Family,
+        table: &str,
+        holds: impl Fn(&SetElement) -> bool,
+    ) -> (Vec<&'a (NftItem, String, SetElement)>, Vec<NftChange>) {
+        let d = self.diff;
+        let held: Vec<&(NftItem, String, SetElement)> = d
+            .provenance
+            .forced
+            .iter()
+            .filter(|(set, _, element)| {
+                holds(element)
+                    && matches!(set, NftItem::Set { table: t, family: f, .. } if t == table && *f == family)
+            })
+            .collect();
+        let mut by_set: Vec<(String, Vec<SetElement>)> = Vec::new();
+        for (set, _, element) in &held {
+            let NftItem::Set { name, .. } = set else { continue };
+            match by_set.iter_mut().find(|(n, _)| n == name) {
+                Some((_, elements)) => elements.push(element.clone()),
+                None => by_set.push((name.clone(), vec![element.clone()])),
+            }
+        }
+        let mut changes = Vec::new();
+        for (set, elements) in by_set {
+            let added: Vec<SetElement> = d
+                .set_elements_to_add
+                .iter()
+                .filter(|c| c.set.family == family && c.set.table == table && c.set.name == set)
+                .flat_map(|c| c.elements.iter())
+                .filter(|e| elements.iter().any(|h| h.identity() == e.identity()))
+                .cloned()
+                .collect();
+            changes.push(NftChange::Elements(Change::Remove(NftElements {
+                family,
+                table: table.to_string(),
+                set: set.clone(),
+                elements,
+            })));
+            if !added.is_empty() {
+                changes.push(NftChange::Elements(Change::Add(NftElements {
+                    family,
+                    table: table.to_string(),
+                    set,
+                    elements: added,
+                })));
+            }
+        }
+        (held, changes)
     }
 
     /// The moves `pred` takes, as rule updates, out of `moves`.

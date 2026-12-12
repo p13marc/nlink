@@ -71,6 +71,16 @@ use crate::{Connection, Result};
 /// Walk the full ruleset on a freshly-opened connection,
 /// returning everything as `NewX(...)` events.
 ///
+/// A set's elements come as the kernel dumps them, which is how a live
+/// `NewSetElements` or `DelSetElements` carries them: an interval set's
+/// range is a start element and an end-plus-one flagged
+/// [`is_interval_end`](super::SetElement::is_interval_end), and every key
+/// is in network order. Until 0.34 they were paired into ranges, with
+/// mark keys in host order, as
+/// [`list_set_elements`](Connection::list_set_elements) returns them, so a
+/// mirror could not match a snapshot's elements against the events after
+/// it (#989).
+///
 /// The walk order is: tables → chains → flowtables → named objects →
 /// sets → set elements → rules, per table — what a rule or a map element
 /// names comes before it. Named objects and set elements were missing:
@@ -84,6 +94,13 @@ use crate::{Connection, Result};
 /// [`Error::dump_interrupted()`](crate::Error::dump_interrupted()), which the
 /// resync wrapper retries.
 ///
+/// A walk that fails because something it listed a moment earlier is gone
+/// (`ENOENT` for a table's sets, or a set's elements) is such a commit in
+/// between, and is taken again like any other. It used to be returned,
+/// which ended a resync stream whenever a table or an anonymous set was
+/// deleted during the walk (#982). "Not found" with the generation
+/// unmoved is still an error.
+///
 /// Used internally by the resync wrapper; exposed here so
 /// callers building bespoke ENOBUFS handling can reuse it.
 #[nlink_macros::send_futures]
@@ -91,9 +108,15 @@ pub async fn nftables_snapshot(conn: &Connection<Nftables>) -> Result<Vec<Nftabl
     const ATTEMPTS: usize = 5;
     for _ in 0..ATTEMPTS {
         let before = conn.generation().await?;
-        let out = walk_ruleset(conn).await?;
-        if conn.generation().await? == before {
-            return Ok(out);
+        let walked = walk_ruleset(conn).await;
+        let moved = conn.generation().await? != before;
+        match walked {
+            Ok(out) if !moved => return Ok(out),
+            // A snapshot of two rulesets, or a walk that asked the second
+            // for something only the first had.
+            Ok(_) => {}
+            Err(e) if moved && e.is_not_found() => {}
+            Err(e) => return Err(e),
         }
     }
     Err(crate::Error::dump_interrupted())
@@ -122,7 +145,8 @@ async fn walk_ruleset(conn: &Connection<Nftables>) -> Result<Vec<NftablesEvent>>
             out.push(NftablesEvent::NewObject(o));
         }
         for s in conn.list_sets_in(&t.name, t.family).await? {
-            let elements = conn.list_set_elements(&t.name, &s.name, t.family).await?;
+            // As a live event carries them, not paired into ranges (#989).
+            let elements = conn.list_set_elements_wire(&t.name, &s.name, t.family).await?;
             let set_name = s.name.clone();
             out.push(NftablesEvent::NewSet(s));
             if !elements.is_empty() {

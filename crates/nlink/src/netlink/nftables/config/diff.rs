@@ -303,6 +303,9 @@ pub(crate) enum MoveReason {
     /// It offloads to a flowtable this diff deletes and recreates (its
     /// priority or hardware offload changed); same `EBUSY` (#479).
     BoundToRecreatedFlowtable,
+    /// It jumps or goes to a chain this diff deletes and recreates; same
+    /// `EBUSY` (#985).
+    BoundToRecreatedChain,
     /// It is installed out of declared order.
     Reorder,
     /// Its chain is deleted and created again, because what changed — the
@@ -638,6 +641,17 @@ pub struct NftablesDiff {
     /// still there, and is otherwise refused with `ERESTART`
     /// ([`Error::is_restart`](crate::Error::is_restart)) (#482).
     pub generation: Option<u32>,
+    /// Sets among [`Self::sets_to_delete`] to empty before anything is
+    /// deleted, `(table, family, name)`: a verdict map nobody declared
+    /// whose elements may jump to a chain this diff recreates, or an
+    /// object map whose elements may name an object it recreates. Its own
+    /// delete comes last, after the rules that use it, and the chain's
+    /// `DELCHAIN` or the object's `DELOBJ` before that would be `EBUSY`
+    /// (#985, #989). Not a change of its own: the set goes, and its
+    /// elements with it.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub(crate) sets_to_empty_first: Vec<(String, Family, String)>,
     /// What the planner records for the typed changes and keeps nowhere
     /// else (#708).
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -651,8 +665,9 @@ pub struct NftablesDiff {
 pub(crate) struct Provenance {
     /// Sets, objects and flowtables deleted and created again, and why.
     pub(crate) recreated: Vec<(NftItem, String)>,
-    /// Object-map elements taken out and put back only because the object
-    /// they hold is recreated: the set, the object's name, the element.
+    /// Map elements taken out and put back only because what they hold is
+    /// recreated: the set, the name of the object an object map's element
+    /// names or of the chain a verdict map's jumps to (#985), the element.
     pub(crate) forced: Vec<(NftItem, String, SetElement)>,
 }
 
@@ -838,12 +853,12 @@ fn chain_change(declared: &DeclaredChain, current: &ChainInfo, comments: bool) -
             why.push(format!("type {have} -> {}", t.as_str()));
         }
         if let Some(p) = declared.priority()
-            && current.priority != Some(p.to_i32())
+            && current.priority != Some(p.number(current.family))
         {
             let have = current
                 .priority
                 .map_or("none".to_string(), |p| p.to_string());
-            why.push(format!("priority {have} -> {}", p.to_i32()));
+            why.push(format!("priority {have} -> {}", p.number(current.family)));
         }
         // A chain bound to several devices dumps `NFTA_HOOK_DEVS` without
         // `NFTA_HOOK_DEV`. An update only adds devices, so a different set
@@ -1204,6 +1219,27 @@ fn keep_what_staying_rules_use(
             }
         }
     }
+    // A recreated chain a staying rule jumps to: the rules nlink wrote
+    // were moved out of its way, so this one is somebody else's (#985).
+    for r in diff
+        .chains_to_recreate
+        .iter()
+        .filter(|r| here(&r.table, r.family))
+    {
+        let rules = users(&staying, &|rule| {
+            rule.chain != r.chain.name() && references_chain(rule, r.chain.name())
+        });
+        if !rules.is_empty() {
+            bound.push(Blocked::Bound {
+                item: NftItem::Chain {
+                    table: r.table.clone(),
+                    family: r.family,
+                    name: r.chain.name().to_string(),
+                },
+                rules,
+            });
+        }
+    }
     for (f, t, name) in diff
         .flowtables_to_delete
         .iter()
@@ -1313,18 +1349,30 @@ fn element_changes(
     use super::super::interval;
     let ensure = declared.element_mode() == SetElementMode::Ensure;
     if declared.merges_ranges() {
+        // The catch-all element is no range: it is compared as in any
+        // other set, by what it is and what it maps to (#981). Before,
+        // one the kernel held read as a range from an empty key, and an
+        // exact apply failed on the delete it could not write.
+        let star = |elements: &[SetElement]| elements.iter().find(|e| e.is_catchall()).cloned();
+        let (wanted_star, held_star) = (star(declared.elements()), star(current));
+        let same_star = wanted_star.as_ref().map(SetElement::data) == held_star.as_ref().map(SetElement::data);
+        let add_star = wanted_star.filter(|_| !same_star);
+        let remove_star = held_star.filter(|_| !same_star && (!ensure || add_star.is_some()));
         // Ranges compare as numbers: a host-order key in network order, and
         // back for the writer (#703).
         let swap = declared.key_type().is_host_order();
         let to_wire = |e: &SetElement| if swap { e.host_to_wire() } else { e.clone() };
         let to_host = |e: SetElement| if swap { e.wire_to_host() } else { e };
-        let current: Vec<SetElement> = current.iter().map(to_wire).collect();
+        let ranges = |elements: &[SetElement]| -> Vec<SetElement> {
+            elements.iter().filter(|e| !e.is_catchall()).map(to_wire).collect()
+        };
+        let current = ranges(current);
         // The declared elements, merged, with their timeouts (#483).
-        let wanted_elements: Vec<SetElement> = declared.wire_elements().iter().map(to_wire).collect();
+        let wanted_elements = ranges(&declared.wire_elements());
         let wanted: Vec<interval::Range> = wanted_elements.iter().map(interval::range_of).collect();
         let held: Vec<interval::Range> = current.iter().map(interval::range_of).collect();
         if interval::canonicalize(held.clone()) == interval::canonicalize(wanted.clone()) {
-            return (Vec::new(), Vec::new());
+            return (add_star.into_iter().collect(), remove_star.into_iter().collect());
         }
         let to_add: Vec<SetElement> = if ensure {
             // Ensure keeps what the kernel holds, so a declared range that
@@ -1362,8 +1410,8 @@ fn element_changes(
                 .collect()
         };
         return (
-            to_add.into_iter().map(to_host).collect(),
-            to_remove.into_iter().map(to_host).collect(),
+            to_add.into_iter().map(to_host).chain(add_star).collect(),
+            to_remove.into_iter().map(to_host).chain(remove_star).collect(),
         );
     }
     // A map element whose data changed is removed and added again; the
@@ -2031,6 +2079,52 @@ impl NftablesConfig {
             let current_set_names: HashSet<&str> =
                 current_sets.iter().map(|s| s.name.as_str()).collect();
 
+            // Which chain recreates stand. A recreated chain loses every
+            // rule: the declared ones go back in declared order; one nlink
+            // did not write cannot, so it refuses the recreate, unless the
+            // chain is exclusive (#478). Settled here, before the sets and
+            // the rules, because what jumps to a chain that is recreated
+            // has to let go of it first (#985).
+            let current_rules =
+                super::rules::rekey_derived(snapshot.rules_in(declared.name(), declared.family()));
+            let mut refused_recreates: HashSet<String> = HashSet::new();
+            for recreate in diff
+                .chains_to_recreate
+                .iter()
+                .filter(|r| r.table == declared.name() && r.family == declared.family())
+            {
+                let exclusive = declared
+                    .chains()
+                    .iter()
+                    .any(|c| c.name() == recreate.chain.name() && c.exclusive());
+                let foreign: Vec<NftRule> = current_rules
+                    .iter()
+                    .filter(|kr| kr.chain == recreate.chain.name() && kr.key.is_none() && !exclusive)
+                    .map(NftRule::from_kernel)
+                    .collect();
+                if !foreign.is_empty() {
+                    refused_recreates.insert(recreate.chain.name().to_string());
+                    diff.blocked.push(Blocked::ChainRecreate {
+                        family: recreate.family,
+                        table: recreate.table.clone(),
+                        chain: recreate.chain.name().to_string(),
+                        reason: recreate.reason.clone(),
+                        rules: foreign,
+                    });
+                }
+            }
+            diff.chains_to_recreate.retain(|r| {
+                !(r.table == declared.name()
+                    && r.family == declared.family()
+                    && refused_recreates.contains(r.chain.name()))
+            });
+            let recreated_chains: HashSet<String> = diff
+                .chains_to_recreate
+                .iter()
+                .filter(|r| r.table == declared.name() && r.family == declared.family())
+                .map(|r| r.chain.name().to_string())
+                .collect();
+
             // Sets this diff deletes and recreates (key type / flags drift).
             let mut recreated: HashSet<&str> = HashSet::new();
             for s in declared.sets() {
@@ -2084,20 +2178,36 @@ impl NftablesConfig {
                 // An object map whose elements name an object this diff
                 // recreates: the elements hold the object, and its DELOBJ is
                 // EBUSY until they let go (#483).
-                let holds_recreated = |e: &SetElement| match e.data() {
-                    Some(super::super::types::SetElementData::Object(name)) => {
-                        recreated_objects.iter().any(|(n, _)| n == name)
+                // The same for a verdict map whose elements jump to a
+                // chain this diff recreates (#985).
+                let holds_recreated = |e: &SetElement| -> Option<String> {
+                    use super::super::types::SetElementData;
+                    match e.data() {
+                        Some(SetElementData::Object(name)) => recreated_objects
+                            .iter()
+                            .any(|(n, _)| n == name)
+                            .then(|| name.clone()),
+                        Some(SetElementData::Verdict(Verdict::JumpTo(chain) | Verdict::GotoTo(chain))) => {
+                            recreated_chains
+                                .contains(chain.as_str())
+                                .then(|| chain.as_str().to_string())
+                        }
+                        _ => None,
                     }
-                    _ => false,
                 };
                 let object_map = matches!(
                     s.data_type(),
                     Some(super::super::types::SetDataType::Object(_))
                 );
+                let verdict_map = matches!(
+                    s.data_type(),
+                    Some(super::super::types::SetDataType::Verdict)
+                );
                 if current_set_names.contains(s.name())
                     && s.element_mode() == SetElementMode::Ensure
                     && s.elements().is_empty()
                     && !(object_map && !recreated_objects.is_empty())
+                    && !(verdict_map && !recreated_chains.is_empty())
                 {
                     // Nothing declared and nothing to remove: no need to
                     // read what the packet path has put there.
@@ -2141,26 +2251,27 @@ impl NftablesConfig {
                         }
                         continue;
                     }
-                    // Elements that hold a recreated object let go of it
-                    // first and come back after it.
-                    for held in current_elems.iter().filter(|e| holds_recreated(e)) {
-                        if let Some(super::super::types::SetElementData::Object(object)) =
-                            held.data()
-                        {
-                            diff.provenance.forced.push((
-                                NftItem::Set {
-                                    table: declared.name().to_string(),
-                                    family: declared.family(),
-                                    name: s.name().to_string(),
-                                },
-                                object.clone(),
-                                held.clone(),
-                            ));
-                        }
+                    // Elements that hold a recreated object or chain let go
+                    // of it first and come back after it.
+                    for held in &current_elems {
+                        let Some(holds) = holds_recreated(held) else { continue };
+                        diff.provenance.forced.push((
+                            NftItem::Set {
+                                table: declared.name().to_string(),
+                                family: declared.family(),
+                                name: s.name().to_string(),
+                            },
+                            holds,
+                            held.clone(),
+                        ));
                         let same = |e: &SetElement| e.identity() == held.identity();
-                        if !to_remove.iter().any(same) {
-                            to_remove.push(held.clone());
+                        // One the diff removes anyway stays out: put back,
+                        // an element nobody declares any more was removed
+                        // and added on every apply.
+                        if to_remove.iter().any(same) {
+                            continue;
                         }
+                        to_remove.push(held.clone());
                         if !to_add.iter().any(same) {
                             let declared_one = s.elements().iter().find(|e| same(e));
                             to_add.push(declared_one.unwrap_or(held).clone());
@@ -2206,6 +2317,21 @@ impl NftablesConfig {
                         declared.family(),
                         s.name.clone(),
                     ));
+                    // Its elements may jump to a chain this diff recreates,
+                    // or name an object it recreates, and the set is
+                    // deleted only after the rules that use it: emptied
+                    // first, it lets go of them (#985, #989). A constant
+                    // set bound to a rule cannot be emptied.
+                    let holds_chains = s.data_type == Some(super::super::NFT_DATA_VERDICT)
+                        && !recreated_chains.is_empty();
+                    let holds_objects = s.object_type.is_some() && !recreated_objects.is_empty();
+                    if (holds_chains || holds_objects) && !s.flags.contains(SetFlags::CONSTANT) {
+                        diff.sets_to_empty_first.push((
+                            declared.name().to_string(),
+                            declared.family(),
+                            s.name.clone(),
+                        ));
+                    }
                 }
             }
 
@@ -2215,8 +2341,6 @@ impl NftablesConfig {
             // moving as few rules as possible (`plan_chain`). After the
             // sets, because a rule bound to a set this diff recreates has
             // to move out of its way: DELSET on a bound set is EBUSY.
-            let current_rules =
-                super::rules::rekey_derived(snapshot.rules_in(declared.name(), declared.family()));
             let effective = super::rules::effective_rules(declared.rules());
             let mut chain_names: Vec<&str> =
                 declared.chains().iter().map(|c| c.name()).collect();
@@ -2239,40 +2363,14 @@ impl NftablesConfig {
                     .filter(|r| r.chain() == chain_name)
                     .collect();
 
+                // A chain whose recreate was refused above keeps its rules
+                // as they are.
+                if refused_recreates.contains(chain_name) {
+                    continue;
+                }
                 // A recreated chain loses every rule. The declared ones go
-                // back in declared order; one nlink did not write cannot, so
-                // it refuses the recreate, unless the chain is exclusive
-                // (#478).
-                if let Some(recreate) = diff.chains_to_recreate.iter_mut().find(|r| {
-                    r.table == declared.name()
-                        && r.family == declared.family()
-                        && r.chain.name() == chain_name
-                }) {
-                    let foreign: Vec<NftRule> = kernel_rules
-                        .iter()
-                        .filter(|kr| kr.key.is_none() && !exclusive)
-                        .map(|kr| NftRule::from_kernel(kr))
-                        .collect();
-                    if !foreign.is_empty() {
-                        let (reason, family, table) = (
-                            recreate.reason.clone(),
-                            recreate.family,
-                            recreate.table.clone(),
-                        );
-                        diff.chains_to_recreate.retain(|r| {
-                            !(r.table == table
-                                && r.family == family
-                                && r.chain.name() == chain_name)
-                        });
-                        diff.blocked.push(Blocked::ChainRecreate {
-                            family,
-                            table,
-                            chain: chain_name.to_string(),
-                            reason,
-                            rules: foreign,
-                        });
-                        continue;
-                    }
+                // back in declared order (#478).
+                if recreated_chains.contains(chain_name) {
                     let keys: HashSet<&str> = declared_rules
                         .iter()
                         .filter_map(|r| r.handle_key())
@@ -2317,6 +2415,8 @@ impl NftablesConfig {
                         let bound_flowtable = recreated_flowtables
                             .iter()
                             .any(|name| references_flowtable(kr, name));
+                        let bound_chain =
+                            recreated_chains.iter().any(|name| references_chain(kr, name));
                         // One nlink did not write and cannot put back stays,
                         // and keep_what_staying_rules_use refuses the
                         // recreate it is bound to (Blocked::Bound).
@@ -2329,6 +2429,9 @@ impl NftablesConfig {
                                 (true, false, true) => Some(MoveReason::BoundToRecreatedObject),
                                 (true, false, false) if bound_flowtable => {
                                     Some(MoveReason::BoundToRecreatedFlowtable)
+                                }
+                                (true, false, false) if bound_chain => {
+                                    Some(MoveReason::BoundToRecreatedChain)
                                 }
                                 (true, false, false) => None,
                             },
