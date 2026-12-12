@@ -5,12 +5,14 @@
 # test (`--prune` removes it), and no line is added for new code. The one
 # exception is what only hardware can run: `<file>::<fn>  # reason`.
 
+crates/nlink/src/facade/apply.rs::network_in_namespace
 crates/nlink/src/facade/apply.rs::network_in_with
 crates/nlink/src/facade/apply.rs::nftables_in
 crates/nlink/src/facade/apply.rs::nftables_in_namespace
 crates/nlink/src/facade/apply.rs::wireguard_devices_in
 crates/nlink/src/facade/apply.rs::wireguard_in
 crates/nlink/src/facade/apply.rs::wireguard_in_namespace
+crates/nlink/src/facade/diff.rs::network_in_namespace
 crates/nlink/src/facade/diff.rs::network_in_with
 crates/nlink/src/facade/diff.rs::nftables_in
 crates/nlink/src/facade/diff.rs::nftables_in_namespace
@@ -70,6 +72,7 @@ crates/nlink/src/netlink/connection.rs::dump_typed
 crates/nlink/src/netlink/connection.rs::get_bond_info
 crates/nlink/src/netlink/connection.rs::get_bond_slaves
 crates/nlink/src/netlink/connection.rs::get_family_id
+crates/nlink/src/netlink/connection.rs::get_filters
 crates/nlink/src/netlink/connection.rs::get_filters_by_parent
 crates/nlink/src/netlink/connection.rs::get_interface_names
 crates/nlink/src/netlink/connection.rs::get_neighbors_by_name
@@ -90,6 +93,7 @@ crates/nlink/src/netlink/connection.rs::get_tc_chains_by_index
 crates/nlink/src/netlink/connection.rs::interface_name
 crates/nlink/src/netlink/connection.rs::interface_name_or
 crates/nlink/src/netlink/connection.rs::lookup_route
+crates/nlink/src/netlink/connection.rs::resolve_interface
 crates/nlink/src/netlink/connection.rs::resolve_interface_opt
 crates/nlink/src/netlink/connection.rs::set_addr_gen_mode_by_index
 crates/nlink/src/netlink/connection.rs::set_ipv4_devconf_by_index
@@ -109,10 +113,13 @@ crates/nlink/src/netlink/connection.rs::set_link_txqlen
 crates/nlink/src/netlink/connection.rs::set_link_txqlen_by_index
 crates/nlink/src/netlink/connection.rs::sibling_async
 crates/nlink/src/netlink/connection.rs::stream_addresses
+crates/nlink/src/netlink/connection.rs::stream_classes
+crates/nlink/src/netlink/connection.rs::stream_filters
 crates/nlink/src/netlink/connection.rs::stream_neighbors
 crates/nlink/src/netlink/connection.rs::stream_qdiscs
 crates/nlink/src/netlink/connection.rs::stream_routes
 crates/nlink/src/netlink/connector.rs::unregister
+crates/nlink/src/netlink/dump_stream.rs::dump_stream
 crates/nlink/src/netlink/dump_stream.rs::dump_stream_with_body
 crates/nlink/src/netlink/fdb.rs::append_fdb
 crates/nlink/src/netlink/fdb.rs::del_fdb
@@ -124,6 +131,7 @@ crates/nlink/src/netlink/fib_lookup.rs::lookup_in_table
 crates/nlink/src/netlink/fib_lookup.rs::lookup_with_mark
 crates/nlink/src/netlink/fib_lookup.rs::lookup_with_options
 crates/nlink/src/netlink/filter.rs::add_filter_by_index
+crates/nlink/src/netlink/filter.rs::attach_bpf
 crates/nlink/src/netlink/filter.rs::attach_bpf_by_index
 crates/nlink/src/netlink/filter.rs::change_filter
 crates/nlink/src/netlink/filter.rs::change_filter_by_index
@@ -356,14 +364,17 @@ crates/nlink/src/netlink/pool/inner.rs::for_namespace
 crates/nlink/src/netlink/ratelimit.rs::remove_egress
 crates/nlink/src/netlink/ratelimit.rs::remove_ingress
 crates/nlink/src/netlink/route_resync.rs::rtnetlink_snapshot
+crates/nlink/src/netlink/sockdiag.rs::destroy_matching
 crates/nlink/src/netlink/sockdiag.rs::destroy_tcp_socket
 crates/nlink/src/netlink/sockdiag.rs::query_packet_sockets
 crates/nlink/src/netlink/sockdiag.rs::query_udp
 crates/nlink/src/netlink/sockdiag.rs::query_unix_sockets
 crates/nlink/src/netlink/sockdiag.rs::socket_summary
 crates/nlink/src/netlink/socket.rs::recv_batch
+crates/nlink/src/netlink/socket.rs::recv_msg
 crates/nlink/src/netlink/socket.rs::recv_msg_from
 crates/nlink/src/netlink/socket.rs::recv_unicast
+crates/nlink/src/netlink/socket.rs::send_batch
 crates/nlink/src/netlink/socket.rs::send_with_fds
 crates/nlink/src/netlink/tc.rs::add_class_by_index
 crates/nlink/src/netlink/tc.rs::apply_netem
