@@ -279,12 +279,35 @@ async fn a_batch_of_a_thousand_operations_returns_every_result() -> nlink::Resul
         .await
         .expect("the batch answers within a minute");
 
-    known_bug!(
-        940,
-        executed.as_ref().is_ok_and(|results| results.len() == 1000),
+    assert!(
+        executed.as_ref().is_ok_and(|results| results.len() == 1000 && results.all_ok()),
         "a batch of 1000 operations returns 1000 results (got {})",
         said(&executed)
     );
+    assert_eq!(routes_under(&ns, "10.101."), 1000, "and installs 1000 routes");
+
+    // Replies to failed operations are larger: they echo the request. The
+    // same thousand again are a thousand `EEXIST`, on a dispatcher too,
+    // where a lost reply used to end in the operation timeout.
+    for (mode, conn) in [
+        ("mutex", ns.connection()?),
+        ("dispatcher", ns.connection()?.with_dispatcher()),
+    ] {
+        let mut batch = conn.batch();
+        for i in 0..1000u32 {
+            batch = batch.add_route(Ipv4Route::new(Ipv4Addr::from(0x0a65_0000 + i), 32).dev_index(dm0));
+        }
+        let executed = tokio::time::timeout(Duration::from_secs(60), batch.execute())
+            .await
+            .expect("the batch answers within a minute");
+        let results = executed.map_err(|e| e.with_context(format!("{mode}: a batch of failures")))?;
+        assert_eq!(results.len(), 1000, "{mode}");
+        assert_eq!(
+            results.errors().filter(|(_, e)| e.is_already_exists()).count(),
+            1000,
+            "{mode}: every operation reports the route that exists"
+        );
+    }
     Ok(())
 }
 
