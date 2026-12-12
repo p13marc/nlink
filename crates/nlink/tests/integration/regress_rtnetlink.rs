@@ -298,6 +298,36 @@ fn v4_addresses(ns: &TestNamespace, dev: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether IPv4 `promote_secondaries` is off in `ns` for a device that
+/// declares its own as 0 (`secondary_dev`). The setting is `all || device`.
+/// A new namespace copies `all` from the host's (`devconf_inherit_init_net`
+/// 0), and a host may have it on: it is turned off where /proc/sys can be
+/// written. `false`, with the skip printed, where it cannot; the CI lane's
+/// skip ledger lists none of these tests.
+fn promote_secondaries_is_off(ns: &TestNamespace) -> nlink::Result<bool> {
+    let all = "/proc/sys/net/ipv4/conf/all/promote_secondaries";
+    if ns.exec("cat", &[all])?.trim() != "0" {
+        let _ = ns.exec("sh", &["-c", &format!("echo 0 > {all}")]);
+    }
+    let now = ns.exec("cat", &[all])?;
+    if now.trim() != "0" {
+        eprintln!(
+            "Skipping test: net.ipv4.conf.all.promote_secondaries is {} in a new namespace",
+            now.trim()
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The dummy `d1`, up, with `promote_secondaries` off: declared through
+/// netlink, since /proc/sys is read-only in some lanes.
+fn secondary_dev() -> NetworkConfig {
+    NetworkConfig::new().link("d1", |l| {
+        l.dummy().up().ipv4_conf(Ipv4Devconf::PromoteSecondaries, 0)
+    })
+}
+
 /// #931: replacing an IPv4 address with another in its subnet leaves the
 /// new one in place where `promote_secondaries` is off (the kernel's
 /// default; systemd turns it on). The plan added the new address, which made
@@ -309,49 +339,21 @@ async fn replacing_an_ipv4_address_in_its_subnet_leaves_the_new_address() -> nli
     nlink::require_modules!("dummy");
     let ns = TestNamespace::new("rg-secondary")?;
     let conn = ns.connection()?;
-    // The setting is `all || device`. A new namespace's `all` is 0, and the
-    // device's own is declared here, through netlink: /proc/sys is read-only
-    // in the CI lane.
+    if !promote_secondaries_is_off(&ns)? {
+        return Ok(());
+    }
     let declare = |address: &str| {
-        NetworkConfig::new()
-            .link("d1", |l| {
-                l.dummy().up().ipv4_conf(Ipv4Devconf::PromoteSecondaries, 0)
-            })
+        secondary_dev()
             .address("d1", address)
             .expect("a valid address")
     };
     let a = declare("10.1.0.1/24");
     let b = declare("10.1.0.2/24");
     assert!(a.apply(&conn).await?.is_success(), "A applies");
-    let read = |name: &str| {
-        ns.exec(
-            "cat",
-            &[&format!(
-                "/proc/sys/net/ipv4/conf/{name}/promote_secondaries"
-            )],
-        )
-    };
-    // A new namespace copies `all` from the host's (`devconf_inherit_init_net`
-    // 0), and a host may have it on. Turn it off where /proc/sys can be
-    // written; the skip below is for where it cannot, and the CI lane's
-    // skip ledger does not list this test.
-    if read("all")?.trim() != "0" {
-        let _ = ns.exec(
-            "sh",
-            &[
-                "-c",
-                "echo 0 > /proc/sys/net/ipv4/conf/all/promote_secondaries",
-            ],
-        );
-    }
-    let (all, own) = (read("all")?, read("d1")?);
-    if all.trim() != "0" {
-        eprintln!(
-            "Skipping test: net.ipv4.conf.all.promote_secondaries is {} in a new namespace",
-            all.trim()
-        );
-        return Ok(());
-    }
+    let own = ns.exec(
+        "cat",
+        &["/proc/sys/net/ipv4/conf/d1/promote_secondaries"],
+    )?;
     assert_eq!(own.trim(), "0", "the declared devconf reached the device");
     assert_eq!(v4_addresses(&ns, "d1").len(), 1, "A's address is on d1");
 
@@ -366,12 +368,148 @@ async fn replacing_an_ipv4_address_in_its_subnet_leaves_the_new_address() -> nli
     );
 
     let now = v4_addresses(&ns, "d1");
-    known_bug!(
-        931,
+    assert!(
         now.iter().any(|(local, _)| local == "10.1.0.2") && now.len() == 1,
         "d1 has 10.1.0.2 and nothing else after A -> B (it has {now:?})"
     );
+    let after = b
+        .diff_with_options(&conn, PlanOptions::default().previous(a.clone()))
+        .await?;
+    assert!(after.is_empty(), "and B has converged:\n{after}");
+
+    // The undo is the same shape the other way round: add A's address, a
+    // secondary of B's now, then delete B's.
+    let undone = applied.undo().apply(&conn, ExecOptions::default()).await?;
+    assert!(undone.is_success(), "the undo applies: {}", undone.summary_text());
+    let now = v4_addresses(&ns, "d1");
+    assert!(
+        now.iter().any(|(local, _)| local == "10.1.0.1") && now.len() == 1,
+        "d1 has 10.1.0.1 and nothing else after the undo (it has {now:?})"
+    );
     Ok(())
+}
+
+/// The locals of `dev`'s IPv4 addresses, sorted.
+fn v4_locals(ns: &TestNamespace, dev: &str) -> Vec<String> {
+    let mut locals: Vec<String> = v4_addresses(ns, dev).into_iter().map(|(local, _)| local).collect();
+    locals.sort();
+    locals
+}
+
+/// #931: the routes go with the addresses. A device's last IPv4 address
+/// takes every route through it (`fib_disable_ip`), so the same A -> B left
+/// a host without its default route. Each step converges in one apply and
+/// keeps the routes it declares: a default route, one with a metric, and
+/// one in another table.
+#[tokio::test]
+async fn replacing_an_ipv4_address_in_its_subnet_keeps_the_devices_routes() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-secroute")?;
+    if !promote_secondaries_is_off(&ns)? {
+        return Ok(());
+    }
+    let declare = |address: &str| {
+        secondary_dev()
+            .address("d1", address)
+            .expect("a valid address")
+            .route("0.0.0.0/0", |r| r.via("10.1.0.254").dev("d1"))
+            .expect("a valid route")
+            .route("10.7.0.0/16", |r| r.via("10.1.0.254").dev("d1").metric(5))
+            .expect("a valid route")
+            .route("10.9.0.0/16", |r| r.dev("d1").table(100))
+            .expect("a valid route")
+    };
+    let steps = [declare("10.1.0.1/24"), declare("10.1.0.2/24"), declare("10.1.0.1/24")];
+    crate::common::converge::assert_transition_with_previous(&ns, &steps, async |i, _conn| {
+        let want = if i == 1 { "10.1.0.2" } else { "10.1.0.1" };
+        let have = v4_locals(&ns, "d1");
+        if have != [want] {
+            return Err(format!("step {}: d1 has {have:?}, not {want} alone", i + 1));
+        }
+        for (what, args) in [
+            ("the default route", &["-4", "route", "show", "default"][..]),
+            ("10.7.0.0/16", &["-4", "route", "show", "10.7.0.0/16"][..]),
+            ("10.9.0.0/16 in table 100", &["-4", "route", "show", "table", "100"][..]),
+        ] {
+            let routes = items(&ip_json(&ns, args)?);
+            if !routes.iter().any(|r| r["dev"] == "d1") {
+                return Err(format!("step {}: {what} is gone: {routes:?}", i + 1));
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// #931: a declared secondary outlives its primary. Removing the primary
+/// from the config removed its secondaries from the kernel, and the route
+/// that preferred one as its source; recreating the primary for a new label
+/// did the same.
+#[tokio::test]
+async fn removing_or_recreating_a_primary_address_keeps_its_declared_secondaries() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-seckeep")?;
+    if !promote_secondaries_is_off(&ns)? {
+        return Ok(());
+    }
+    // 192.0.2.1 keeps the device from being emptied: only the secondaries
+    // and the route that prefers one are at stake here.
+    let declare = |primary: Option<Option<&str>>| {
+        let cfg = secondary_dev().address("d1", "192.0.2.1/24").expect("a valid address");
+        let cfg = match primary {
+            None => cfg,
+            Some(None) => cfg.address("d1", "10.1.0.1/24").expect("a valid address"),
+            Some(Some(label)) => cfg
+                .address_with("d1", "10.1.0.1/24", |a| a.label(label))
+                .expect("a valid address"),
+        };
+        cfg.address("d1", "10.1.0.2/24")
+            .expect("a valid address")
+            .address_with("d1", "10.1.0.3/24", |a| a.label("d1:x"))
+            .expect("a valid address")
+            .route("10.7.0.0/16", |r| r.via("192.0.2.254").dev("d1").src("10.1.0.3"))
+            .expect("a valid route")
+    };
+    let steps = [
+        declare(Some(None)),
+        // Recreated: only a delete and an add change an IPv4 label.
+        declare(Some(Some("d1:p"))),
+        // Removed.
+        declare(None),
+        declare(Some(None)),
+    ];
+    crate::common::converge::assert_transition_with_previous(&ns, &steps, async |i, _conn| {
+        let mut want = vec!["10.1.0.2", "10.1.0.3", "192.0.2.1"];
+        if i != 2 {
+            want.insert(0, "10.1.0.1");
+        }
+        let have = v4_locals(&ns, "d1");
+        if have != want {
+            return Err(format!("step {}: d1 has {have:?}, not {want:?}", i + 1));
+        }
+        let addrs = ip_json(&ns, &["-4", "addr", "show", "dev", "d1"])?;
+        let label = |local: &str| {
+            items(&addrs)
+                .iter()
+                .flat_map(|l| items(&l["addr_info"]))
+                .find(|a| a["local"] == local)
+                .map(|a| text(&a["label"]))
+        };
+        if label("10.1.0.3").as_deref() != Some("d1:x") {
+            return Err(format!("step {}: 10.1.0.3 lost its label: {addrs}", i + 1));
+        }
+        if i == 1 && label("10.1.0.1").as_deref() != Some("d1:p") {
+            return Err(format!("step 2: 10.1.0.1 is not labelled d1:p: {addrs}"));
+        }
+        let routes = items(&ip_json(&ns, &["-4", "route", "show", "10.7.0.0/16"])?);
+        if !routes.iter().any(|r| r["prefsrc"] == "10.1.0.3") {
+            return Err(format!("step {}: the route from 10.1.0.3 is gone: {routes:?}", i + 1));
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// #932: a point-to-point address is found, and deleted, by its local

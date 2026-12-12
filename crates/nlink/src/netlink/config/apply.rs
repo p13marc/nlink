@@ -19,6 +19,7 @@ use crate::netlink::{
     connection::Connection,
     error::{Error, Result},
     link::{BondLink, BridgeLink, DummyLink, IfbLink, MacvlanLink, VethLink, VlanLink, VxlanLink},
+    messages::{AddressMessage, RouteMessage},
     protocol::Route,
     route::{Ipv4Route, Ipv6Route},
     tc_spec::QdiscSpec,
@@ -1098,10 +1099,10 @@ async fn run_step(
                 1,
             )
         }
-        Step::DeleteAddress { address: addr, .. } => match del_address(conn, addr).await {
-            Ok(()) => Outcome::Changed(
+        Step::DeleteAddress { address: addr, .. } => match del_address_alone(conn, addr).await {
+            Ok(put_back) => Outcome::Changed(
                 format!(
-                    "Removed address {}/{} on {}",
+                    "Removed address {}/{} on {}{put_back}",
                     addr.address, addr.prefix_len, addr.dev
                 ),
                 1,
@@ -2392,6 +2393,164 @@ fn multipath_hops(hops: &[super::types::RouteNexthop]) -> Vec<crate::netlink::ro
             n
         })
         .collect()
+}
+
+/// What deleting an IPv4 primary address takes with it where
+/// `promote_secondaries` is off.
+struct Secondaries {
+    ifindex: u32,
+    /// The other addresses of its subnet on the device, as declarations.
+    addresses: Vec<DeclaredAddress>,
+    /// The routes the kernel flushes with them: those through the device,
+    /// if these were its only addresses, and those that prefer a secondary
+    /// as their source.
+    routes: Vec<(DeclaredRoute, RouteProtocol)>,
+}
+
+/// A route's place in the kernel's tables, to find it again in a dump.
+fn route_place(r: &RouteMessage) -> (u32, Option<IpAddr>, u8, u32) {
+    let destination = r.destination().copied().filter(|_| r.dst_len() != 0);
+    (r.table_id(), destination, r.dst_len(), r.priority().unwrap_or(0))
+}
+
+/// The secondaries of `addr`, when it is an IPv4 primary address that has
+/// any, and the routes that go when they do.
+async fn secondaries_of(conn: &Connection<Route>, addr: &DeclaredAddress) -> Result<Option<Secondaries>> {
+    if !addr.address.is_ipv4() {
+        return Ok(None);
+    }
+    let links = conn.get_links().await?;
+    let Some(ifindex) = links.iter().find(|l| l.name() == Some(addr.dev.as_str())).map(|l| l.ifindex()) else {
+        return Ok(None);
+    };
+    let on_device: Vec<AddressMessage> =
+        conn.get_addresses_by_index(ifindex).await?.into_iter().filter(|a| a.is_ipv4()).collect();
+    let Some(primary) = on_device.iter().find(|a| {
+        a.primary_address() == Some(&addr.address)
+            && a.prefix_len() == addr.prefix_len
+            && a.peer() == addr.attrs.peer.as_ref()
+            && !a.is_secondary()
+    }) else {
+        return Ok(None);
+    };
+    // `__inet_del_ifa`: a secondary with the primary's mask whose
+    // `IFA_ADDRESS` (the peer of a point-to-point address) is in its
+    // subnet.
+    let mask = u32::MAX.checked_shl(32 - u32::from(primary.prefix_len().min(32))).unwrap_or(0);
+    let subnet = |a: &AddressMessage| match a.address().or(a.local()) {
+        Some(IpAddr::V4(v4)) => Some(u32::from(*v4) & mask),
+        _ => None,
+    };
+    let theirs = |a: &&AddressMessage| {
+        a.is_secondary() && a.prefix_len() == primary.prefix_len() && subnet(a) == subnet(primary)
+    };
+    let addresses: Vec<DeclaredAddress> = on_device
+        .iter()
+        .filter(theirs)
+        .filter_map(|a| super::diff::address_from_live(&addr.dev, a))
+        .collect();
+    if addresses.is_empty() {
+        return Ok(None);
+    }
+
+    // The last address to leave a device takes every IPv4 route through it
+    // (`fib_disable_ip`); a route that names an address as its preferred
+    // source goes with the address (`fib_sync_down_addr`).
+    let emptied = on_device.iter().all(|a| std::ptr::eq(a, primary) || theirs(&a));
+    let names: std::collections::HashMap<u32, &str> =
+        links.iter().filter_map(|l| Some((l.ifindex(), l.name()?))).collect();
+    let routes = conn
+        .get_routes()
+        .await?
+        .iter()
+        .filter(|r| r.is_ipv4() && r.protocol() != RouteProtocol::Kernel)
+        .filter(|r| {
+            let through = r.oif() == Some(ifindex)
+                || r.multipath().is_some_and(|hops| hops.iter().any(|h| h.ifindex == ifindex));
+            let prefers = r.prefsrc().is_some_and(|src| addresses.iter().any(|a| a.address == *src));
+            (emptied && through) || prefers
+        })
+        // One that prefers the address being deleted cannot come back.
+        .filter(|r| r.prefsrc() != Some(&addr.address))
+        .filter_map(|r| Some((super::diff::declared_from_live(r, &names)?, r.protocol())))
+        .collect();
+    Ok(Some(Secondaries {
+        ifindex,
+        addresses,
+        routes,
+    }))
+}
+
+/// Delete an address, and only it (#931).
+///
+/// The kernel deletes an IPv4 primary address together with its
+/// secondaries, the other addresses of its subnet on the device, unless
+/// `promote_secondaries` is on there. It is off by default; systemd turns
+/// it on. With it off, a plan that replaced an address with another in its
+/// subnet added the new one, which made it a secondary, and then deleted
+/// the old one, which took the new one with it: the device was left with
+/// no address, and with no IPv4 route if it had no other.
+///
+/// So what the kernel took is put back: the secondaries, as they were read
+/// before the delete, and the routes that went with them. Where the kernel
+/// promoted a secondary instead, nothing is missing and nothing is sent.
+/// Returns what was put back, as the end of a summary line.
+async fn del_address_alone(conn: &Connection<Route>, addr: &DeclaredAddress) -> Result<String> {
+    let secondaries = secondaries_of(conn, addr).await?;
+    del_address(conn, addr).await?;
+    let Some(before) = secondaries else {
+        return Ok(String::new());
+    };
+
+    let left = conn.get_addresses_by_index(before.ifindex).await?;
+    let mut put_back = Vec::new();
+    for secondary in &before.addresses {
+        let there = left
+            .iter()
+            .any(|a| a.primary_address() == Some(&secondary.address) && a.prefix_len() == secondary.prefix_len);
+        if !there {
+            add_address(conn, secondary).await.map_err(|e| {
+                e.with_context(format!(
+                    "put back {}/{}, which the kernel removed with its primary address",
+                    secondary.address, secondary.prefix_len
+                ))
+            })?;
+            put_back.push(format!("{}/{}", secondary.address, secondary.prefix_len));
+        }
+    }
+    if put_back.is_empty() {
+        return Ok(String::new());
+    }
+
+    let left: Vec<_> = conn.get_routes().await?.iter().map(route_place).collect();
+    let mut routes = 0;
+    for (route, protocol) in &before.routes {
+        let place = (
+            route.table.unwrap_or(254),
+            (route.prefix_len != 0).then_some(route.destination),
+            route.prefix_len,
+            route.metric.unwrap_or(0),
+        );
+        if left.contains(&place) {
+            continue;
+        }
+        add_route(conn, route, *protocol).await.map_err(|e| {
+            e.with_context(format!(
+                "put back route {}, which the kernel removed with the addresses",
+                super::diff::route_text(route)
+            ))
+        })?;
+        routes += 1;
+    }
+    let routes = match routes {
+        0 => String::new(),
+        1 => " and 1 route".to_string(),
+        n => format!(" and {n} routes"),
+    };
+    Ok(format!(
+        "; put back {}{routes}, which the kernel removed with it (promote_secondaries is off)",
+        put_back.join(", ")
+    ))
 }
 
 async fn del_address(conn: &Connection<Route>, addr: &DeclaredAddress) -> Result<()> {
