@@ -435,7 +435,7 @@ fn dump_only(kind: &str) -> &'static [u16] {
 /// A filter kind's flags attribute, which a dump fills with status bits
 /// (`not_in_hw`, `in_hw`) that a request refuses, and the attributes only
 /// a dump has (its offload count, packet counters).
-fn filter_dump_fixups(kind: &str) -> (Option<u16>, &'static [u16]) {
+pub(super) fn filter_dump_fixups(kind: &str) -> (Option<u16>, &'static [u16]) {
     use crate::netlink::types::tc::filter::{flower, matchall, u32};
     match kind {
         "flower" => (Some(flower::TCA_FLOWER_FLAGS), &[flower::TCA_FLOWER_IN_HW_COUNT]),

@@ -582,7 +582,7 @@ mod tests {
                         ),
                     )
                     .filter(h(1, 0), FilterPriority::new(2), EthProto::ALL, MatchallFilter::new().classid(h(1, 0x10)))
-                    .filter(h(1, 0), FilterPriority::new(3), EthProto::IP, FwFilter::new().classid(h(1, 1)).mask(0xff))
+                    .filter(h(1, 0), FilterPriority::new(3), EthProto::IP, FwFilter::new().mark(0x10).classid(h(1, 1)).mask(0xff))
                     .filter(
                         h(1, 0),
                         FilterPriority::new(4),

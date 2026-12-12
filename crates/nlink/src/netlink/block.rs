@@ -20,8 +20,11 @@
 //! # }
 //! ```
 
+use std::collections::HashMap;
+
 use super::{
     action::{ActionList, GactAction},
+    config::DeclaredFilter,
     connection::Connection,
     error::{Error, Result},
     eth_proto::EthProto,
@@ -34,9 +37,9 @@ use crate::{FilterPriority, TcHandle};
 
 /// The priority of the blocking filter: 1, ahead of every other filter on
 /// the hook, so nothing classifies a packet before it is dropped. A filter
-/// of another kind already at priority 1 for every protocol makes
-/// [`Connection::block`] fail; the kernel refuses two kinds at one
-/// priority and protocol.
+/// already at priority 1 that is not the block makes [`Connection::block`]
+/// fail: a priority holds one kind and one protocol, and a matchall one
+/// filter.
 pub const BLOCK_PRIORITY: FilterPriority = FilterPriority::new(1);
 
 /// Which way [`Connection::block`] drops traffic.
@@ -68,16 +71,25 @@ impl Connection<Route> {
     /// with a `gact drop` action at [`BLOCK_PRIORITY`] on the hook for
     /// `direction`. Blocking a blocked direction does nothing.
     ///
+    /// The block is that filter and no other: a matchall for every
+    /// protocol whose one action is a `gact drop`. Until 0.34 any matchall
+    /// at [`BLOCK_PRIORITY`] for every protocol counted, so someone else's
+    /// (a mirror, a mark) made this a no-op, [`is_blocked`](Self::is_blocked)
+    /// true, and [`unblock`](Self::unblock) delete it (#968).
+    ///
     /// # Errors
     ///
     /// Not supported when the device has a plain `ingress` qdisc, which
-    /// has no egress side and which this would have to replace; a kernel
-    /// error when something else holds [`BLOCK_PRIORITY`] on the hook.
+    /// has no egress side and which this would have to replace; the
+    /// kernel's error, with the filter in the way named, when something
+    /// else holds [`BLOCK_PRIORITY`] on the hook.
     pub async fn block(&self, dev: impl Into<InterfaceRef>, direction: Direction) -> Result<()> {
         let ifindex = self.resolve_interface(&dev.into()).await?;
-        if self.blocking_filter(ifindex, direction).await? {
-            return Ok(());
-        }
+        let in_the_way = match self.filter_at_block_priority(ifindex, direction).await? {
+            Some(AtBlockPriority::TheBlock) => return Ok(()),
+            Some(AtBlockPriority::Another(kind)) => Some(kind),
+            None => None,
+        };
         let qdiscs = self.get_qdiscs_by_index(ifindex).await?;
         if qdiscs.iter().any(|q| q.kind() == Some("ingress")) {
             return Err(Error::not_supported(format!(
@@ -89,22 +101,28 @@ impl Connection<Route> {
             self.add_qdisc_by_index(ifindex, ClsactConfig::new())
                 .await?;
         }
-        let filter = MatchallFilter::new().actions(ActionList::new().with(GactAction::drop()));
         self.add_filter_by_index_full(
             ifindex,
             direction.hook(),
             None,
             EthProto::ALL,
             BLOCK_PRIORITY,
-            filter,
+            blocking_matchall(),
         )
         .await
-        .map_err(|e| e.with_context("block"))
+        .map_err(|e| match &in_the_way {
+            Some(kind) => e.with_context(format!(
+                "block: a {kind} filter that is not the block holds priority {} on the hook",
+                BLOCK_PRIORITY.as_u16()
+            )),
+            None => e.with_context("block"),
+        })
     }
 
     /// Undo [`block`](Self::block): delete the blocking filter. The clsact
-    /// qdisc stays, as do any other filters on it. Unblocking a direction
-    /// that is not blocked does nothing.
+    /// qdisc stays, as do any other filters on it, one at
+    /// [`BLOCK_PRIORITY`] that is not the block included. Unblocking a
+    /// direction that is not blocked does nothing.
     pub async fn unblock(&self, dev: impl Into<InterfaceRef>, direction: Direction) -> Result<()> {
         let ifindex = self.resolve_interface(&dev.into()).await?;
         if !self.blocking_filter(ifindex, direction).await? {
@@ -125,19 +143,60 @@ impl Connection<Route> {
         self.blocking_filter(ifindex, direction).await
     }
 
-    /// Whether the hook holds the blocking filter: a matchall at
-    /// [`BLOCK_PRIORITY`] for every protocol.
+    /// Whether the hook holds the blocking filter.
     async fn blocking_filter(&self, ifindex: u32, direction: Direction) -> Result<bool> {
+        Ok(matches!(
+            self.filter_at_block_priority(ifindex, direction).await?,
+            Some(AtBlockPriority::TheBlock)
+        ))
+    }
+
+    /// What holds [`BLOCK_PRIORITY`] on the hook, in chain 0: the block,
+    /// another filter, or nothing.
+    ///
+    /// The block is told by what [`block`](Self::block) installs, compared
+    /// as a declared filter is: a matchall for every protocol, with no
+    /// class, whose one action is a `gact drop`.
+    async fn filter_at_block_priority(
+        &self,
+        ifindex: u32,
+        direction: Direction,
+    ) -> Result<Option<AtBlockPriority>> {
         let qdiscs = self.get_qdiscs_by_index(ifindex).await?;
         if !qdiscs.iter().any(|q| q.kind() == Some("clsact")) {
-            return Ok(false);
+            return Ok(None);
         }
+        let block = DeclaredFilter {
+            parent: direction.hook(),
+            priority: BLOCK_PRIORITY,
+            protocol: EthProto::ALL,
+            spec: blocking_matchall().into(),
+        };
         let filters = self.get_filters_by_index(ifindex).await?;
-        Ok(filters.iter().any(|f| {
+        let mut there = filters.iter().filter(|f| {
             f.parent() == direction.hook()
-                && f.kind() == Some("matchall")
                 && f.priority() == BLOCK_PRIORITY
-                && f.protocol() == EthProto::ALL
+                && f.chain().unwrap_or(0) == 0
+        });
+        Ok(there.next().map(|f| {
+            if block.matches(f, &HashMap::new()) {
+                AtBlockPriority::TheBlock
+            } else {
+                AtBlockPriority::Another(f.kind().unwrap_or("?").to_string())
+            }
         }))
     }
+}
+
+/// The filter [`Connection::block`] installs.
+fn blocking_matchall() -> MatchallFilter {
+    MatchallFilter::new().actions(ActionList::new().with(GactAction::drop()))
+}
+
+/// What [`BLOCK_PRIORITY`] holds on a hook.
+enum AtBlockPriority {
+    /// The filter [`Connection::block`] installs.
+    TheBlock,
+    /// A filter of this kind that is not it.
+    Another(String),
 }

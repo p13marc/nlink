@@ -2229,7 +2229,11 @@ impl FlowerFilter {
                     let n: u32 = s.parse().map_err(|_| {
                         Error::invalid_message(format!("flower: invalid {key} `{s}`"))
                     })?;
-                    f = if key == "chain" { f.chain(n) } else { f.goto_chain(n) };
+                    f = if key == "chain" {
+                        f.chain(n)
+                    } else {
+                        f.goto_chain(super::action::goto_chain_index("flower", n)?)
+                    };
                     i += 2;
                 }
                 // tc-flower(8)'s other keys (#827), read as f_flower.c reads
@@ -3634,9 +3638,10 @@ impl MatchallFilter {
                 }
                 "goto_chain" => {
                     let s = need_value()?;
-                    f = f.goto_chain(s.parse().map_err(|_| {
+                    let n: u32 = s.parse().map_err(|_| {
                         Error::invalid_message(format!("matchall: invalid goto_chain `{s}`"))
-                    })?);
+                    })?;
+                    f = f.goto_chain(super::action::goto_chain_index("matchall", n)?);
                     i += 2;
                 }
                 "skip_hw" => {
@@ -3781,6 +3786,8 @@ impl FilterConfig for MatchallFilter {
 #[derive(Debug, Clone)]
 #[must_use = "builders do nothing unless used"]
 pub struct FwFilter {
+    /// The mark it matches, which is the filter's handle.
+    mark: Option<u32>,
     /// Mask for the mark.
     mask: u32,
     /// Target class ID.
@@ -3795,15 +3802,37 @@ pub struct FwFilter {
 impl FwFilter {
     /// Create a new fw filter builder.
     ///
-    /// Note: The firewall mark is specified as the filter handle when calling
-    /// `add_filter_full()`. Use handle format like "10" for fwmark 10.
+    /// An fw filter's handle is the firewall mark it matches. Give it with
+    /// [`mark`](Self::mark), or as the handle of `add_filter_full()`.
     pub fn new() -> Self {
         Self {
+            mark: None,
             mask: 0xFFFFFFFF,
             classid: None,
             chain: None,
             indev: None,
         }
+    }
+
+    /// The firewall mark to match: tc(8)'s `handle <mark> fw`.
+    ///
+    /// The mark is the filter's handle, so this is what `add_filter` and a
+    /// declared tree ([`NetworkConfig::tc`](crate::netlink::config::NetworkConfig::tc))
+    /// send as one; a handle given to `add_filter_full` goes before it. An
+    /// fw filter with a class, a mask or an `indev` needs a mark: the
+    /// kernel refuses handle 0 with options. Until 0.34 the builder had
+    /// nowhere to put it, and a declared fw filter could not install (#968).
+    ///
+    /// ```
+    /// use nlink::TcHandle;
+    /// use nlink::netlink::filter::FwFilter;
+    ///
+    /// // Packets marked 0x10 in their low byte go to class 1:20.
+    /// let fw = FwFilter::new().mark(0x10).mask(0xff).classid(TcHandle::new(1, 0x20));
+    /// ```
+    pub fn mark(mut self, mark: u32) -> Self {
+        self.mark = Some(mark);
+        self
     }
 
     /// Set the mask for the mark.
@@ -3842,6 +3871,9 @@ impl FwFilter {
     ///
     /// Recognised tokens:
     ///
+    /// - `handle <mark>[/<mask>]` — the mark to match and, after a slash,
+    ///   its mask, each a number in any base tc takes. tc(8) writes these
+    ///   words before the kind (`handle 0x10/0xff fw classid 1:20`).
     /// - `classid <handle>` (alias `flowid`) — target class id.
     /// - `mask <hex|dec>` — mask for the firewall mark.
     /// - `indev <dev>` — the device packets arrived on (#829).
@@ -3901,6 +3933,18 @@ impl FwFilter {
                     f = f.indev(need_value()?);
                     i += 2;
                 }
+                "handle" => {
+                    let s = need_value()?;
+                    let (mark, mask) = match s.split_once('/') {
+                        Some((mark, mask)) => (mark, Some(mask)),
+                        None => (s, None),
+                    };
+                    f = f.mark(parse_u32_any("fw", "handle", mark)?);
+                    if let Some(mask) = mask {
+                        f = f.mask(parse_u32_any("fw", "handle mask", mask)?);
+                    }
+                    i += 2;
+                }
                 other => {
                     return Err(Error::invalid_message(format!(
                         "fw: unknown token `{other}`"
@@ -3915,6 +3959,9 @@ impl FwFilter {
     /// its inverse (#645).
     pub fn to_params(&self) -> crate::Result<Vec<String>> {
         let mut out = Vec::new();
+        if let Some(mark) = self.mark {
+            out.extend(["handle".to_string(), format!("0x{mark:x}")]);
+        }
         if let Some(c) = self.classid {
             out.extend(["classid".to_string(), classid_param(c)]);
         }
@@ -3940,6 +3987,11 @@ impl Default for FwFilter {
 impl FilterConfig for FwFilter {
     fn kind(&self) -> &'static str {
         "fw"
+    }
+
+    /// The mark: an fw filter's handle is what it matches (#968).
+    fn default_handle(&self) -> Option<TcHandle> {
+        self.mark.map(TcHandle::from_raw)
     }
 
     fn classid(&self) -> Option<u32> {
@@ -6491,6 +6543,66 @@ impl Connection<Route> {
             .map_err(|e| e.with_context("add_filter"))
     }
 
+    /// The handle of the one filter a replace or change that names none is
+    /// aimed at: the `kind` filter at this parent, chain, protocol and
+    /// priority. 0 when there is none there, or no priority to look at.
+    ///
+    /// With `tcm_handle` 0 the kernel finds no existing filter for flower,
+    /// u32, basic or bpf, so a handle-less `replace_filter` was a create
+    /// (`EEXIST` for a flower with the same match) and a handle-less
+    /// `change_filter` could only fail (#963). Several filters there is an
+    /// error: which one is meant cannot be told.
+    ///
+    /// The lookup and the request are two requests: a filter another
+    /// process adds or removes at that priority in between changes which
+    /// one is meant. Where that can happen, name the handle.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_of_the_filter_at(
+        &self,
+        ifindex: u32,
+        parent: TcHandle,
+        chain: u32,
+        protocol: EthProto,
+        priority: FilterPriority,
+        kind: &'static str,
+        method: &str,
+    ) -> Result<u32> {
+        if priority.as_u16() == 0 {
+            return Ok(0);
+        }
+        let there = match self.get_filters_by_parent_index(ifindex, parent).await {
+            Ok(filters) => filters,
+            // No such parent: the request itself says so better.
+            Err(e) if e.is_invalid_argument() || e.is_not_found() => return Ok(0),
+            Err(e) => return Err(e.with_context(method.to_string())),
+        };
+        let mut handles: Vec<u32> = there
+            .iter()
+            .filter(|f| {
+                f.kind() == Some(kind)
+                    && f.priority() == priority
+                    && f.protocol() == protocol
+                    && f.chain().unwrap_or(0) == chain
+            })
+            .map(|f| f.handle_raw())
+            // A u32 hash table is dumped beside its filters, with a handle
+            // whose node part is 0 (`800::`).
+            .filter(|h| kind != "u32" || h & 0xfff != 0)
+            .collect();
+        handles.sort_unstable();
+        handles.dedup();
+        match handles[..] {
+            [] => Ok(0),
+            [one] => Ok(one),
+            _ => Err(Error::invalid_message(format!(
+                "{method}: {} {kind} filters at priority {} of {parent}; name the one meant by its \
+                 handle with `{method}_full`",
+                handles.len(),
+                priority.as_u16()
+            ))),
+        }
+    }
+
     /// Replace a filter on an interface (create if not exists).
     ///
     /// This uses NLM_F_CREATE | NLM_F_REPLACE flags to atomically replace
@@ -6532,7 +6644,18 @@ impl Connection<Route> {
     /// **Not every classifier supports it.** `cls_matchall` holds
     /// exactly one filter per `tcf_proto`, and `mall_change` answers
     /// `EEXIST` when one is already there — there is no replace path.
-    /// Delete and re-add instead. `flower` and `u32` replace normally.
+    /// Delete and re-add instead. `flower`, `u32`, `basic` and `bpf`
+    /// replace normally.
+    ///
+    /// # Which filter is replaced
+    ///
+    /// The kernel replaces the filter with the handle the request names,
+    /// and with none it creates. So this looks the handle up first: the
+    /// one filter of this kind at the parent, chain, protocol and
+    /// priority. With none there the filter is created; with several, it
+    /// is an error, and [`replace_filter_full`](Self::replace_filter_full)
+    /// takes the handle. (Until 0.34 no handle was sent, and a "replace"
+    /// of a flower with the same match answered `EEXIST`, #963.)
     #[tracing::instrument(level = "debug", skip_all, fields(method = "replace_filter"))]
     pub async fn replace_filter(
         &self,
@@ -6594,7 +6717,14 @@ impl Connection<Route> {
         let names = self.ifindexes_of(&config.device_names()).await?;
         config.resolve_devices(&names)?;
         let parent_handle = parent.as_raw();
-        let filter_handle = handle.or_else(|| config.default_handle()).map_or(0, |h| h.as_raw());
+        let filter_handle = match handle.or_else(|| config.default_handle()) {
+            Some(h) => h.as_raw(),
+            None => {
+                let (chain, kind) = (config.chain().unwrap_or(0), config.kind());
+                self.handle_of_the_filter_at(ifindex, parent, chain, protocol, priority, kind, "replace_filter")
+                    .await?
+            }
+        };
 
         let tcmsg = TcMsg::new()
             .with_ifindex(ifindex as i32)
@@ -6625,6 +6755,10 @@ impl Connection<Route> {
     /// Change an existing filter's parameters.
     ///
     /// Unlike `replace_filter`, this fails if the filter doesn't exist.
+    /// The filter is the one of the config's kind at the parent, protocol,
+    /// priority and the config's chain, found as
+    /// [`replace_filter`](Self::replace_filter) finds it; with several
+    /// there, name one with [`change_filter_full`](Self::change_filter_full).
     ///
     /// # Example
     ///
@@ -6706,7 +6840,14 @@ impl Connection<Route> {
         let names = self.ifindexes_of(&config.device_names()).await?;
         config.resolve_devices(&names)?;
         let parent_handle = parent.as_raw();
-        let filter_handle = handle.or_else(|| config.default_handle()).map_or(0, |h| h.as_raw());
+        let filter_handle = match handle.or_else(|| config.default_handle()) {
+            Some(h) => h.as_raw(),
+            None => {
+                let (chain, kind) = (config.chain().unwrap_or(0), config.kind());
+                self.handle_of_the_filter_at(ifindex, parent, chain, protocol, priority, kind, "change_filter")
+                    .await?
+            }
+        };
 
         let tcmsg = TcMsg::new()
             .with_ifindex(ifindex as i32)
@@ -6855,7 +6996,11 @@ impl Connection<Route> {
             .map_err(|e| e.with_context("del_filter"))
     }
 
-    /// Delete all filters from a parent qdisc.
+    /// Delete every filter at a parent: a qdisc, a class or a hook, in
+    /// every chain. Nothing there, or no such parent, is `Ok`.
+    /// [`TcHandle::ROOT`] is the root qdisc, whatever its handle.
+    ///
+    /// Other parents on the interface are left alone.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "flush_filters"))]
     pub async fn flush_filters(
         &self,
@@ -6866,29 +7011,42 @@ impl Connection<Route> {
         self.flush_filters_by_index(ifindex, parent).await
     }
 
-    /// Delete all filters from a parent qdisc by interface index.
+    /// Delete every filter at a parent by interface index. See
+    /// [`flush_filters`](Self::flush_filters).
+    ///
+    /// The parent's filters are listed to learn which chains hold any, and
+    /// each of those is emptied by the kernel's own flush: a delete that
+    /// names a chain and no priority. This used to delete filter by filter
+    /// with requests that named no chain; the kernel looked in chain 0,
+    /// answered "not found" for a filter anywhere else, and the flush
+    /// swallowed that and returned `Ok` (#961). It also listed the filters
+    /// of every interface in the namespace to find one parent's.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "flush_filters_by_index"))]
     pub async fn flush_filters_by_index(&self, ifindex: u32, parent: TcHandle) -> Result<()> {
-        // Get all filters
-        let filters = self.get_filters().await?;
+        let filters = match self.get_filters_by_parent_index(ifindex, parent).await {
+            Ok(filters) => filters,
+            // No qdisc at that parent: nothing to flush.
+            Err(e) if e.is_invalid_argument() || e.is_not_found() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut chains: Vec<u32> = filters.iter().map(|f| f.chain().unwrap_or(0)).collect();
+        chains.sort_unstable();
+        chains.dedup();
 
-        // Delete each filter that matches the parent and interface
-        for filter in filters {
-            if filter.ifindex() == ifindex && filter.parent() == parent {
-                let protocol = filter.protocol();
-                let priority = filter.priority();
-                if let Err(e) = self
-                    .del_filter_by_index(ifindex, parent, protocol, priority)
-                    .await
-                {
-                    // Ignore not found errors
-                    if !e.is_not_found() {
-                        return Err(e);
-                    }
-                }
-            }
+        // The kernel finds the qdisc by the parent's major, and `ROOT`'s
+        // is the ingress qdisc's; parent 0 is its word for the root qdisc.
+        let at = if parent.is_root() { 0 } else { parent.as_raw() };
+        for chain in chains {
+            // `tcm_info` 0, and no kind or handle: "flush this chain"
+            // (`tc_del_tfilter`). A chain made with `add_tc_chain` stays.
+            let tcmsg = TcMsg::new().with_ifindex(ifindex as i32).with_parent(at);
+            let mut builder = create_request(NlMsgType::RTM_DELTFILTER);
+            builder.append(&tcmsg);
+            builder.append_attr_u32(TcaAttr::Chain as u16, chain);
+            self.send_ack(builder)
+                .await
+                .map_err(|e| e.with_context(format!("flush_filters(chain {chain})")))?;
         }
-
         Ok(())
     }
 
@@ -6952,8 +7110,12 @@ impl Connection<Route> {
 
     /// Detach all BPF filters from an interface direction.
     ///
-    /// Flushes all filters attached to the ingress or egress hook of
-    /// the clsact qdisc.
+    /// Removes the `bpf` filters on the ingress or egress hook of the
+    /// clsact qdisc, in every chain, and leaves the hook's other filters
+    /// (a flower, a matchall, even one whose action is a BPF program)
+    /// where they are. Until 0.34 it flushed the hook (#968);
+    /// [`flush_filters`](Self::flush_filters) still does that. A device
+    /// without a clsact qdisc has nothing to detach.
     ///
     /// # Example
     ///
@@ -6986,7 +7148,28 @@ impl Connection<Route> {
             BpfDirection::Ingress => TcHandle::CLSACT_INGRESS,
             BpfDirection::Egress => TcHandle::CLSACT_EGRESS,
         };
-        self.flush_filters_by_index(ifindex, parent).await
+        let filters = match self.get_filters_by_parent_index(ifindex, parent).await {
+            Ok(filters) => filters,
+            // No clsact: nothing is attached.
+            Err(e) if e.is_invalid_argument() || e.is_not_found() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // One kind holds a priority and protocol of a chain, so deleting
+        // those of the bpf filters deletes bpf filters and nothing else.
+        let mut gone = Vec::new();
+        for f in filters.iter().filter(|f| f.kind() == Some("bpf")) {
+            let at = (f.chain().unwrap_or(0), f.protocol(), f.priority());
+            if gone.contains(&at) {
+                continue;
+            }
+            match self.del_filter_in_chain_by_index(ifindex, parent, at.0, at.1, at.2).await {
+                Ok(()) => {}
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e.with_context("detach_bpf")),
+            }
+            gone.push(at);
+        }
+        Ok(())
     }
 
     /// List attached BPF programs on an interface (both directions).
@@ -7742,6 +7925,21 @@ mod tests {
         let f = FwFilter::parse_params(&["classid", "1:10", "mask", "0xff"]).unwrap();
         assert_eq!(f.classid, Some(TcHandle::new(1, 0x10).as_raw()));
         assert_eq!(f.mask, 0xff);
+    }
+
+    /// tc(8)'s `handle <mark>[/<mask>]`, each number in any base (#968).
+    #[test]
+    fn fw_parse_params_handle_is_the_mark_and_its_mask() {
+        let f = FwFilter::parse_params(&["handle", "0x10/0xff", "classid", "1:20"]).unwrap();
+        assert_eq!((f.mark, f.mask), (Some(0x10), 0xff));
+        let f = FwFilter::parse_params(&["handle", "6"]).unwrap();
+        assert_eq!((f.mark, f.mask), (Some(6), 0xFFFF_FFFF));
+        let f = FwFilter::parse_params(&["handle", "010/255"]).unwrap();
+        assert_eq!((f.mark, f.mask), (Some(8), 255));
+        for bad in [&["handle"][..], &["handle", "x"], &["handle", "1/"], &["handle", "1/x"]] {
+            let err = FwFilter::parse_params(bad).unwrap_err().to_string();
+            assert!(err.contains("fw: "), "{bad:?}: {err}");
+        }
     }
 
     #[test]
@@ -9367,6 +9565,14 @@ mod params_tests {
             ["classid", "1:5", "mask", "0xff00"]
         );
         round_trips!(FwFilter, FwFilter::new().chain(4));
+        // The mark is the handle, not an option, and goes round too (#968).
+        let marked = FwFilter::new().mark(0x10).mask(0xff).classid(h(1, 0x20));
+        let tokens = round_trips!(FwFilter, marked.clone());
+        assert_eq!(tokens, ["handle", "0x10", "classid", "1:20", "mask", "0xff"]);
+        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        assert_eq!(FwFilter::parse_params(&refs).unwrap().default_handle(), Some(TcHandle::from_raw(0x10)));
+        assert_eq!(marked.default_handle(), Some(TcHandle::from_raw(0x10)));
+        assert_eq!(FwFilter::new().default_handle(), None);
 
         // Named matches pack into raw keys; nexthdr+ offsets included.
         let named = U32Filter::parse_params(&[

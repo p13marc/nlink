@@ -109,6 +109,23 @@ pub(crate) fn verdict_token(action: i32) -> Option<&'static str> {
     })
 }
 
+/// The error for a goto to a chain past the 28 bits a verdict carries
+/// (`TC_ACT_EXT_VAL_MASK`), which tc refuses as an illegal chain index.
+fn goto_chain_past_limit(kind: &str, chain: u32) -> Error {
+    Error::invalid_message(format!(
+        "{kind}: goto_chain {chain} is out of range (a chain index is at most {})",
+        action::TC_ACT_EXT_VAL_MASK
+    ))
+}
+
+/// `chain`, if a goto can name it; [`goto_chain_past_limit`] otherwise.
+pub(crate) fn goto_chain_index(kind: &str, chain: u32) -> Result<u32> {
+    match action::tc_act_goto_chain(chain) {
+        Some(_) => Ok(chain),
+        None => Err(goto_chain_past_limit(kind, chain)),
+    }
+}
+
 /// [`verdict_token`], or an error naming `kind`.
 fn verdict_param(kind: &str, action: i32) -> Result<String> {
     verdict_token(action).map(str::to_string).ok_or_else(|| {
@@ -184,9 +201,9 @@ fn size_param(kind: &str, field: &str, bytes: u64) -> Result<String> {
 /// // Pipe to next action
 /// let pipe = GactAction::pipe();
 ///
-/// // Random drop with 10% probability
+/// // Drop one packet in ten, at random
 /// let random_drop = GactAction::new(nlink::netlink::types::tc::action::TC_ACT_OK)
-///     .random_drop(10)
+///     .random_drop_one_in(10)
 ///     .build();
 /// ```
 #[derive(Debug, Clone)]
@@ -195,10 +212,14 @@ pub struct GactAction {
     action: i32,
     /// Probability type for random actions.
     prob_type: u16,
-    /// Probability value (1-10000 for deterministic, 0-65535 for random).
+    /// One packet in this many takes `prob_action`: every Nth for
+    /// `determ`, each with probability 1/N for `netrand`. 0 is never.
     prob_val: u16,
     /// Action to take on probability match.
     prob_action: i32,
+    /// The chain [`goto_chain`](Self::goto_chain) was given, when a verdict
+    /// has no room for it: the action is refused when it is written.
+    chain_past_limit: Option<u32>,
 }
 
 impl GactAction {
@@ -209,6 +230,7 @@ impl GactAction {
             prob_type: gact::PGACT_NONE,
             prob_val: 0,
             prob_action: action::TC_ACT_OK,
+            chain_past_limit: None,
         }
     }
 
@@ -241,25 +263,53 @@ impl GactAction {
     ///
     /// This transfers packet processing to the specified chain.
     /// Chains provide logical grouping of filters (Linux 4.1+).
+    ///
+    /// A verdict has 28 bits for the chain. One past them
+    /// (`chain > 0x0fff_ffff`) is an error when the action is written, as
+    /// it is in tc; it used to be masked, so chain 2^28 + 5 went in as
+    /// chain 5 (#968).
     pub fn goto_chain(chain: u32) -> Self {
         use super::types::tc::action::tc_act_goto_chain;
-        Self::new(tc_act_goto_chain(chain))
+        match tc_act_goto_chain(chain) {
+            Some(verdict) => Self::new(verdict),
+            None => Self {
+                chain_past_limit: Some(chain),
+                ..Self::new(action::TC_ACT_GOTO_CHAIN)
+            },
+        }
     }
 
-    /// Add random probability for an alternate action.
+    /// The error for a goto whose chain a verdict cannot carry.
+    fn check_chain(&self) -> Result<()> {
+        match self.chain_past_limit {
+            Some(chain) => Err(goto_chain_past_limit("gact", chain)),
+            None => Ok(()),
+        }
+    }
+
+    /// One packet in `one_in_n`, chosen at random, takes `action` instead
+    /// (`random netrand <action> <one_in_n>`).
     ///
-    /// The probability is a percentage (0-100).
-    pub fn random(mut self, percent: u16, action: i32) -> Self {
+    /// The value is a divisor, not a percentage: the kernel takes the
+    /// alternate verdict when a random number is a multiple of it, so 10
+    /// is 10 % of packets, 4 is 25 %, 1 is every packet and 0 is none.
+    /// `tc` refuses a value above 10000, and so does
+    /// [`parse_params`](Self::parse_params); the kernel takes any.
+    ///
+    /// Until 0.34 this was `random(percent, action)`, which sent the
+    /// percentage scaled to 65535: `random_drop(10)` dropped one packet in
+    /// 6553 (#960).
+    pub fn random_one_in(mut self, one_in_n: u16, action: i32) -> Self {
         self.prob_type = gact::PGACT_NETRAND;
-        // Convert percentage to 0-65535 range
-        self.prob_val = ((percent as u32 * 65535) / 100).min(65535) as u16;
+        self.prob_val = one_in_n;
         self.prob_action = action;
         self
     }
 
-    /// Add random drop probability.
-    pub fn random_drop(self, percent: u16) -> Self {
-        self.random(percent, action::TC_ACT_SHOT)
+    /// Drop one packet in `one_in_n`, chosen at random. See
+    /// [`random_one_in`](Self::random_one_in).
+    pub fn random_drop_one_in(self, one_in_n: u16) -> Self {
+        self.random_one_in(one_in_n, action::TC_ACT_SHOT)
     }
 
     /// Add deterministic probability (1 in N packets).
@@ -280,8 +330,10 @@ impl GactAction {
     ///   `stolen`, `continue`, or `goto_chain <n>`.
     /// - `random determ <verdict> <one-in-N>` — every Nth matching
     ///   packet takes `<verdict>` instead of the primary verdict.
-    /// - `random netrand <verdict> <percent>` — `<percent>` (0-100)
-    ///   of matching packets take `<verdict>`.
+    /// - `random netrand <verdict> <one-in-N>` — one matching packet
+    ///   in N, at random, takes `<verdict>`.
+    ///
+    /// Either value is at most 10000, as for `tc`.
     ///
     /// Stricter than the legacy `add_gact_options` parser: unknown
     /// tokens, missing values, and unparseable verdicts return
@@ -321,6 +373,7 @@ impl GactAction {
                     let s = action_need_value(params, i, "gact", key)?;
                     let chain = action_parse_u32("gact", "goto_chain", s)?;
                     act = Self::goto_chain(chain);
+                    act.check_chain()?;
                     i += 2;
                 }
                 "random" => {
@@ -341,9 +394,15 @@ impl GactAction {
                             "gact: invalid random value `{val_s}` (expected u16)"
                         ))
                     })?;
+                    // tc's limit (`m_gact.c`); the kernel has none.
+                    if val > 10000 {
+                        return Err(Error::invalid_message(format!(
+                            "gact: invalid random value `{val_s}` (at most 10000: it is one packet in N)"
+                        )));
+                    }
                     act = match kind {
                         "determ" => act.deterministic(val, verdict),
-                        "netrand" => act.random(val, verdict),
+                        "netrand" => act.random_one_in(val, verdict),
                         other => {
                             return Err(Error::invalid_message(format!(
                                 "gact: unknown random kind `{other}` (expected `determ` or `netrand`)"
@@ -375,6 +434,7 @@ impl ActionConfig for GactAction {
 
     fn to_params(&self) -> Result<Vec<String>> {
         use super::types::tc::action::{is_goto_chain, tc_act_chain};
+        self.check_chain()?;
         let mut out = if is_goto_chain(self.action) {
             vec!["goto_chain".to_string(), tc_act_chain(self.action).to_string()]
         } else {
@@ -390,30 +450,24 @@ impl ActionConfig for GactAction {
                 )));
             }
         };
-        // `random netrand` takes a percentage and stores it scaled to
-        // 0..=65535; write the one that scales to this value.
-        let value = if self.prob_type == gact::PGACT_NETRAND {
-            (0..=100u32)
-                .find(|p| (p * 65535 / 100) as u16 == self.prob_val)
-                .ok_or_else(|| {
-                    Error::not_supported(format!(
-                        "gact: random probability {}/65535 is no whole percentage",
-                        self.prob_val
-                    ))
-                })?
-        } else {
-            u32::from(self.prob_val)
-        };
+        // The token parser has tc's limit, so a larger value has no token.
+        if self.prob_val > 10000 {
+            return Err(Error::not_supported(format!(
+                "gact: random value {} has no token (tc takes at most 10000)",
+                self.prob_val
+            )));
+        }
         out.extend([
             "random".to_string(),
             kind.to_string(),
             verdict_param("gact", self.prob_action)?,
-            value.to_string(),
+            self.prob_val.to_string(),
         ]);
         Ok(out)
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.check_chain()?;
         let parms = gact::TcGact::new(self.action);
         builder.append_attr(gact::TCA_GACT_PARMS, parms.as_bytes());
 
@@ -1352,16 +1406,18 @@ impl VlanAction {
             }
         }
 
+        // The id is its own optional word (`id <vid>`), so an operation
+        // can arrive here without one: tc and the kernel refuse that, and
+        // this used to panic (#964).
+        let need_id = |word: &str| {
+            vlan_id.ok_or_else(|| {
+                Error::invalid_message(format!("vlan: {word} requires `id <vid>`"))
+            })
+        };
         let mut act = match op {
             Some("pop") => Self::pop(),
-            Some("push") => {
-                let id = vlan_id.expect("push always sets vlan_id");
-                Self::push(id)
-            }
-            Some("modify") => {
-                let id = vlan_id.expect("modify always sets vlan_id");
-                Self::modify(id)
-            }
+            Some("push") => Self::push(need_id("push")?),
+            Some("modify") => Self::modify(need_id("modify")?),
             _ => {
                 return Err(Error::invalid_message(
                     "vlan: missing operation (pop, push <id>, or modify <id>)".to_string(),
@@ -5067,11 +5123,12 @@ struct PeditKey {
     htype: u16,
     /// Command (SET or ADD).
     cmd: u16,
-    /// Mask of bits to modify.
+    /// The bits of the word the edit keeps (the kernel's `tc_pedit_key`
+    /// mask): 0 writes the whole word.
     mask: u32,
-    /// Value to set.
+    /// Value to set, in the bits the mask clears.
     val: u32,
-    /// Offset within the header.
+    /// Offset within the header, a multiple of 4.
     off: u32,
 }
 
@@ -5196,21 +5253,25 @@ impl PeditAction {
 
     /// Set Ethernet source MAC address.
     pub fn set_eth_src(mut self, mac: [u8; 6]) -> Self {
-        // First 4 bytes of MAC
+        // The address starts at byte 6, in the middle of a word, and the
+        // kernel takes keys on 32-bit boundaries only. So, as tc's
+        // `pack_mac`: its first two bytes are the low half of the word at
+        // 4 (the high half is the end of the destination address), and
+        // its last four the word at 8. Keys at 6 and 10 were refused:
+        // "Offsets must be on 32bit boundaries" (#962).
+        self.keys.push(PeditKey {
+            htype: pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_ETH,
+            cmd: pedit::TCA_PEDIT_KEY_EX_CMD_SET,
+            mask: 0xffff_0000,
+            val: ((mac[0] as u32) << 8) | (mac[1] as u32),
+            off: 4,
+        });
         self.keys.push(PeditKey {
             htype: pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_ETH,
             cmd: pedit::TCA_PEDIT_KEY_EX_CMD_SET,
             mask: 0,
-            val: u32::from_be_bytes([mac[0], mac[1], mac[2], mac[3]]),
-            off: 6, // Src MAC starts at offset 6
-        });
-        // Last 2 bytes of MAC
-        self.keys.push(PeditKey {
-            htype: pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_ETH,
-            cmd: pedit::TCA_PEDIT_KEY_EX_CMD_SET,
-            mask: 0x0000_ffff,
-            val: ((mac[4] as u32) << 24) | ((mac[5] as u32) << 16),
-            off: 10,
+            val: u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]),
+            off: 8,
         });
         self
     }
@@ -5236,7 +5297,16 @@ impl PeditAction {
         self
     }
 
-    /// Add a raw edit at a specific offset.
+    /// Add a raw edit of the 32-bit word at `off`: the kernel's own key.
+    ///
+    /// `off` is a multiple of 4. `mask` is the set of bits the edit
+    /// **keeps** and `val` goes into the others: the kernel computes
+    /// `(word & mask) ^ val`, both read as the word is on the wire. So
+    /// `mask` 0 writes the whole word, and `0x00ff_ffff` with a value in
+    /// the top byte writes the first byte alone. This is the complement of
+    /// tc's `retain`, which names the bits to write;
+    /// [`parse_params`](Self::parse_params) does that conversion for
+    /// `munge offset` (#962).
     pub fn set_raw(mut self, htype: u16, off: u32, val: u32, mask: u32) -> Self {
         self.keys.push(PeditKey {
             htype,
@@ -5248,7 +5318,9 @@ impl PeditAction {
         self
     }
 
-    /// Add a value at a specific offset.
+    /// Add `val` to the 32-bit word at `off`, keeping the bits of `mask`:
+    /// `(word & mask) ^ ((word + val) & !mask)`. See
+    /// [`set_raw`](Self::set_raw) for `off` and `mask`.
     pub fn add_raw(mut self, htype: u16, off: u32, val: u32, mask: u32) -> Self {
         self.keys.push(PeditKey {
             htype,
@@ -5278,9 +5350,18 @@ impl PeditAction {
     ///            | (ip (ttl|tos|dsfield) set <u8>)
     ///            | ((tcp|udp) (sport|dport) set <u16>)
     ///            | (eth (src|dst) set <mac>)
-    ///   RAW     := offset <off> [u8|u16|u32] (set|add) <u32> [retain <mask>]
+    ///   RAW     := offset <off> (u8|u16|u32) (set|add) <value> [retain <mask>]
     ///   CONTROL := pass|ok|drop|shot|pipe|reclassify|stolen|continue
     /// ```
+    ///
+    /// A raw edit is packed as tc packs it. The width says how much of
+    /// the packet the value covers, from byte `<off>` of the network
+    /// header: `offset 8 u8 set 5` writes the one byte at 8 (an IPv4 TTL)
+    /// and keeps the three after it. `retain` names the bits of the field
+    /// to write, the rest of it being kept: `offset 0 u32 set 0x00b80000
+    /// retain 0x00fc0000` sets the six DSCP bits. Until 0.34 the width was
+    /// skipped and a full word written, and `retain` was sent as the bits
+    /// to keep (#962). The width is required, as for tc.
     ///
     /// Values accept decimal or `0x`-prefixed hex. Forms the typed
     /// builder doesn't model (e.g. `ip6`, the `clear`/`invert`/`or`/
@@ -5334,7 +5415,7 @@ impl PeditAction {
             Error::invalid_message("pedit: `munge` requires a field spec".to_string())
         })?;
 
-        // Raw form: `offset <off> [u8|u16|u32] (set|add) <u32> [retain <mask>]`
+        // Raw form: `offset <off> (u8|u16|u32) (set|add) <value> [retain <mask>]`
         if layer == "offset" {
             return self.parse_raw_munge(rest);
         }
@@ -5380,7 +5461,9 @@ impl PeditAction {
         Ok((a, 4))
     }
 
-    /// Parse `offset <off> [u8|u16|u32] (set|add) <u32> [retain <mask>]`.
+    /// Parse `offset <off> (u8|u16|u32) (set|add) <value> [retain <mask>]`
+    /// into the key tc's `pack_key8`, `pack_key16` and `pack_key32` make
+    /// of it (`m_pedit.c`).
     fn parse_raw_munge(self, rest: &[&str]) -> Result<(Self, usize)> {
         // rest[0] == "offset"
         let off = rest.get(1).copied().ok_or_else(|| {
@@ -5388,42 +5471,86 @@ impl PeditAction {
         })?;
         let off = pedit_u32("offset", "offset", off)?;
 
-        let mut idx = 2;
-        // Optional size keyword.
-        if matches!(rest.get(idx).copied(), Some("u8" | "u16" | "u32")) {
-            idx += 1;
+        // The field's width in bytes. tc requires the word too.
+        let (width, bytes) = match rest.get(2).copied() {
+            Some(w @ "u8") => (w, 1),
+            Some(w @ "u16") => (w, 2),
+            Some(w @ "u32") => (w, 4),
+            _ => {
+                return Err(Error::invalid_message(format!(
+                    "pedit: `munge offset {off}` requires a width (u8, u16 or u32) before the op"
+                )));
+            }
+        };
+        let mut idx = 3;
+        if rest.get(idx).copied() == Some("at") {
+            return Err(Error::invalid_message(
+                "pedit: `at <off> offmask <mask> shift <n>` is not modelled by PeditAction \
+                 (a variable offset has no typed builder)"
+                    .to_string(),
+            ));
         }
 
         let op = rest.get(idx).copied().ok_or_else(|| {
             Error::invalid_message("pedit: `munge offset` requires `set` or `add`".to_string())
         })?;
-        let value = rest.get(idx + 1).copied().ok_or_else(|| {
-            Error::invalid_message(format!("pedit: `munge offset {off} {op}` requires a value"))
-        })?;
-        let val = pedit_u32("offset", "value", value)?;
-        idx += 2;
-
-        // Optional `retain <mask>` — defaults to 0 (write the whole word).
-        let mask = if matches!(rest.get(idx).copied(), Some("retain")) {
-            let m = rest.get(idx + 1).copied().ok_or_else(|| {
-                Error::invalid_message("pedit: `retain` requires a mask value".to_string())
-            })?;
-            idx += 2;
-            pedit_u32("offset", "retain", m)?
-        } else {
-            0
-        };
-
-        let htype = pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK;
-        let a = match op {
-            "set" => self.set_raw(htype, off, val, mask),
-            "add" => self.add_raw(htype, off, val, mask),
+        let cmd = match op {
+            "set" => pedit::TCA_PEDIT_KEY_EX_CMD_SET,
+            "add" => pedit::TCA_PEDIT_KEY_EX_CMD_ADD,
             other => {
                 return Err(Error::invalid_message(format!(
                     "pedit: op `{other}` on `offset` is not modelled (expected set or add)"
                 )));
             }
         };
+        let value = rest.get(idx + 1).copied().ok_or_else(|| {
+            Error::invalid_message(format!("pedit: `munge offset {off} {op}` requires a value"))
+        })?;
+        let val = pedit_u32("offset", "value", value)?;
+        idx += 2;
+
+        // The bits of the field: every one of them is written unless
+        // `retain` names fewer.
+        let field: u32 = match bytes {
+            1 => 0xff,
+            2 => 0xffff,
+            _ => u32::MAX,
+        };
+        if val > field {
+            return Err(Error::invalid_message(format!(
+                "pedit: offset value `{value}` out of range for {width}"
+            )));
+        }
+        let retain = if matches!(rest.get(idx).copied(), Some("retain")) {
+            let m = rest.get(idx + 1).copied().ok_or_else(|| {
+                Error::invalid_message("pedit: `retain` requires a mask value".to_string())
+            })?;
+            idx += 2;
+            pedit_u32("offset", "retain", m)? & field
+        } else {
+            field
+        };
+
+        // Where the field sits in its word: a key is a whole word on a
+        // 32-bit boundary, so the offset is aligned down and the value
+        // shifted to its bytes, counted from the word's first.
+        let at = off & 3;
+        if at + bytes > 4 {
+            return Err(Error::invalid_message(format!(
+                "pedit: a {width} at offset {off} crosses a 32-bit boundary (tc refuses it too)"
+            )));
+        }
+        let shift = 8 * (4 - bytes - at);
+        let key = PeditKey {
+            htype: pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK,
+            cmd,
+            // Everything is kept but the bits `retain` names.
+            mask: !(retain << shift),
+            val: (val & retain) << shift,
+            off: off & !3,
+        };
+        let mut a = self;
+        a.keys.push(key);
         Ok((a, idx))
     }
 
@@ -5446,12 +5573,15 @@ impl PeditAction {
             ("udp", "sport", hi16.to_string(), Self::new().set_udp_sport(hi16)),
             ("udp", "dport", lo16.to_string(), Self::new().set_udp_dport(lo16)),
         ];
-        // A MAC is two keys: four bytes, then two in the next word's top.
+        // A MAC is two keys. The destination starts a word: four bytes,
+        // then two in the next word's top. The source starts in the middle
+        // of one: two bytes in its bottom, then four.
         if let Some(next) = keys.get(1) {
             let (a, b) = (key.val.to_be_bytes(), next.val.to_be_bytes());
-            let mac = [a[0], a[1], a[2], a[3], b[0], b[1]];
-            fields.push(("eth", "src", format_mac(&mac), Self::new().set_eth_src(mac)));
-            fields.push(("eth", "dst", format_mac(&mac), Self::new().set_eth_dst(mac)));
+            let dst = [a[0], a[1], a[2], a[3], b[0], b[1]];
+            let src = [a[2], a[3], b[0], b[1], b[2], b[3]];
+            fields.push(("eth", "src", format_mac(&src), Self::new().set_eth_src(src)));
+            fields.push(("eth", "dst", format_mac(&dst), Self::new().set_eth_dst(dst)));
         }
         for (layer, field, value, edit) in fields {
             if keys.starts_with(&edit.keys) {
@@ -5477,14 +5607,25 @@ impl PeditAction {
                 )));
             }
         };
+        // The grammar writes a field and keeps the rest. A key off a
+        // 32-bit boundary, or one with a value in the bits it keeps (which
+        // the kernel XORs in: tc's `invert`), is not one of its edits.
+        if key.off & 3 != 0 || key.val & key.mask != 0 {
+            return Err(Error::not_supported(format!(
+                "pedit: a raw edit at offset {} with value {:#x} and mask {:#x} has no token",
+                key.off, key.val, key.mask
+            )));
+        }
         let mut tokens = vec![
             "offset".to_string(),
             key.off.to_string(),
+            "u32".to_string(),
             op.to_string(),
             format!("{:#x}", key.val),
         ];
+        // tc's `retain` is the bits to write: the complement of the mask.
         if key.mask != 0 {
-            tokens.extend(kv("retain", format!("{:#x}", key.mask)));
+            tokens.extend(kv("retain", format!("{:#x}", !key.mask)));
         }
         Ok((tokens, 1))
     }
@@ -6451,18 +6592,34 @@ impl Connection<Route> {
         }
     }
 
-    /// Dump every shared action of a specific kind. Pass `""` to
-    /// dump actions of every kind in one go.
+    /// Dump every shared action of a specific kind. Pass `""` for the
+    /// actions of every kind nlink has a builder for.
+    ///
+    /// The kernel dumps one kind at a time, and answers a request that
+    /// names none with nothing, which is what `""` used to return (#968).
+    /// `""` therefore asks once per kind, in the order of the kinds'
+    /// builders in this module; a kind whose module is not loaded has no
+    /// actions and adds none.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "dump_actions", kind = %kind))]
     pub async fn dump_actions(&self, kind: &str) -> Result<Vec<ActionMessage>> {
+        if !kind.is_empty() {
+            return self.dump_actions_of(kind).await;
+        }
+        let mut actions = Vec::new();
+        for kind in ACTION_KINDS {
+            actions.extend(self.dump_actions_of(kind).await?);
+        }
+        Ok(actions)
+    }
+
+    /// One `RTM_GETACTION` dump: the shared actions of `kind`.
+    async fn dump_actions_of(&self, kind: &str) -> Result<Vec<ActionMessage>> {
         let mut b = dump_request(NlMsgType::RTM_GETACTION);
         b.append(&TcaMsg::default());
 
         let tab = b.nest_start(TCA_ACT_TAB);
         let act = b.nest_start(1);
-        if !kind.is_empty() {
-            b.append_attr(TCA_ACT_KIND, kind.as_bytes());
-        }
+        b.append_attr(TCA_ACT_KIND, kind.as_bytes());
         b.nest_end(act);
         b.nest_end(tab);
 
@@ -6738,11 +6895,54 @@ fn parse_action_messages(msg: &[u8]) -> Vec<ActionMessage> {
     out
 }
 
+/// The action kinds nlink has a builder for: what
+/// [`Connection::dump_actions`] asks for when it is given no kind.
+const ACTION_KINDS: &[&str] = &[
+    "gact", "mirred", "police", "vlan", "mpls", "skbmod", "skbedit", "nat", "tunnel_key",
+    "connmark", "csum", "ctinfo", "ife", "gate", "sample", "ct", "pedit", "bpf", "simple",
+];
+
+/// The option attributes that carry a kind's parameters struct, which
+/// starts with the action's index (`struct tc_gen`, or `struct tc_police`):
+/// the kernel's `TCA_<KIND>_PARMS`, by whatever name the kind gives it.
+///
+/// It is not the first option attribute for every kind. act_ct dumps
+/// `TCA_CT_ACTION` first, act_pedit `TCA_PEDIT_KEYS_EX` when the keys are
+/// extended, act_ctinfo its `TCA_CTINFO_TM` (#967). `None` for a kind
+/// nlink does not know.
+fn parms_attrs(kind: &str) -> Option<&'static [u16]> {
+    use super::types::tc::action::{bpf_act, ctinfo, gate, ife, sample, simple_act};
+    Some(match kind {
+        "gact" => &[gact::TCA_GACT_PARMS],
+        "mirred" => &[mirred::TCA_MIRRED_PARMS],
+        "police" => &[police::TCA_POLICE_TBF],
+        "vlan" => &[vlan::TCA_VLAN_PARMS],
+        "mpls" => &[mpls::TCA_MPLS_PARMS],
+        "skbmod" => &[skbmod::TCA_SKBMOD_PARMS],
+        "skbedit" => &[skbedit::TCA_SKBEDIT_PARMS],
+        "nat" => &[nat::TCA_NAT_PARMS],
+        "tunnel_key" => &[tunnel_key::TCA_TUNNEL_KEY_PARMS],
+        "connmark" => &[connmark::TCA_CONNMARK_PARMS],
+        "csum" => &[csum::TCA_CSUM_PARMS],
+        "ctinfo" => &[ctinfo::TCA_CTINFO_ACT],
+        "ife" => &[ife::TCA_IFE_PARMS],
+        "gate" => &[gate::TCA_GATE_PARMS],
+        "sample" => &[sample::TCA_SAMPLE_PARMS],
+        "ct" => &[ct::TCA_CT_PARMS],
+        "pedit" => &[pedit::TCA_PEDIT_PARMS, pedit::TCA_PEDIT_PARMS_EX],
+        "bpf" => &[bpf_act::TCA_ACT_BPF_PARMS],
+        "simple" => &[simple_act::TCA_DEF_PARMS],
+        _ => return None,
+    })
+}
+
 /// Parse one action slot's attributes into an [`ActionMessage`].
 fn parse_one_action(slot: &[u8]) -> Option<ActionMessage> {
     let mut kind: Option<String> = None;
-    let mut index: u32 = 0;
+    let mut index: Option<u32> = None;
     let mut options_raw: Vec<u8> = Vec::new();
+    // Kernel-native endian (Plan 223).
+    let u32_of = |p: &[u8]| p.get(..4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
 
     let mut input = slot;
     while let Some((attr_type, payload, rest)) = next_nla(input) {
@@ -6752,37 +6952,33 @@ fn parse_one_action(slot: &[u8]) -> Option<ActionMessage> {
                 let bytes = payload.split(|&b| b == 0).next().unwrap_or(payload);
                 kind = Some(String::from_utf8_lossy(bytes).into_owned());
             }
-            TCA_ACT_INDEX if payload.len() >= 4 => {
-                // Plan 223 — TCA_ACT_INDEX payload is kernel native-endian.
-                index = u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            }
-            TCA_ACT_OPTIONS => {
-                options_raw = payload.to_vec();
-                // Some kernel versions also embed the index inside the
-                // kind-specific PARMS struct. If we didn't see a
-                // sibling TCA_ACT_INDEX, try to extract it from the
-                // first 4 bytes of the first sub-attr's payload.
-                if index == 0
-                    && let Some((_kind_attr, parms_payload, _)) = next_nla(payload)
-                    && parms_payload.len() >= 4
-                {
-                    // Plan 223 — kernel-native endian (see comment on
-                    // next_nla above).
-                    index = u32::from_ne_bytes([
-                        parms_payload[0],
-                        parms_payload[1],
-                        parms_payload[2],
-                        parms_payload[3],
-                    ]);
-                }
-            }
+            // Only a terse dump has it.
+            TCA_ACT_INDEX => index = u32_of(payload).or(index),
+            TCA_ACT_OPTIONS => options_raw = payload.to_vec(),
             _ => {}
+        }
+    }
+    let kind = kind?;
+
+    // A full dump carries the index nowhere but in the kind's parameters
+    // struct, whose first field it is. That attribute is found by its id:
+    // reading the first one, whatever it was, gave a ct action index 0.
+    if index.is_none()
+        && let Some(ids) = parms_attrs(&kind)
+    {
+        let mut options = &options_raw[..];
+        while let Some((attr_type, payload, rest)) = next_nla(options) {
+            options = rest;
+            if ids.contains(&attr_type) {
+                index = u32_of(payload);
+                break;
+            }
         }
     }
 
     Some(ActionMessage {
-        kind: kind?,
-        index,
+        kind,
+        index: index.unwrap_or(0),
         options_raw,
     })
 }
@@ -7035,8 +7231,10 @@ mod tests {
         let pass = GactAction::pass();
         assert_eq!(pass.action, action::TC_ACT_OK);
 
-        let random = GactAction::new(action::TC_ACT_OK).random_drop(10).build();
+        let random = GactAction::new(action::TC_ACT_OK).random_drop_one_in(10).build();
         assert_eq!(random.prob_type, gact::PGACT_NETRAND);
+        // One in ten, as the kernel reads it: not a share of 65535 (#960).
+        assert_eq!(random.prob_val, 10);
     }
 
     #[test]
@@ -7461,6 +7659,55 @@ mod tests {
         assert_eq!(parsed[1].index, 2);
     }
 
+    /// #967: a full dump has no `TCA_ACT_INDEX`; the index is the first
+    /// field of the kind's parameters struct, which is not the first option
+    /// attribute for ct, pedit with extended keys, or ctinfo.
+    #[test]
+    fn a_dumped_actions_index_comes_from_its_parms_attribute() {
+        use crate::netlink::types::tc::action::ctinfo;
+        // (kind, the attribute the kernel dumps first, the parms attribute)
+        let rows: &[(&str, u16, u16)] = &[
+            ("ct", ct::TCA_CT_ACTION, ct::TCA_CT_PARMS),
+            ("pedit", pedit::TCA_PEDIT_KEYS_EX, pedit::TCA_PEDIT_PARMS_EX),
+            ("pedit", pedit::TCA_PEDIT_KEYS_EX, pedit::TCA_PEDIT_PARMS),
+            ("ctinfo", ctinfo::TCA_CTINFO_TM, ctinfo::TCA_CTINFO_ACT),
+            ("gact", gact::TCA_GACT_PARMS, gact::TCA_GACT_PARMS),
+        ];
+        for (kind, first, parms) in rows {
+            let mut b = MessageBuilder::new(NlMsgType::RTM_NEWACTION, 0);
+            b.append(&TcaMsg::default());
+            let tab = b.nest_start(TCA_ACT_TAB);
+            let slot = b.nest_start(1);
+            b.append_attr(TCA_ACT_KIND, kind.as_bytes());
+            let opts = b.nest_start(TCA_ACT_OPTIONS);
+            if first != parms {
+                // Something whose first four bytes are not an index.
+                b.append_attr(*first, &0xdead_beef_u32.to_ne_bytes());
+            }
+            let mut gen_ = TcGen::new(7);
+            gen_.index = 41;
+            b.append_attr(*parms, gen_.as_bytes());
+            b.nest_end(opts);
+            b.nest_end(slot);
+            b.nest_end(tab);
+            let parsed = parse_action_messages(&b.finish());
+            assert_eq!(parsed.len(), 1, "{kind}");
+            assert_eq!(parsed[0].index, 41, "{kind}, parms in attribute {parms}");
+        }
+        // A kind nlink has no table entry for reports no index, not a guess.
+        let mut b = MessageBuilder::new(NlMsgType::RTM_NEWACTION, 0);
+        b.append(&TcaMsg::default());
+        let tab = b.nest_start(TCA_ACT_TAB);
+        let slot = b.nest_start(1);
+        b.append_attr(TCA_ACT_KIND, b"future");
+        let opts = b.nest_start(TCA_ACT_OPTIONS);
+        b.append_attr(1, &9u32.to_ne_bytes());
+        b.nest_end(opts);
+        b.nest_end(slot);
+        b.nest_end(tab);
+        assert_eq!(parse_action_messages(&b.finish())[0].index, 0);
+    }
+
     #[test]
     fn parse_action_messages_skips_truncated_input() {
         // Truncated frame (just the nlmsghdr) should yield zero
@@ -7519,6 +7766,41 @@ mod tests {
         assert_eq!(write_options_bytes(&a), write_options_bytes(&b));
     }
 
+    /// #968: a verdict has 28 bits for a goto's chain. A chain past them
+    /// was masked into them.
+    #[test]
+    fn a_goto_chain_past_28_bits_is_an_error() {
+        let last = (1u32 << 28) - 1;
+        let a = GactAction::parse_params(&["goto_chain", &last.to_string()]).unwrap();
+        assert_eq!(write_options_bytes(&a), write_options_bytes(&GactAction::goto_chain(last)));
+        assert_eq!(ActionConfig::to_params(&a).unwrap(), ["goto_chain", &last.to_string()]);
+
+        for past in [1u32 << 28, (1 << 28) + 5, u32::MAX] {
+            let err = GactAction::parse_params(&["goto_chain", &past.to_string()]).unwrap_err();
+            assert!(err.to_string().contains(&format!("gact: goto_chain {past} is out of range")), "{err}");
+            let built = GactAction::goto_chain(past);
+            let mut b = MessageBuilder::new(0, 0);
+            let err = ActionConfig::write_options(&built, &mut b).unwrap_err();
+            assert!(err.to_string().contains("out of range"), "{err}");
+            assert!(ActionConfig::to_params(&built).is_err());
+        }
+    }
+
+    /// Every kind `dump_actions("")` asks for is one whose index nlink can
+    /// read, and the other way round.
+    #[test]
+    fn the_kinds_dumped_are_the_kinds_known() {
+        for kind in ACTION_KINDS {
+            assert!(parms_attrs(kind).is_some(), "{kind}");
+        }
+        let mut sorted = ACTION_KINDS.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ACTION_KINDS.len(), "a kind is listed twice");
+        assert_eq!(ACTION_KINDS.len(), 19, "a kind added to `parms_attrs` goes in `ACTION_KINDS` too");
+        assert!(parms_attrs("nope").is_none());
+    }
+
     #[test]
     fn gact_parse_params_random_determ() {
         let a = GactAction::parse_params(&["pass", "random", "determ", "drop", "10"]).unwrap();
@@ -7527,10 +7809,17 @@ mod tests {
     }
 
     #[test]
-    fn gact_parse_params_random_netrand_percent() {
+    fn gact_parse_params_random_netrand_is_one_in_n() {
         let a = GactAction::parse_params(&["pass", "random", "netrand", "drop", "25"]).unwrap();
-        let b = GactAction::pass().random(25, action::TC_ACT_SHOT);
+        let b = GactAction::pass().random_one_in(25, action::TC_ACT_SHOT);
         assert_eq!(write_options_bytes(&a), write_options_bytes(&b));
+        assert_eq!(a.prob_val, 25);
+        // tc's limit, for both kinds.
+        for kind in ["netrand", "determ"] {
+            let err = GactAction::parse_params(&["pass", "random", kind, "drop", "10001"]).unwrap_err();
+            assert!(err.to_string().contains("at most 10000"), "{err}");
+            GactAction::parse_params(&["pass", "random", kind, "drop", "10000"]).unwrap();
+        }
     }
 
     #[test]
@@ -7615,6 +7904,21 @@ mod tests {
     fn vlan_parse_params_id_out_of_range_errors() {
         let err = VlanAction::parse_params(&["push", "5000"]).unwrap_err();
         assert!(err.to_string().contains("out of range"));
+    }
+
+    /// #964: these three panicked at an `expect`.
+    #[test]
+    fn vlan_parse_params_push_or_modify_without_an_id_errors() {
+        for (line, word) in [
+            (&["push"][..], "push"),
+            (&["push", "priority", "3"], "push"),
+            (&["modify", "protocol", "802.1ad"], "modify"),
+        ] {
+            let err = VlanAction::parse_params(line).unwrap_err().to_string();
+            assert!(err.contains(&format!("vlan: {word} requires `id <vid>`")), "{line:?}: {err}");
+        }
+        // The id may come anywhere, as tc takes it.
+        VlanAction::parse_params(&["push", "priority", "3", "id", "100"]).unwrap();
     }
 
     #[test]
@@ -8527,7 +8831,8 @@ mod tests {
 
     #[test]
     fn pedit_parse_raw_offset_with_size_and_retain() {
-        // `munge offset 12 u32 set 0x0a000001 retain 0xffffffff`
+        // `retain` names the bits to write, so all of them is mask 0: the
+        // whole word. It was sent as the bits to keep (#962).
         let parsed = PeditAction::parse_params(&[
             "munge",
             "offset",
@@ -8540,18 +8845,70 @@ mod tests {
         ])
         .unwrap();
         let built = PeditAction::new()
-            .set_raw(pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK, 12, 0x0a00_0001, 0xffff_ffff)
+            .set_raw(pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK, 12, 0x0a00_0001, 0)
             .action(action::TC_ACT_OK);
         assert_eq!(write_options_bytes(&parsed), write_options_bytes(&built));
     }
 
+    /// #962: a raw edit is the key tc's `pack_key8/16/32` make: the value
+    /// in its bytes of the word, the other bytes kept, the offset aligned
+    /// down. Each row is (line, offset, value, mask) as `tc -d` prints it.
     #[test]
-    fn pedit_parse_raw_offset_add_defaults_mask_zero() {
-        let parsed = PeditAction::parse_params(&["munge", "offset", "8", "add", "1"]).unwrap();
-        let built = PeditAction::new()
-            .add_raw(pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK, 8, 1, 0)
-            .action(action::TC_ACT_OK);
-        assert_eq!(write_options_bytes(&parsed), write_options_bytes(&built));
+    fn pedit_raw_offsets_pack_as_tc_packs_them() {
+        let rows: &[(&[&str], u32, u32, u32)] = &[
+            (&["offset", "8", "u8", "set", "5"], 8, 0x0500_0000, 0x00ff_ffff),
+            (&["offset", "9", "u8", "set", "6"], 8, 0x0006_0000, 0xff00_ffff),
+            (&["offset", "11", "u8", "set", "0xff"], 8, 0x0000_00ff, 0xffff_ff00),
+            (&["offset", "1", "u8", "set", "0xb8", "retain", "0xfc"], 0, 0x00b8_0000, 0xff03_ffff),
+            (&["offset", "2", "u16", "set", "1500"], 0, 1500, 0xffff_0000),
+            (&["offset", "0", "u16", "set", "0x4500"], 0, 0x4500_0000, 0x0000_ffff),
+            (&["offset", "5", "u16", "set", "0x1234"], 4, 0x0012_3400, 0xff00_00ff),
+            (&["offset", "12", "u32", "set", "0x0a000001"], 12, 0x0a00_0001, 0),
+            (
+                &["offset", "0", "u32", "set", "0x00b80000", "retain", "0x00fc0000"],
+                0,
+                0x00b8_0000,
+                0xff03_ffff,
+            ),
+            // A value outside `retain` is cut to it, as tc cuts it.
+            (&["offset", "0", "u32", "set", "0xffffffff", "retain", "0xff"], 0, 0xff, 0xffff_ff00),
+        ];
+        let network = pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_NETWORK;
+        for (line, off, val, mask) in rows {
+            let mut words = vec!["munge"];
+            words.extend_from_slice(line);
+            let parsed = PeditAction::parse_params(&words).unwrap();
+            let built = PeditAction::new().set_raw(network, *off, *val, *mask).action(action::TC_ACT_OK);
+            assert_eq!(parsed.keys, built.keys, "{line:?}");
+        }
+        let add = PeditAction::parse_params(&["munge", "offset", "8", "u8", "add", "0xff"]).unwrap();
+        let built = PeditAction::new().add_raw(network, 8, 0xff00_0000, 0x00ff_ffff);
+        assert_eq!(add.keys, built.keys);
+
+        for bad in [
+            // tc requires the width; without one a `retain` written for the
+            // old meaning would be read with the new.
+            &["munge", "offset", "8", "set", "5"][..],
+            &["munge", "offset", "8", "u8", "set", "256"],
+            &["munge", "offset", "8", "u16", "set", "0x10000"],
+            &["munge", "offset", "7", "u16", "set", "1"],
+            &["munge", "offset", "6", "u32", "set", "1"],
+            &["munge", "offset", "8", "u8", "at", "0", "offmask", "0xf", "shift", "2", "set", "1"],
+            &["munge", "offset", "8", "u8", "invert"],
+        ] {
+            let err = PeditAction::parse_params(bad).unwrap_err();
+            assert!(err.to_string().contains("pedit: "), "{bad:?}: {err}");
+        }
+    }
+
+    /// #962: a source MAC starts in the middle of a word. tc's `pack_mac`
+    /// writes its first two bytes in the low half of the word at 4, then
+    /// the word at 8; keys at 6 and 10 are refused by the kernel.
+    #[test]
+    fn pedit_eth_src_is_two_aligned_keys() {
+        let a = PeditAction::new().set_eth_src([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let keys: Vec<(u32, u32, u32)> = a.keys.iter().map(|k| (k.off, k.val, k.mask)).collect();
+        assert_eq!(keys, [(4, 0x0000_0211, 0xffff_0000), (8, 0x2233_4455, 0)]);
     }
 
     #[test]
@@ -8642,19 +8999,18 @@ mod params_tests {
             GactAction::stolen(),
             GactAction::new(action::TC_ACT_UNSPEC),
             GactAction::goto_chain(7),
-            GactAction::pass().random_drop(25),
-            GactAction::pass().random(100, action::TC_ACT_PIPE),
+            GactAction::pass().random_drop_one_in(25),
+            GactAction::pass().random_one_in(100, action::TC_ACT_PIPE),
             GactAction::drop().deterministic(10, action::TC_ACT_OK),
         ] {
             round_trips(a);
         }
         assert_eq!(
-            round_trips(GactAction::pass().random_drop(25)),
+            round_trips(GactAction::pass().random_drop_one_in(25)),
             ["pass", "random", "netrand", "drop", "25"]
         );
-        // A probability no percentage scales to has no token.
-        let mut odd = GactAction::pass().random_drop(25);
-        odd.prob_val += 1;
+        // A value over tc's limit has no token.
+        let odd = GactAction::pass().random_drop_one_in(10001);
         assert!(ActionConfig::to_params(&odd).is_err());
         assert!(ActionConfig::to_params(&GactAction::new(action::TC_ACT_TRAP)).is_err());
     }
@@ -8666,8 +9022,12 @@ mod params_tests {
         use crate::netlink::types::tc::action::{is_goto_chain, tc_act_chain, tc_act_goto_chain};
         assert!(!is_goto_chain(action::TC_ACT_UNSPEC));
         assert!(!is_goto_chain(action::TC_ACT_JUMP | 1));
-        assert!(is_goto_chain(tc_act_goto_chain(7)));
-        assert_eq!(tc_act_chain(tc_act_goto_chain(1 << 24)), 1 << 24);
+        assert!(is_goto_chain(tc_act_goto_chain(7).unwrap()));
+        assert_eq!(tc_act_chain(tc_act_goto_chain(1 << 24).unwrap()), 1 << 24);
+        // 28 bits, and no more (#968): the next chain used to wrap to 0.
+        assert_eq!(tc_act_chain(tc_act_goto_chain((1 << 28) - 1).unwrap()), (1 << 28) - 1);
+        assert_eq!(tc_act_goto_chain(1 << 28), None);
+        assert_eq!(tc_act_goto_chain(u32::MAX), None);
     }
 
     #[test]
@@ -8732,7 +9092,7 @@ mod params_tests {
             round_trips(p().conform_pipe()),
             ["rate", "8mbit", "burst", "32kib", "mtu", "2047b", "conform", "pipe", "exceed", "drop"]
         );
-        assert!(ActionConfig::to_params(&p().exceed(action::tc_act_goto_chain(1))).is_err());
+        assert!(ActionConfig::to_params(&p().exceed(action::tc_act_goto_chain(1).unwrap())).is_err());
     }
 
     #[test]
@@ -8754,7 +9114,7 @@ mod params_tests {
         // What `parse_params` refuses, the writer does too.
         assert!(ActionConfig::to_params(&VlanAction::push(5000)).is_err());
         assert!(ActionConfig::to_params(&VlanAction::pop().priority(8)).is_err());
-        let goto = VlanAction::pop().action(action::tc_act_goto_chain(2));
+        let goto = VlanAction::pop().action(action::tc_act_goto_chain(2).unwrap());
         assert!(ActionConfig::to_params(&goto).is_err());
     }
 
@@ -9091,7 +9451,7 @@ mod params_tests {
         );
         assert_eq!(
             round_trips(PeditAction::new().add_raw(network, 8, 0xff00_0000, 0x00ff_ffff)),
-            ["munge", "offset", "8", "add", "0xff000000", "retain", "0xffffff", "pipe"]
+            ["munge", "offset", "8", "u32", "add", "0xff000000", "retain", "0xff000000", "pipe"]
         );
         for a in [
             PeditAction::new()
@@ -9109,11 +9469,27 @@ mod params_tests {
         ] {
             round_trips(a);
         }
+        // A source MAC, alone and beside a destination, which shares the
+        // word at 4 with it (#962).
+        assert_eq!(
+            round_trips(PeditAction::new().set_eth_src([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])),
+            ["munge", "eth", "src", "set", "02:11:22:33:44:55", "pipe"]
+        );
+        assert_eq!(
+            round_trips(PeditAction::new().set_eth_dst([2, 0, 0, 0, 0, 1]).set_eth_src([2, 0, 0, 0, 0, 2])),
+            [
+                "munge", "eth", "dst", "set", "02:00:00:00:00:01", "munge", "eth", "src", "set",
+                "02:00:00:00:00:02", "pipe"
+            ]
+        );
         assert!(ActionConfig::to_params(&PeditAction::new()).is_err());
         // `munge offset` edits the network header; a raw edit of another
         // that no field's setter writes has no token.
         let tcp = pedit::TCA_PEDIT_KEY_EX_HDR_TYPE_TCP;
         assert!(ActionConfig::to_params(&PeditAction::new().set_raw(tcp, 4, 1, 0)).is_err());
+        // Nor has a key off a word boundary, or one that flips kept bits.
+        assert!(ActionConfig::to_params(&PeditAction::new().set_raw(network, 6, 1, 0)).is_err());
+        assert!(ActionConfig::to_params(&PeditAction::new().set_raw(network, 8, 0xff, 0xff)).is_err());
     }
 
     #[test]
@@ -9165,7 +9541,7 @@ mod params_tests {
         let mac = [0x02, 0, 0, 0, 0, 0x01];
         let net = Ipv4Addr::new(10, 0, 0, 0);
         let actions: Vec<Box<dyn ActionConfigDyn>> = vec![
-            Box::new(GactAction::pass().random_drop(25)),
+            Box::new(GactAction::pass().random_drop_one_in(25)),
             Box::new(MirredAction::mirror_to_ingress(7).action(action::TC_ACT_SHOT)),
             Box::new(PoliceAction::new().rate(Rate::mbit(8)).burst(Bytes::kib(32))),
             Box::new(VlanAction::push(100).qinq()),
