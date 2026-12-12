@@ -71,6 +71,170 @@ async fn netlink_sockets_are_listed_with_their_port_ids_and_groups() -> nlink::R
     Ok(())
 }
 
+/// A TCP client connected to `127.0.0.1:port` with `TCP_FASTOPEN_CONNECT`
+/// set. With no cookie for the server, which a new namespace never has,
+/// the kernel records why fast open did not happen and connects as usual.
+#[cfg(feature = "sockdiag")]
+fn fastopen_client(port: u16) -> std::net::TcpStream {
+    use std::os::fd::FromRawFd;
+
+    let one: libc::c_int = 1;
+    let addr = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: socket calls on an fd this function owns, with pointers to
+    // locals of the size each call is told; the fd is handed to the
+    // TcpStream, which closes it.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let rc = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_FASTOPEN_CONNECT,
+            (&raw const one).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        assert_eq!(rc, 0, "TCP_FASTOPEN_CONNECT: {}", std::io::Error::last_os_error());
+        let rc = libc::connect(
+            fd,
+            (&raw const addr).cast(),
+            size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        );
+        assert_eq!(rc, 0, "connect: {}", std::io::Error::last_os_error());
+        std::net::TcpStream::from_raw_fd(fd)
+    }
+}
+
+/// #974: a socket's window scales and its app-limited flag are the ones
+/// `ss -ti` prints. `tcp_info` packs them in two bytes of bitfields:
+/// `tcpi_snd_wscale : 4, tcpi_rcv_wscale : 4`, then
+/// `tcpi_delivery_rate_app_limited : 1, tcpi_fastopen_client_fail : 2`.
+/// `snd_wscale()` and `rcv_wscale()` were each other's nibble, and the
+/// flag was "the byte is not 0", so a client whose fast open had failed
+/// was always app-limited.
+///
+/// The listener's receive buffer is small and locked, so the server
+/// offers window scale 0 where the client offers its default: the two
+/// differ. And the server never reads, so the client's send stalls on the
+/// peer's window with data still queued, which is not app-limited.
+#[cfg(feature = "sockdiag")]
+#[tokio::test]
+async fn tcp_info_reads_its_window_scales_and_app_limited_flag_as_ss_does() -> nlink::Result<()> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    use nlink::netlink::SockDiag;
+    use nlink::sockdiag::SocketFilter;
+
+    use crate::common::traffic::{in_ns, lo_up};
+
+    require_root!();
+    let ns = TestNamespace::new("rg-tcpinfo")?;
+    lo_up(&ns).await?;
+
+    let (listener, mut client) = in_ns(&ns, || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let small: libc::c_int = 16384;
+        // SAFETY: a setsockopt on the listener's own fd, with a pointer to
+        // a local of the size it is told.
+        let rc = unsafe {
+            libc::setsockopt(
+                listener.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const small).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "SO_RCVBUF: {}", std::io::Error::last_os_error());
+        let port = listener.local_addr().expect("the listener's address").port();
+        (listener, fastopen_client(port))
+    });
+    let port = listener.local_addr().expect("the listener's address").port();
+    let (_server, _) = listener.accept().expect("accept");
+    client.set_nonblocking(true).expect("nonblocking");
+
+    let diag: Connection<SockDiag> = Connection::new_in(ns.name())?;
+    let filter = SocketFilter::tcp().connected().remote_port(port).with_tcp_info().build();
+    let dport = format!("= :{port}");
+
+    // Fill the peer's window and the send buffer, until the kernel has a
+    // delivery-rate sample from a moment the application was not the
+    // limit. `ss` says when.
+    let chunk = [0u8; 65536];
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (ss, info) = loop {
+        while client.write(&chunk).is_ok() {}
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ss = ns.exec("ss", &["-tin", "dport", &dport])?;
+        // Read after `ss`: a flag that changed in between shows next round.
+        let got = diag.query(&filter).await?;
+        let info = got
+            .iter()
+            .filter_map(|s| s.as_inet())
+            .find_map(|s| s.tcp_info.clone())
+            .expect("the client socket's tcp_info");
+        if !ss.contains("app_limited") && ss.contains("wscale:") {
+            break (ss, info);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stalled send never read as not app-limited: {ss}"
+        );
+    };
+
+    let shown = ss
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("wscale:"))
+        .expect("ss prints the window scales");
+    let (snd, rcv) = shown.split_once(',').expect("wscale:<snd>,<rcv>");
+    assert_ne!(snd, rcv, "the two scales differ, or the test cannot tell them apart: {ss}");
+    assert_eq!(
+        (info.snd_wscale().to_string(), info.rcv_wscale().to_string()),
+        (snd.to_string(), rcv.to_string()),
+        "snd_wscale and rcv_wscale are what ss prints as wscale:{shown}"
+    );
+    assert!(
+        !info.delivery_rate_app_limited,
+        "ss does not call the socket app-limited, and neither does tcp_info: {ss}"
+    );
+    // The two bits next to that flag: the client asked for fast open and
+    // had no cookie. `ss` does not print it; the kernel's own TCP_INFO does.
+    assert_eq!(
+        info.fastopen_client_fail,
+        nlink::sockdiag::TcpFastopenClientFail::CookieUnavailable,
+        "{info:?}"
+    );
+    let mut raw = [0u8; 104];
+    let mut len = raw.len() as libc::socklen_t;
+    // SAFETY: getsockopt into a buffer of the length it is told.
+    let rc = unsafe {
+        libc::getsockopt(
+            client.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            raw.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    assert_eq!(rc, 0, "TCP_INFO: {}", std::io::Error::last_os_error());
+    assert_eq!(
+        (info.wscale, info.options),
+        (raw[6], raw[5]),
+        "sock_diag and getsockopt(TCP_INFO) report the same bytes"
+    );
+    if cfg!(target_endian = "little") {
+        assert_eq!(raw[7], 0x02, "not app-limited (bit 0), no cookie (1 in bits 1-2)");
+    }
+    Ok(())
+}
+
 const SRC: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 const DST: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
 

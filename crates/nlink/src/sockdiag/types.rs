@@ -141,6 +141,39 @@ impl Protocol {
     }
 }
 
+/// Why a client's TCP fast open did not happen: `enum
+/// tcp_fastopen_client_fail` (`linux/tcp.h`), what
+/// [`TcpInfo::fastopen_client_fail`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+#[repr(u8)]
+pub enum TcpFastopenClientFail {
+    /// Nothing recorded: the socket did not ask for fast open, or it
+    /// worked.
+    #[default]
+    StatusUnspec = 0,
+    /// The client had no cookie for this server, so the SYN carried a
+    /// cookie request and no data.
+    CookieUnavailable = 1,
+    /// The SYN-ACK did not acknowledge the data the SYN carried.
+    DataNotAcked = 2,
+    /// The SYN was retransmitted, and the SYN-ACK to that did not
+    /// acknowledge the data.
+    SynRetransmitted = 3,
+}
+
+impl TcpFastopenClientFail {
+    /// From the two bits `tcp_info` gives it.
+    pub(crate) fn from_bits(bits: u8) -> Self {
+        match bits & 0x03 {
+            1 => Self::CookieUnavailable,
+            2 => Self::DataNotAcked,
+            3 => Self::SynRetransmitted,
+            _ => Self::StatusUnspec,
+        }
+    }
+}
+
 /// TCP socket states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -408,8 +441,13 @@ pub struct TcpInfo {
     pub options: u8,
     /// Send/receive window scale.
     pub wscale: u8,
-    /// Delivery rate app limited flag.
+    /// Delivery rate app limited flag: the latest delivery-rate sample was
+    /// taken while the application, not the network or the peer's window,
+    /// limited the sender. `ss -i` prints `app_limited`.
     pub delivery_rate_app_limited: bool,
+    /// Why this client's TCP fast open did not happen, if it asked for
+    /// one: `tcpi_fastopen_client_fail` (kernel 5.5+).
+    pub fastopen_client_fail: TcpFastopenClientFail,
 
     /// Retransmit timeout (usec).
     pub rto: u32,
@@ -679,14 +717,32 @@ impl TcpInfo {
         }
     }
 
-    /// Get the send window scale (high nibble of wscale).
+    /// The window scale the peer offered, which this socket applies to
+    /// the windows it is sent: `tcpi_snd_wscale`, the first number of
+    /// `ss -i`'s `wscale:<snd>,<rcv>`.
+    ///
+    /// `tcp_info` declares it as `__u8 tcpi_snd_wscale : 4,
+    /// tcpi_rcv_wscale : 4`. A bitfield declared first is in the low bits
+    /// on a little-endian machine and in the high bits on a big-endian
+    /// one. Until 0.34 this returned the high nibble everywhere, so on
+    /// little-endian the two accessors were each other's (#974).
     pub fn snd_wscale(&self) -> u8 {
-        self.wscale >> 4
+        if cfg!(target_endian = "little") {
+            self.wscale & 0x0f
+        } else {
+            self.wscale >> 4
+        }
     }
 
-    /// Get the receive window scale (low nibble of wscale).
+    /// The window scale this socket offered: `tcpi_rcv_wscale`, the
+    /// second number of `ss -i`'s `wscale:<snd>,<rcv>`. See
+    /// [`snd_wscale`](Self::snd_wscale).
     pub fn rcv_wscale(&self) -> u8 {
-        self.wscale & 0x0f
+        if cfg!(target_endian = "little") {
+            self.wscale >> 4
+        } else {
+            self.wscale & 0x0f
+        }
     }
 }
 

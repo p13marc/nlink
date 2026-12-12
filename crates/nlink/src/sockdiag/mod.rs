@@ -107,5 +107,6 @@ pub use rate::{SocketRate, SocketRateTracker};
 pub use socket::{InetSocket, NetlinkSocket, PacketSocket, SocketInfo, UnixSocket};
 pub use types::{
     AddressFamily, BbrInfo, CcInfo, DctcpInfo, DestroyError, DestroyResult, InetExtension,
-    Protocol, SocketState, SocketSummary, TcpInfo, TcpState, TcpSummary, UnixShow, VegasInfo,
+    Protocol, SocketState, SocketSummary, TcpFastopenClientFail, TcpInfo, TcpState, TcpSummary,
+    UnixShow, VegasInfo,
 };

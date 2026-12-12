@@ -81,6 +81,7 @@ InetExtension = INET_DIAG
 # the only place the values are exported to userspace.
 TcpState = BPF_TCP
     Unknown -> !skip
+TcpFastopenClientFail = TFO
 UnixShow = UDIAG_SHOW
     RqLen -> RQLEN
     MemInfo -> MEMINFO

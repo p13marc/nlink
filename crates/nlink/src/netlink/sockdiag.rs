@@ -36,7 +36,7 @@ pub use crate::sockdiag::{
     socket::{InetSocket, SocketInfo, UnixSocket, UnixType},
     types::{
         AddressFamily, BbrInfo, CcInfo, DctcpInfo, MemInfo, Protocol as InetProtocol, SocketState,
-        SocketSummary, TcpInfo, TcpState, Timer, VegasInfo,
+        SocketSummary, TcpFastopenClientFail, TcpInfo, TcpState, Timer, VegasInfo,
     },
 };
 
@@ -1495,7 +1495,17 @@ fn parse_tcp_info(data: &[u8]) -> TcpInfo {
     info.backoff = data[4];
     info.options = data[5];
     info.wscale = data[6];
-    info.delivery_rate_app_limited = data[7] != 0;
+    // `__u8 tcpi_delivery_rate_app_limited : 1, tcpi_fastopen_client_fail
+    // : 2`: declared first is the low bit on little-endian and the high
+    // bit on big-endian. "The byte is not 0" called every client whose
+    // fast open had failed app-limited (#974).
+    let (app_limited, fastopen_fail) = if cfg!(target_endian = "little") {
+        (data[7] & 0x01, data[7] >> 1)
+    } else {
+        (data[7] >> 7, data[7] >> 5)
+    };
+    info.delivery_rate_app_limited = app_limited != 0;
+    info.fastopen_client_fail = TcpFastopenClientFail::from_bits(fastopen_fail);
 
     info.rto = u32::from_ne_bytes([data[8], data[9], data[10], data[11]]);
     // ATO at 12-15 (skip)
@@ -2094,6 +2104,45 @@ mod tcp_info_tests {
         buf[200..208].copy_from_slice(&12345u64.to_ne_bytes());
         let info = parse_tcp_info(&buf);
         assert_eq!(info.bytes_sent, 0, "partial 4.19 block must be ignored");
+    }
+
+    /// #974: bytes 6 and 7 of `tcp_info` are bitfields. On little-endian
+    /// the field declared first is in the low bits: byte 6 is
+    /// `rcv_wscale << 4 | snd_wscale`, byte 7 is `fastopen_client_fail <<
+    /// 1 | app_limited`. On big-endian both are the other way round.
+    #[test]
+    fn parse_tcp_info_reads_its_bitfields() {
+        let byte = |low: u8, low_bits: u32, high: u8, high_bits: u32| {
+            if cfg!(target_endian = "little") {
+                high << low_bits | low
+            } else {
+                low << (8 - low_bits) | high << (8 - low_bits - high_bits)
+            }
+        };
+        for (snd, rcv, limited, fail, want) in [
+            (0u8, 7u8, 0u8, 1u8, TcpFastopenClientFail::CookieUnavailable),
+            (9, 2, 1, 0, TcpFastopenClientFail::StatusUnspec),
+            (7, 7, 0, 2, TcpFastopenClientFail::DataNotAcked),
+            (3, 14, 1, 3, TcpFastopenClientFail::SynRetransmitted),
+        ] {
+            let mut buf = vec![0u8; 104];
+            buf[6] = byte(snd, 4, rcv, 4);
+            buf[7] = byte(limited, 1, fail, 2);
+            let info = parse_tcp_info(&buf);
+            assert_eq!((info.snd_wscale(), info.rcv_wscale()), (snd, rcv));
+            assert_eq!(info.delivery_rate_app_limited, limited == 1, "byte 7 = {:#04x}", buf[7]);
+            assert_eq!(info.fastopen_client_fail, want, "byte 7 = {:#04x}", buf[7]);
+        }
+        // What a 6.12 kernel reported for the client in the integration
+        // test: scales 0 and 7, not app-limited, no cookie.
+        if cfg!(target_endian = "little") {
+            let mut buf = vec![0u8; 104];
+            (buf[6], buf[7]) = (0x70, 0x02);
+            let info = parse_tcp_info(&buf);
+            assert_eq!((info.snd_wscale(), info.rcv_wscale()), (0, 7));
+            assert!(!info.delivery_rate_app_limited);
+            assert_eq!(info.fastopen_client_fail, TcpFastopenClientFail::CookieUnavailable);
+        }
     }
 }
 
