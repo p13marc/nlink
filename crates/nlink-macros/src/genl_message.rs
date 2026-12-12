@@ -228,6 +228,11 @@ enum WireKind {
     /// the nested payload. Must be wrapped in `Option<T>` because
     /// nested-group structs typically don't derive `Default`.
     Nested { type_path: Box<Type> },
+    /// A repeated nested group — `Vec<T>` with `nested`. The kernel
+    /// emits the same nest once per element (a YNL `multi-attr` nest:
+    /// a DPLL pin's `parent-device`, one per device it is attached to).
+    /// Parse pushes each occurrence; emit writes one nest per element.
+    RepeatedNested { type_path: Box<Type> },
     Optional(Box<WireKind>),
 }
 
@@ -355,6 +360,9 @@ impl WireKind {
             }
             Self::Bitflags { type_path, .. } => quote! { #type_path },
             Self::Nested { type_path } => quote! { #type_path },
+            Self::RepeatedNested { type_path } => {
+                quote! { ::std::vec::Vec<#type_path> }
+            }
             Self::Optional(inner) => {
                 let inner_ty = inner.type_token();
                 quote! { ::core::option::Option<#inner_ty> }
@@ -378,7 +386,9 @@ impl WireKind {
                 // Optional, whose arm below returns None.
                 quote! { unreachable!("bare-Enum WireKind reached default_expr") }
             }
-            Self::RepeatedEnum { .. } => quote! { ::std::vec::Vec::new() },
+            Self::RepeatedEnum { .. } | Self::RepeatedNested { .. } => {
+                quote! { ::std::vec::Vec::new() }
+            }
             Self::Bitflags { type_path, repr } => {
                 // Default = empty / all-zero bits via from_bits_retain(0).
                 // Sidesteps requiring `Default` on the user's type.
@@ -423,6 +433,10 @@ impl WireKind {
                 // parse_arm dispatches directly through
                 // `T::read_attrs`. Defensive placeholder.
                 quote! { compile_error!("internal: Nested in parse_fn") }
+            }
+            Self::RepeatedNested { .. } => {
+                // As for Nested: parse_arm calls `T::read_attrs`.
+                quote! { compile_error!("internal: RepeatedNested in parse_fn") }
             }
             Self::Optional(inner) => inner.parse_fn(),
         }
@@ -485,6 +499,10 @@ impl WireKind {
                 // never called for this variant. Defensive arm in
                 // case a future refactor routes it here.
                 quote! { compile_error!("internal: RepeatedEnum in emit_call_inner") }
+            }
+            Self::RepeatedNested { .. } => {
+                // Likewise handled by FieldSpec::emit_call's loop.
+                quote! { compile_error!("internal: RepeatedNested in emit_call_inner") }
             }
             Self::Bitflags { repr, .. } => {
                 // Write field.bits() directly — bitflags' `.bits()`
@@ -679,6 +697,16 @@ impl FieldSpec {
                     }
                 }
             }
+            WireKind::RepeatedNested { .. } => {
+                // One nest per element. NLA_F_NESTED = 0x8000.
+                quote! {
+                    for __v in self.#ident.iter() {
+                        let __nest = #builder.nest_start(((#attr) as u16) | 0x8000u16);
+                        ::nlink::macros::NetlinkAttrs::write_attrs(__v, #builder)?;
+                        #builder.nest_end(__nest);
+                    }
+                }
+            }
             other => {
                 let value_expr = if other.needs_reference_on_emit() {
                     quote! { &self.#ident }
@@ -757,6 +785,13 @@ impl FieldSpec {
                     {
                         #ident.push(__decoded);
                     }
+                }
+            },
+            WireKind::RepeatedNested { type_path } => quote! {
+                // The same nest once per element; NLA_F_NESTED masked
+                // off as for a single nest.
+                __ty if (__ty & !0x8000u16) == (#attr) as u16 => {
+                    #ident.push(<#type_path as ::nlink::macros::NetlinkAttrs>::read_attrs(__attr_payload)?);
                 }
             },
             WireKind::Bitflags { type_path, .. } => quote! {
@@ -882,6 +917,12 @@ fn classify_type_inner(
             })?;
             if inner_last.ident == "u8" {
                 return Ok(WireKind::Bytes);
+            }
+            // Vec<MyAttrs> + `nested` = the same nest once per element.
+            if nested {
+                return Ok(WireKind::RepeatedNested {
+                    type_path: Box::new(inner.clone()),
+                });
             }
             if let Some((repr, WidthKind::Enum)) = width_hint {
                 return Ok(WireKind::RepeatedEnum {

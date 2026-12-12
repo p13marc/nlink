@@ -195,27 +195,78 @@ impl DpllDeviceReply {
 // Pin-side nested attribute groups
 // ============================================================
 
-/// Inner block of `DPLL_A_PIN_PARENT_DEVICE` — links a pin to
-/// its parent device with a per-link connection state.
+/// One `DPLL_A_PIN_PARENT_DEVICE` nest: a pin as one DPLL device sees
+/// it.
 ///
-/// Wire shape: nested attribute group inside the pin reply.
+/// A pin can be attached to several devices (an EEC and a PPS DPLL
+/// sharing one input is the usual case), and its direction, priority,
+/// state and phase offset are per device. The kernel sends one nest per
+/// device and takes the same shape in a `pin-set`: `parent_id` names the
+/// device, the other fields are what to change on it.
+///
+/// These were read and written at the top level of the pin message, where
+/// the kernel neither puts nor looks for them (#978).
 #[derive(NetlinkAttrs, Debug, Default, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DpllPinParentDevice {
-    /// Parent device's numeric ID.
+    /// The device's id.
     #[genl_attr(DpllPinAttr::ParentId)]
     pub parent_id: u32,
-    /// Connection state from this pin to the parent device.
-    /// `Option<>` because the kernel may report a parenting link
-    /// without an active state (e.g., disabled parent).
+    /// Direction (input / output) on this device.
+    #[genl_attr(DpllPinAttr::Direction, repr = "u32")]
+    pub direction: Option<DpllPinDirection>,
+    /// Selection priority on this device (lower wins).
+    #[genl_attr(DpllPinAttr::Prio)]
+    pub prio: Option<u32>,
+    /// State on this device.
     #[genl_attr(DpllPinAttr::State, repr = "u32")]
     pub state: Option<DpllPinState>,
+    /// Measured phase offset against this device (attoseconds × 1000;
+    /// [`Self::phase_offset_ns`] for nanoseconds). Kernel `s64`.
+    #[genl_attr(DpllPinAttr::PhaseOffset)]
+    pub phase_offset: Option<i64>,
 }
 
-/// Inner block of `DPLL_A_PIN_PARENT_PIN` — chains a pin to
-/// another pin (mux selection).
-///
-/// Wire shape: nested attribute group inside the pin reply.
+impl DpllPinParentDevice {
+    /// The pin on device `parent_id`, with nothing to change yet: for a
+    /// [`DpllPinSetRequest`].
+    pub fn new(parent_id: u32) -> Self {
+        Self {
+            parent_id,
+            ..Self::default()
+        }
+    }
+
+    /// Set the direction on this device.
+    #[must_use]
+    pub fn direction(mut self, direction: DpllPinDirection) -> Self {
+        self.direction = Some(direction);
+        self
+    }
+
+    /// Set the selection priority on this device.
+    #[must_use]
+    pub fn prio(mut self, prio: u32) -> Self {
+        self.prio = Some(prio);
+        self
+    }
+
+    /// Set the state on this device.
+    #[must_use]
+    pub fn state(mut self, state: DpllPinState) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    /// Phase offset in nanoseconds, if reported. Applies the kernel's
+    /// `DPLL_PHASE_OFFSET_DIVIDER = 1000`.
+    pub fn phase_offset_ns(&self) -> Option<i64> {
+        self.phase_offset.map(|p| p / super::DPLL_PHASE_OFFSET_DIVIDER)
+    }
+}
+
+/// One `DPLL_A_PIN_PARENT_PIN` nest: a pin's state on a parent (mux)
+/// pin. One nest per parent pin; the same shape in a `pin-set`.
 #[derive(NetlinkAttrs, Debug, Default, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DpllPinParentPin {
@@ -225,6 +276,54 @@ pub struct DpllPinParentPin {
     /// Connection state from this pin to the parent pin.
     #[genl_attr(DpllPinAttr::State, repr = "u32")]
     pub state: Option<DpllPinState>,
+}
+
+impl DpllPinParentPin {
+    /// The pin on parent pin `parent_id`: for a [`DpllPinSetRequest`].
+    pub fn new(parent_id: u32) -> Self {
+        Self {
+            parent_id,
+            ..Self::default()
+        }
+    }
+
+    /// Set the state on this parent pin.
+    #[must_use]
+    pub fn state(mut self, state: DpllPinState) -> Self {
+        self.state = Some(state);
+        self
+    }
+}
+
+/// One `DPLL_A_PIN_FREQUENCY_SUPPORTED` (or `_ESYNC_FREQUENCY_SUPPORTED`)
+/// nest: a range of frequencies the pin can be set to, in Hz. A single
+/// frequency is a range whose ends are equal.
+#[derive(NetlinkAttrs, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DpllFrequencyRange {
+    /// Lowest frequency of the range.
+    #[genl_attr(DpllPinAttr::FrequencyMin)]
+    pub min: u64,
+    /// Highest frequency of the range.
+    #[genl_attr(DpllPinAttr::FrequencyMax)]
+    pub max: u64,
+}
+
+impl DpllFrequencyRange {
+    /// Whether `hz` is in the range.
+    pub fn contains(&self, hz: u64) -> bool {
+        (self.min..=self.max).contains(&hz)
+    }
+}
+
+/// Which parent a pin's state is set on: a DPLL device, or a mux pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DpllPinParent {
+    /// A DPLL device, by id.
+    Device(u32),
+    /// A parent (mux) pin, by id.
+    Pin(u32),
 }
 
 // ============================================================
@@ -254,13 +353,19 @@ impl DpllPinGetRequest {
 
 /// `DPLL_CMD_PIN_GET` / `_CHANGE_NTF` reply — a pin's complete
 /// state. Every supported attribute is represented; version-gated
-/// fields are `Option<T>`. Repeated attributes (frequency
-/// supported ranges, ESYNC supported frequencies) are `Vec<u64>`.
+/// fields are `Option<T>`.
+///
+/// **What is per parent.** A pin's direction, priority, state and phase
+/// offset belong to its attachment to one DPLL device, and the kernel
+/// sends them in one `parent-device` nest per device: read them from
+/// [`Self::parent_device`], or [`Self::on_device`] for one device. A pin
+/// behind a mux has [`Self::parent_pin`] entries instead. The supported
+/// frequencies are a list of ranges. Before #978 these were read at the
+/// top level, where the kernel does not put them, so every one was `None`.
 ///
 /// **Scaling fields:**
-/// - `phase_offset` is attoseconds × 1000. Divide by
-///   [`super::DPLL_PHASE_OFFSET_DIVIDER`] (= 1000) for ns —
-///   [`Self::phase_offset_ns`] does this.
+/// - a parent device's `phase_offset` is attoseconds × 1000 —
+///   [`DpllPinParentDevice::phase_offset_ns`] gives ns.
 /// - `measured_frequency` is mHz × 1000. Divide by
 ///   [`super::DPLL_PIN_MEASURED_FREQUENCY_DIVIDER`] (= 1000) for
 ///   Hz — [`Self::measured_frequency_hz`] does this.
@@ -289,34 +394,24 @@ pub struct DpllPinReply {
     /// Pin kind (mux, ext, SyncE eth port, …).
     #[genl_attr(DpllPinAttr::Type, repr = "u32")]
     pub kind: Option<DpllPinType>,
-    /// Direction (input / output).
-    #[genl_attr(DpllPinAttr::Direction, repr = "u32")]
-    pub direction: Option<DpllPinDirection>,
     /// Current frequency in Hz.
     #[genl_attr(DpllPinAttr::Frequency)]
     pub frequency: Option<u64>,
-    /// Supported frequencies (repeated `DPLL_A_PIN_FREQUENCY_SUPPORTED`).
-    #[genl_attr(DpllPinAttr::FrequencyMin)]
-    pub frequency_min: Option<u64>,
-    /// Maximum supported frequency.
-    #[genl_attr(DpllPinAttr::FrequencyMax)]
-    pub frequency_max: Option<u64>,
-    /// Selection priority (lower wins).
-    #[genl_attr(DpllPinAttr::Prio)]
-    pub prio: Option<u32>,
-    /// Current state.
-    #[genl_attr(DpllPinAttr::State, repr = "u32")]
-    pub state: Option<DpllPinState>,
+    /// The frequencies the pin supports: one range per repeated
+    /// `DPLL_A_PIN_FREQUENCY_SUPPORTED` nest.
+    #[genl_attr(DpllPinAttr::FrequencySupported, nested)]
+    pub frequency_supported: Vec<DpllFrequencyRange>,
     /// Capability bitmask — decides which `set_pin_*` ops the
     /// kernel will accept.
     #[genl_attr(DpllPinAttr::Capabilities, bitflags = "u32")]
     pub capabilities: DpllPinCapabilities,
-    /// Nested: parent-device link block.
+    /// The pin on each DPLL device it is attached to: direction,
+    /// priority, state and phase offset, one entry per device.
     #[genl_attr(DpllPinAttr::ParentDevice, nested)]
-    pub parent_device: Option<DpllPinParentDevice>,
-    /// Nested: parent-pin link block (only set on mux pins).
+    pub parent_device: Vec<DpllPinParentDevice>,
+    /// The pin's state on each parent pin (set for a pin behind a mux).
     #[genl_attr(DpllPinAttr::ParentPin, nested)]
-    pub parent_pin: Option<DpllPinParentPin>,
+    pub parent_pin: Vec<DpllPinParentPin>,
     /// Phase-adjust minimum (picoseconds).
     #[genl_attr(DpllPinAttr::PhaseAdjustMin)]
     pub phase_adjust_min: Option<i32>,
@@ -326,22 +421,12 @@ pub struct DpllPinReply {
     /// Current phase adjustment.
     #[genl_attr(DpllPinAttr::PhaseAdjust)]
     pub phase_adjust: Option<i32>,
-    /// Measured phase offset (attoseconds × 1000 — use
-    /// [`Self::phase_offset_ns`] for nanoseconds).
-    ///
-    /// Wire type: kernel `s64` per
-    /// `Documentation/netlink/specs/dpll.yaml`. Plan 206 (0.19)
-    /// corrected this from `Option<i32>` to `Option<i64>` — the
-    /// pre-0.19 type silently truncated the high 4 bytes on LE
-    /// platforms, producing nonsense readings for any offset
-    /// above ~2.147 seconds in attoseconds × 1000 units
-    /// (essentially always; a 1 ns offset is 1e9 in those units,
-    /// well past `i32::MAX`).
-    #[genl_attr(DpllPinAttr::PhaseOffset)]
-    pub phase_offset: Option<i64>,
     /// ESYNC carrier frequency (kernel 6.10+).
     #[genl_attr(DpllPinAttr::EsyncFrequency)]
     pub esync_frequency: Option<u64>,
+    /// The ESYNC frequencies the pin supports, as ranges.
+    #[genl_attr(DpllPinAttr::EsyncFrequencySupported, nested)]
+    pub esync_frequency_supported: Vec<DpllFrequencyRange>,
     /// ESYNC pulse-width configuration (kernel 6.10+).
     #[genl_attr(DpllPinAttr::EsyncPulse)]
     pub esync_pulse: Option<u32>,
@@ -372,12 +457,19 @@ pub struct DpllPinReply {
 }
 
 impl DpllPinReply {
-    /// Pin phase offset in nanoseconds, if reported.
-    /// Applies the kernel's `DPLL_PHASE_OFFSET_DIVIDER = 1000`.
-    pub fn phase_offset_ns(&self) -> Option<i64> {
-        // Plan 206: phase_offset is now already i64; no truncation
-        // cast needed.
-        self.phase_offset.map(|p| p / super::DPLL_PHASE_OFFSET_DIVIDER)
+    /// The pin as device `device_id` sees it, if it is attached to it.
+    pub fn on_device(&self, device_id: u32) -> Option<&DpllPinParentDevice> {
+        self.parent_device.iter().find(|p| p.parent_id == device_id)
+    }
+
+    /// The pin's link to parent pin `pin_id`, if it has one.
+    pub fn on_parent_pin(&self, pin_id: u32) -> Option<&DpllPinParentPin> {
+        self.parent_pin.iter().find(|p| p.parent_id == pin_id)
+    }
+
+    /// Whether `hz` is in one of the supported frequency ranges.
+    pub fn supports_frequency(&self, hz: u64) -> bool {
+        self.frequency_supported.iter().any(|r| r.contains(hz))
     }
 
     /// Measured pin frequency in Hz, if reported (kernel 6.11+).
@@ -420,24 +512,27 @@ impl DpllPinReply {
 ///
 /// Construct with [`Self::new`] then chain setter methods.
 /// Unset fields stay `None` and are omitted from the wire request.
+///
+/// Priority, state and direction are set **on a parent**: the kernel's
+/// handler reads them only inside a `parent-device` (or `parent-pin`)
+/// nest that names the parent, and a request that carried them at the top
+/// level changed nothing (#978). Frequency and phase adjustment belong to
+/// the pin itself.
 #[derive(GenlMessage, Debug, Default, Clone)]
 #[genl_message(cmd = DpllCmd::PinSet)]
 pub struct DpllPinSetRequest {
     /// Target pin ID. Always present.
     #[genl_attr(DpllPinAttr::Id)]
     pub id: u32,
-    /// New selection priority.
-    #[genl_attr(DpllPinAttr::Prio)]
-    pub prio: Option<u32>,
-    /// New state (Connected / Disconnected / Selectable).
-    #[genl_attr(DpllPinAttr::State, repr = "u32")]
-    pub state: Option<DpllPinState>,
     /// New frequency in Hz.
     #[genl_attr(DpllPinAttr::Frequency)]
     pub frequency: Option<u64>,
-    /// New direction (if the pin's capabilities allow changing).
-    #[genl_attr(DpllPinAttr::Direction, repr = "u32")]
-    pub direction: Option<DpllPinDirection>,
+    /// What to change on each DPLL device named: one nest per entry.
+    #[genl_attr(DpllPinAttr::ParentDevice, nested)]
+    pub parent_device: Vec<DpllPinParentDevice>,
+    /// The state to set on each parent pin named: one nest per entry.
+    #[genl_attr(DpllPinAttr::ParentPin, nested)]
+    pub parent_pin: Vec<DpllPinParentPin>,
     /// New phase adjustment in picoseconds.
     #[genl_attr(DpllPinAttr::PhaseAdjust)]
     pub phase_adjust: Option<i32>,
@@ -452,17 +547,36 @@ impl DpllPinSetRequest {
         }
     }
 
-    /// Set the pin's selection priority (lower = higher priority).
+    /// The entry for device `device_id`, added if the request has none.
+    fn device(&mut self, device_id: u32) -> &mut DpllPinParentDevice {
+        let at = match self.parent_device.iter().position(|p| p.parent_id == device_id) {
+            Some(at) => at,
+            None => {
+                self.parent_device.push(DpllPinParentDevice::new(device_id));
+                self.parent_device.len() - 1
+            }
+        };
+        &mut self.parent_device[at]
+    }
+
+    /// Set the pin's selection priority on device `device_id` (lower =
+    /// higher priority).
     #[must_use]
-    pub fn prio(mut self, prio: u32) -> Self {
-        self.prio = Some(prio);
+    pub fn prio(mut self, device_id: u32, prio: u32) -> Self {
+        self.device(device_id).prio = Some(prio);
         self
     }
 
-    /// Set the pin's connection state.
+    /// Set the pin's state on a parent: a DPLL device, or a mux pin.
     #[must_use]
-    pub fn state(mut self, state: DpllPinState) -> Self {
-        self.state = Some(state);
+    pub fn state(mut self, parent: DpllPinParent, state: DpllPinState) -> Self {
+        match parent {
+            DpllPinParent::Device(id) => self.device(id).state = Some(state),
+            DpllPinParent::Pin(id) => match self.parent_pin.iter_mut().find(|p| p.parent_id == id) {
+                Some(entry) => entry.state = Some(state),
+                None => self.parent_pin.push(DpllPinParentPin::new(id).state(state)),
+            },
+        }
         self
     }
 
@@ -473,12 +587,12 @@ impl DpllPinSetRequest {
         self
     }
 
-    /// Set the pin's direction (input ↔ output) — only legal if
-    /// the pin's `DPLL_PIN_CAPABILITIES_DIRECTION_CAN_CHANGE` bit
-    /// is set in its capabilities; the kernel rejects otherwise.
+    /// Set the pin's direction (input ↔ output) on device `device_id` —
+    /// only legal if the pin's `DPLL_PIN_CAPABILITIES_DIRECTION_CAN_CHANGE`
+    /// bit is set in its capabilities; the kernel rejects otherwise.
     #[must_use]
-    pub fn direction(mut self, direction: DpllPinDirection) -> Self {
-        self.direction = Some(direction);
+    pub fn direction(mut self, device_id: u32, direction: DpllPinDirection) -> Self {
+        self.device(device_id).direction = Some(direction);
         self
     }
 
@@ -644,122 +758,168 @@ mod tests {
         assert_eq!(attrs, vec![DpllPinAttr::Id as u16]);
     }
 
-    #[test]
-    fn pin_reply_round_trips_with_nested_parent_device() {
-        let original = DpllPinReply {
-            id: 5,
-            module_name: "ice".to_string(),
-            clock_id: 0xC1F0_D000,
-            board_label: Some("REF0".to_string()),
-            kind: Some(DpllPinType::SynceEthPort),
-            direction: Some(DpllPinDirection::Input),
-            frequency: Some(10_000_000),
-            prio: Some(1),
-            state: Some(DpllPinState::Connected),
-            capabilities: DpllPinCapabilities::PRIORITY_CAN_CHANGE
-                | DpllPinCapabilities::STATE_CAN_CHANGE,
-            parent_device: Some(DpllPinParentDevice {
-                parent_id: 42,
-                state: Some(DpllPinState::Connected),
-            }),
-            phase_offset: Some(123_000),
-            measured_frequency: Some(10_000_000_000),
-            ..DpllPinReply::default()
+    // Attribute ids by number, from `dpll.yaml`'s `pin` set: id 1,
+    // parent-id 2, module-name 3, clock-id 5, board-label 6, type 9,
+    // direction 10, frequency 11, frequency-supported 12 (nest: min 13,
+    // max 14), prio 15, state 16, capabilities 17, parent-device 18 (nest),
+    // parent-pin 19 (nest), phase-adjust 22, phase-offset 23.
+    fn nla(ty: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+        out.extend_from_slice(&ty.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+    fn u32_attr(ty: u16, v: u32) -> Vec<u8> {
+        nla(ty, &v.to_ne_bytes())
+    }
+    fn u64_attr(ty: u16, v: u64) -> Vec<u8> {
+        nla(ty, &v.to_ne_bytes())
+    }
+    const NEST: u16 = 0x8000;
+
+    /// A `pin-get` reply as `dpll_cmd_pin_get_one` writes it for a GNSS
+    /// input attached to two devices: the per-device values are in one
+    /// `parent-device` nest each, the supported frequencies in one
+    /// `frequency-supported` nest each.
+    fn a_pin_on_two_devices() -> Vec<u8> {
+        let on_device = |id: u32, prio: u32, state: u32, phase_offset: i64| {
+            nla(
+                18 | NEST,
+                &[
+                    u32_attr(2, id),
+                    u32_attr(10, 1), // input
+                    u32_attr(15, prio),
+                    u32_attr(16, state),
+                    nla(23, &phase_offset.to_ne_bytes()),
+                ]
+                .concat(),
+            )
         };
+        let range = |min: u64, max: u64| nla(12 | NEST, &[u64_attr(13, min), u64_attr(14, max)].concat());
+        [
+            u32_attr(1, 7),
+            nla(3, b"ice\0"),
+            u64_attr(5, 0xC1F0_D000),
+            nla(6, b"GNSS-1PPS\0"),
+            u32_attr(9, 5), // gnss
+            u64_attr(11, 1),
+            range(1, 1),
+            range(10_000_000, 10_000_000),
+            u32_attr(17, 6), // priority-can-change | state-can-change
+            on_device(0, 2, 1, 123_456_000), // connected
+            on_device(1, 3, 3, -5_000),      // selectable
+            nla(22, &(-7i32).to_ne_bytes()),
+        ]
+        .concat()
+    }
 
-        let mut b = MessageBuilder::new(0, 0);
-        let start = b.len();
-        original.to_bytes(&mut b).expect("emit");
-        let parsed = DpllPinReply::from_bytes(&b.as_bytes()[start..]).expect("parse");
-
-        assert_eq!(parsed.id, 5);
-        assert_eq!(parsed.module_name, "ice");
-        assert_eq!(parsed.clock_id, 0xC1F0_D000);
-        assert_eq!(parsed.board_label.as_deref(), Some("REF0"));
-        assert_eq!(parsed.kind, Some(DpllPinType::SynceEthPort));
-        assert_eq!(parsed.direction, Some(DpllPinDirection::Input));
-        assert_eq!(parsed.frequency, Some(10_000_000));
-        assert_eq!(parsed.prio, Some(1));
-        assert_eq!(parsed.state, Some(DpllPinState::Connected));
+    /// #978: what is per device is read from the device's nest, and the
+    /// supported frequencies from theirs. Read at the top level, every
+    /// one of these was `None`, and only the last parent was kept.
+    #[test]
+    fn a_pin_reply_is_read_as_the_spec_nests_it() {
+        let pin = DpllPinReply::from_bytes(&a_pin_on_two_devices()).expect("parse");
+        assert_eq!((pin.id, pin.module_name.as_str(), pin.clock_id), (7, "ice", 0xC1F0_D000));
+        assert_eq!(pin.board_label.as_deref(), Some("GNSS-1PPS"));
+        assert_eq!(pin.kind, Some(DpllPinType::Gnss));
+        assert_eq!(pin.frequency, Some(1));
+        assert_eq!(pin.phase_adjust, Some(-7));
         assert_eq!(
-            parsed.capabilities,
+            pin.capabilities,
             DpllPinCapabilities::PRIORITY_CAN_CHANGE | DpllPinCapabilities::STATE_CAN_CHANGE
         );
-        let parent = parsed.parent_device.expect("parent_device present");
-        assert_eq!(parent.parent_id, 42);
-        assert_eq!(parent.state, Some(DpllPinState::Connected));
-        assert_eq!(parsed.phase_offset, Some(123_000));
-        assert_eq!(parsed.measured_frequency, Some(10_000_000_000));
+
+        let ranges: Vec<(u64, u64)> = pin.frequency_supported.iter().map(|r| (r.min, r.max)).collect();
+        assert_eq!(ranges, [(1, 1), (10_000_000, 10_000_000)]);
+        assert!(pin.supports_frequency(10_000_000) && !pin.supports_frequency(25_000_000));
+
+        assert_eq!(pin.parent_device.len(), 2, "one entry per device: {:?}", pin.parent_device);
+        let eec = pin.on_device(0).expect("attached to device 0");
+        assert_eq!(
+            (eec.direction, eec.prio, eec.state, eec.phase_offset),
+            (Some(DpllPinDirection::Input), Some(2), Some(DpllPinState::Connected), Some(123_456_000))
+        );
+        assert_eq!(eec.phase_offset_ns(), Some(123_456));
+        let pps = pin.on_device(1).expect("attached to device 1");
+        assert_eq!((pps.prio, pps.state, pps.phase_offset), (Some(3), Some(DpllPinState::Selectable), Some(-5_000)));
+        assert!(pin.on_device(2).is_none() && pin.parent_pin.is_empty());
+    }
+
+    /// A pin behind a mux: its state is per parent pin.
+    #[test]
+    fn a_muxed_pin_has_a_state_per_parent_pin() {
+        let on_pin = |id: u32, state: u32| nla(19 | NEST, &[u32_attr(2, id), u32_attr(16, state)].concat());
+        let bytes = [u32_attr(1, 12), on_pin(3, 1), on_pin(4, 2)].concat();
+        let pin = DpllPinReply::from_bytes(&bytes).expect("parse");
+        assert_eq!(pin.on_parent_pin(3).and_then(|p| p.state), Some(DpllPinState::Connected));
+        assert_eq!(pin.on_parent_pin(4).and_then(|p| p.state), Some(DpllPinState::Disconnected));
+        assert!(pin.parent_device.is_empty());
+    }
+
+    /// Plan 206: a phase offset is an `s64`, and one past `i32::MAX`
+    /// (5 ns is 5e12 here) is read whole.
+    #[test]
+    fn a_phase_offset_above_i32_max_is_read_whole() {
+        let big: i64 = 5_000_000_000_000;
+        let nest = nla(18 | NEST, &[u32_attr(2, 0), nla(23, &big.to_ne_bytes())].concat());
+        let pin = DpllPinReply::from_bytes(&[u32_attr(1, 7), nest].concat()).expect("parse");
+        let device = pin.on_device(0).expect("attached to device 0");
+        assert_eq!(device.phase_offset, Some(big));
+        assert_eq!(device.phase_offset_ns(), Some(5_000_000_000));
     }
 
     #[test]
     fn pin_reply_helpers_apply_dividers() {
         let reply = DpllPinReply {
-            phase_offset: Some(123_456_000),
             measured_frequency: Some(10_000_000_000),
             ..DpllPinReply::default()
         };
-        assert_eq!(reply.phase_offset_ns(), Some(123_456));
         assert_eq!(reply.measured_frequency_hz(), Some(10_000_000));
-        assert_eq!(DpllPinReply::default().phase_offset_ns(), None);
         assert_eq!(DpllPinReply::default().measured_frequency_hz(), None);
+        assert_eq!(DpllPinParentDevice::new(0).phase_offset_ns(), None);
     }
 
-    /// Plan 206 regression — phase_offset is now `Option<i64>` so
-    /// kernel values exceeding `i32::MAX` round-trip correctly.
-    /// Pre-fix the value was silently truncated to the low 4 bytes
-    /// on parse (`5_000_000_000` as `i32` → `705_032_704`),
-    /// producing nonsense readings. A 5ns offset
-    /// (5_000_000_000_000 attoseconds × 1000) is a realistic
-    /// telco/PTP/SyncE value.
+    /// #978: a `pin-set` names the parent it changes. The kernel's
+    /// handler reads priority, state and direction only inside the nest;
+    /// they went out at the top level.
     #[test]
-    fn pin_phase_offset_round_trips_value_above_i32_max() {
-        let big_offset: i64 = 5_000_000_000_000; // 5 ns × DIVIDER
-        assert!(
-            big_offset > i32::MAX as i64,
-            "test value must exceed i32::MAX to expose pre-fix truncation"
-        );
-        let original = DpllPinReply {
-            id: 7,
-            phase_offset: Some(big_offset),
-            ..DpllPinReply::default()
+    fn a_pin_set_puts_what_is_per_parent_in_the_parents_nest() {
+        let bytes = |req: DpllPinSetRequest| {
+            let mut b = MessageBuilder::new(0, 0);
+            let start = b.len();
+            req.to_bytes(&mut b).expect("emit");
+            b.as_bytes()[start..].to_vec()
         };
-        let mut b = MessageBuilder::new(0, 0);
-        let start = b.len();
-        original.to_bytes(&mut b).expect("emit");
-        let bytes = &b.as_bytes()[start..];
-
-        let parsed = DpllPinReply::from_bytes(bytes).expect("parse");
+        // Priority and state on device 0: one nest, the device's id first.
+        let on_device = DpllPinSetRequest::new(7)
+            .prio(0, 2)
+            .state(DpllPinParent::Device(0), DpllPinState::Selectable);
         assert_eq!(
-            parsed.phase_offset,
-            Some(big_offset),
-            "Plan 206 — i64 round-trip must preserve high bits"
+            bytes(on_device),
+            [u32_attr(1, 7), nla(18 | NEST, &[u32_attr(2, 0), u32_attr(15, 2), u32_attr(16, 3)].concat())].concat()
         );
-        // phase_offset_ns divides by 1000.
-        assert_eq!(parsed.phase_offset_ns(), Some(5_000_000_000));
-    }
-
-    #[test]
-    fn pin_set_builder_chains_priority_and_state() {
-        let req = DpllPinSetRequest::new(7)
-            .prio(2)
-            .state(DpllPinState::Selectable);
-        let mut b = MessageBuilder::new(0, 0);
-        let start = b.len();
-        req.to_bytes(&mut b).expect("emit");
-        let bytes = &b.as_bytes()[start..];
-
-        let mut attrs: Vec<u16> = Vec::new();
-        for (ty, _) in __rt::attr_iter(bytes) {
-            attrs.push(ty);
-        }
+        // Two devices: a nest each. A direction and a frequency with them.
+        let two = DpllPinSetRequest::new(7)
+            .frequency(10_000_000)
+            .direction(0, DpllPinDirection::Output)
+            .prio(1, 4);
         assert_eq!(
-            attrs,
-            vec![
-                DpllPinAttr::Id as u16,
-                DpllPinAttr::Prio as u16,
-                DpllPinAttr::State as u16,
+            bytes(two),
+            [
+                u32_attr(1, 7),
+                u64_attr(11, 10_000_000),
+                nla(18 | NEST, &[u32_attr(2, 0), u32_attr(10, 2)].concat()),
+                nla(18 | NEST, &[u32_attr(2, 1), u32_attr(15, 4)].concat()),
             ]
+            .concat()
+        );
+        // A mux pin's input: the state goes in a parent-pin nest.
+        let on_pin = DpllPinSetRequest::new(12).state(DpllPinParent::Pin(3), DpllPinState::Connected);
+        assert_eq!(
+            bytes(on_pin),
+            [u32_attr(1, 12), nla(19 | NEST, &[u32_attr(2, 3), u32_attr(16, 1)].concat())].concat()
         );
     }
 

@@ -15,7 +15,7 @@ use crate::netlink::{
     error::Result,
     genl::dpll::messages::{
         DpllDeviceGetRequest, DpllDeviceReply, DpllDeviceSetRequest, DpllPinGetRequest,
-        DpllPinReply, DpllPinSetRequest,
+        DpllPinParent, DpllPinReply, DpllPinSetRequest,
     },
     genl::dpll::types::{DpllFeatureState, DpllMode, DpllPinDirection, DpllPinState},
 };
@@ -115,8 +115,9 @@ impl Connection<Dpll> {
     }
 
     /// Stream every DPLL pin the kernel reports — every device's
-    /// pins are flattened into a single stream (use
-    /// `pin.parent_device.parent_id` to group by device).
+    /// pins are flattened into a single stream (each entry of
+    /// `pin.parent_device` names a device the pin is attached to, with
+    /// its state and priority there).
     ///
     /// # Example
     ///
@@ -133,7 +134,7 @@ impl Connection<Dpll> {
     ///         "pin {} ({:?}): {:?}",
     ///         pin.id,
     ///         pin.board_label.as_deref().unwrap_or("?"),
-    ///         pin.state,
+    ///         pin.parent_device,
     ///     );
     /// }
     /// # Ok(())
@@ -145,28 +146,33 @@ impl Connection<Dpll> {
         self.dump_typed_stream(DpllPinGetRequest::dump()).await
     }
 
-    /// Set a pin's selection priority. Lower priority wins
-    /// during automatic-mode selection. Requires the pin's
+    /// Set a pin's selection priority on device `device_id`. Lower
+    /// priority wins during automatic-mode selection. Requires the pin's
     /// `DPLL_PIN_CAPABILITIES_PRIORITY_CAN_CHANGE` capability.
-    pub async fn set_pin_priority(&self, id: u32, priority: u32) -> Result<()> {
+    ///
+    /// A priority is per device, and the kernel reads it only in the nest
+    /// that names the device: sent without one, as this did, the request
+    /// was acknowledged and changed nothing (#978).
+    pub async fn set_pin_priority(&self, id: u32, device_id: u32, priority: u32) -> Result<()> {
         let _: DpllPinReply = self
-            .send_typed(DpllPinSetRequest::new(id).prio(priority))
+            .send_typed(DpllPinSetRequest::new(id).prio(device_id, priority))
             .await?;
         Ok(())
     }
 
-    /// Set a pin's connection state. Requires
+    /// Set a pin's connection state on a parent: a DPLL device, or for a
+    /// pin behind a mux, the mux pin. Requires
     /// `DPLL_PIN_CAPABILITIES_STATE_CAN_CHANGE`.
-    pub async fn set_pin_state(&self, id: u32, state: DpllPinState) -> Result<()> {
+    pub async fn set_pin_state(&self, id: u32, parent: DpllPinParent, state: DpllPinState) -> Result<()> {
         let _: DpllPinReply = self
-            .send_typed(DpllPinSetRequest::new(id).state(state))
+            .send_typed(DpllPinSetRequest::new(id).state(parent, state))
             .await?;
         Ok(())
     }
 
-    /// Set a pin's frequency in Hz. The kernel rejects values
-    /// outside the pin's `[frequency_min, frequency_max]` range
-    /// or not in its `frequency_supported` list (driver-specific).
+    /// Set a pin's frequency in Hz. The kernel rejects a value outside
+    /// every range of the pin's `frequency_supported`
+    /// ([`DpllPinReply::supports_frequency`]).
     pub async fn set_pin_frequency(&self, id: u32, hz: u64) -> Result<()> {
         let _: DpllPinReply = self
             .send_typed(DpllPinSetRequest::new(id).frequency(hz))
@@ -174,15 +180,16 @@ impl Connection<Dpll> {
         Ok(())
     }
 
-    /// Set a pin's direction (input ↔ output). Requires
-    /// `DPLL_PIN_CAPABILITIES_DIRECTION_CAN_CHANGE`.
+    /// Set a pin's direction (input ↔ output) on device `device_id`.
+    /// Requires `DPLL_PIN_CAPABILITIES_DIRECTION_CAN_CHANGE`.
     pub async fn set_pin_direction(
         &self,
         id: u32,
+        device_id: u32,
         direction: DpllPinDirection,
     ) -> Result<()> {
         let _: DpllPinReply = self
-            .send_typed(DpllPinSetRequest::new(id).direction(direction))
+            .send_typed(DpllPinSetRequest::new(id).direction(device_id, direction))
             .await?;
         Ok(())
     }

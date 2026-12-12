@@ -62,9 +62,9 @@ example shows the idiomatic handling.
    is typical; the kernel doesn't push lock-state changes to a
    polling consumer — see "Multicast monitor" below for the
    push-based variant).
-4. Compare the new snapshot's `device.lock_status` /
-   `pin.state` / `pin.prio` against the previous snapshot to
-   detect transitions.
+4. Compare the new snapshot's `device.lock_status` and each pin's
+   state and priority on the device (`pin.on_device(id)`) against the
+   previous snapshot to detect transitions.
 
 ## Code
 
@@ -198,7 +198,10 @@ match dev.lock_status_error {
 When a DPLL is in `Automatic` mode and loses its primary
 reference, the kernel auto-selects the highest-priority `Selectable`
 pin. To watch which pin won (or to nudge selection by tweaking
-priorities), iterate over pins after each device change:
+priorities), iterate over pins after each device change. A pin's state
+and priority are per device: one pin can feed several DPLLs, connected
+on one and only selectable on another, so they are read from the pin's
+entry for the device (`pin.on_device(id)`), not from the pin itself:
 
 ```rust,no_run
 use nlink::netlink::{
@@ -211,15 +214,14 @@ use tokio_stream::StreamExt;
 let mut pins = conn.dump_pins().await?;
 while let Some(pin) = pins.next().await {
     let pin = pin?;
-    let parent = pin.parent_device.as_ref().map(|p| p.parent_id);
-    if parent != Some(device_id) {
+    let Some(here) = pin.on_device(device_id) else {
         continue;
-    }
-    if pin.state == Some(DpllPinState::Connected) {
+    };
+    if here.state == Some(DpllPinState::Connected) {
         tracing::info!(
             pin = pin.id,
             label = ?pin.board_label,
-            prio = ?pin.prio,
+            prio = ?here.prio,
             "device {device_id}: active reference",
         );
     }
@@ -228,13 +230,13 @@ while let Some(pin) = pins.next().await {
 # }
 ```
 
-To force a specific pin (operator override), set its priority
-to 0 — lower wins:
+To force a specific pin (operator override), set its priority on
+that device to 0 — lower wins:
 
 ```rust,no_run
 use nlink::netlink::{genl::dpll::Dpll, Connection};
-# async fn run(conn: &Connection<Dpll>, pin_id: u32) -> nlink::Result<()> {
-conn.set_pin_priority(pin_id, 0).await?;
+# async fn run(conn: &Connection<Dpll>, pin_id: u32, device_id: u32) -> nlink::Result<()> {
+conn.set_pin_priority(pin_id, device_id, 0).await?;
 # Ok(())
 # }
 ```
@@ -275,7 +277,7 @@ while let Some(evt) = events.next().await {
         DpllEvent::PinChanged(pin) => {
             tracing::info!(
                 pin = pin.id,
-                state = ?pin.state,
+                on_devices = ?pin.parent_device,
                 "pin state change",
             );
         }

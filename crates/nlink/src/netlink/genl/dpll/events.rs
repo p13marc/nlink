@@ -37,7 +37,8 @@
 //!             println!("device {} → {:?}", dev.id, dev.lock_status);
 //!         }
 //!         DpllEvent::PinChanged(pin) => {
-//!             println!("pin {} → {:?}", pin.id, pin.state);
+//!             // State and priority are per device the pin is attached to.
+//!             println!("pin {} → {:?}", pin.id, pin.parent_device);
 //!         }
 //!         _ => {}
 //!     }
@@ -150,7 +151,7 @@ mod tests {
     use crate::netlink::genl::GenlMsgHdr;
 
     use crate::netlink::genl::dpll::types::{
-        DpllAttr, DpllLockStatus, DpllMode, DpllPinAttr, DpllPinState,
+        DpllAttr, DpllLockStatus, DpllMode, DpllPinState,
     };
 
     /// Build a synthetic notification payload: GENL header + attrs.
@@ -220,21 +221,24 @@ mod tests {
 
     #[test]
     fn parses_pin_change() {
+        // A change as the kernel sends it: the pin's id (1), then its
+        // state (16) and priority (15) in the nest (18) of the device (2)
+        // they are for. Ids by number, from `dpll.yaml`.
         let payload = synth_payload(DpllCmd::PinChangeNtf, |b| {
-            __rt::emit_u32_attr(b, DpllPinAttr::Id as u16, 9);
-            __rt::emit_u32_attr(
-                b,
-                DpllPinAttr::State as u16,
-                DpllPinState::Connected as u32,
-            );
-            __rt::emit_u32_attr(b, DpllPinAttr::Prio as u16, 5);
+            __rt::emit_u32_attr(b, 1, 9);
+            let nest = b.nest_start(18 | 0x8000);
+            __rt::emit_u32_attr(b, 2, 0);
+            __rt::emit_u32_attr(b, 15, 5);
+            __rt::emit_u32_attr(b, 16, 1);
+            b.nest_end(nest);
         });
         let evt = parse_dpll_event(&payload).expect("parsed");
         match evt {
             DpllEvent::PinChanged(pin) => {
                 assert_eq!(pin.id, 9);
-                assert_eq!(pin.state, Some(DpllPinState::Connected));
-                assert_eq!(pin.prio, Some(5));
+                let on_device = pin.on_device(0).expect("the change names device 0");
+                assert_eq!(on_device.state, Some(DpllPinState::Connected));
+                assert_eq!(on_device.prio, Some(5));
             }
             other => panic!("expected PinChanged; got {other:?}"),
         }
