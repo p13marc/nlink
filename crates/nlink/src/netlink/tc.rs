@@ -6830,7 +6830,8 @@ impl CakeConfig {
     /// - `overhead <bytes>` — per-packet overhead (signed i32).
     /// - `mpu <bytes>` — minimum packet unit.
     /// - `memlimit <bytes>` — per-qdisc memory limit.
-    /// - `fwmark <hex>` — fwmark mask for tin classification.
+    /// - `fwmark <mask>` — fwmark mask for tin classification, decimal or
+    ///   `0x` hex as tc reads it.
     ///
     /// Flag tokens for diffserv mode: `diffserv3`, `diffserv4`,
     /// `diffserv8`, `besteffort`, `precedence`.
@@ -6957,11 +6958,13 @@ impl CakeConfig {
                     i += 2;
                 }
                 "fwmark" => {
+                    // Base 0, as tc reads it (`get_u32(.., 0)`): `16` is
+                    // 16 and `0x10` is 16. It was read as hex whatever the
+                    // prefix, so `fwmark 16` installed 0x16 (#958).
                     let s = need_value()?;
-                    let trimmed = s.strip_prefix("0x").unwrap_or(s);
-                    cfg.fwmark = Some(u32::from_str_radix(trimmed, 16).map_err(|_| {
+                    cfg.fwmark = Some(crate::util::parse::get_u32(s).map_err(|_| {
                         Error::invalid_message(format!(
-                            "cake: invalid fwmark `{s}` (expected hex u32)"
+                            "cake: invalid fwmark `{s}` (expected a u32: decimal, or hex with 0x)"
                         ))
                     })?);
                     i += 2;
@@ -12058,9 +12061,12 @@ mod tests {
     fn cake_parse_params_fwmark_hex() {
         let cfg = CakeConfig::parse_params(&["fwmark", "0xff"]).unwrap();
         assert_eq!(cfg.fwmark, Some(0xff));
-        // Bare hex without 0x prefix.
-        let cfg = CakeConfig::parse_params(&["fwmark", "ff"]).unwrap();
-        assert_eq!(cfg.fwmark, Some(0xff));
+        // Base 0, as tc reads it: a bare number is decimal (#958).
+        let cfg = CakeConfig::parse_params(&["fwmark", "16"]).unwrap();
+        assert_eq!(cfg.fwmark, Some(16));
+        // Hex needs its prefix; tc refuses this too.
+        let err = CakeConfig::parse_params(&["fwmark", "ff"]).unwrap_err();
+        assert!(err.to_string().contains("cake: invalid fwmark `ff`"), "{err}");
     }
 
     #[test]

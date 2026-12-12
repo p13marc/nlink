@@ -3479,6 +3479,8 @@ const QDISC_ROWS: &[(&str, &str, &str)] = &[
     ("dummy0", "sfq", "limit 100 perturb 10 quantum 1514"),
     ("dummy0", "tbf", "rate 1mbit burst 10kb limit 20kb"),
     ("dummy0", "tbf", "rate 1mbit burst 10kb latency 50ms"),
+    // A size's bit suffix is binary: 10kbit is 1280 bytes (#958).
+    ("dummy0", "tbf", "rate 1mbit burst 10kbit limit 20kb"),
     ("dummy0", "tbf", "rate 1mbit burst 10kb peakrate 2mbit mtu 2000 latency 50ms"),
     ("dummy0", "htb", "default 10"),
     ("dummy0", "htb", "r2q 5 default 20 direct_qlen 100"),
@@ -3518,6 +3520,8 @@ const QDISC_ROWS: &[(&str, &str, &str)] = &[
     ("dummy0", "cake", "bandwidth 10mbit ethernet"),
     ("dummy0", "cake", "bandwidth 10mbit docsis ingress"),
     ("dummy0", "cake", "triple-isolate split-gso memlimit 4mb fwmark 0xff"),
+    // Base 0: decimal without a prefix (#958).
+    ("dummy0", "cake", "fwmark 16"),
     ("dummy0", "cake", "bandwidth 20mbit conservative"),
     ("dummy0", "cake", "bandwidth 20mbit overhead 10 ether-vlan pppoe-ptm"),
     ("dummy0", "cake", "bandwidth 20mbit bridged-llcsnap"),

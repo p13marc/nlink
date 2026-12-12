@@ -1,10 +1,10 @@
 //! Regression tests for the qdisc, class and declared-tree findings of the
 //! 2026-12-12 pre-release review (#1019).
 //!
-//! Each test states what should hold; the assertion a known bug breaks is a
-//! `known_bug!` naming its issue. Where the finding is "differs from tc",
-//! tc installs the same words on `d0` in the test and its answer is the
-//! expectation: CI's tc is 6.1 and a developer's is newer.
+//! Each test states what should hold, and names the issue whose fix made
+//! it hold (#949–#958). Where the finding is "differs from tc", tc installs
+//! the same words on `d0` in the test and its answer is the expectation:
+//! CI's tc is 6.1 and a developer's is newer.
 
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -715,8 +715,7 @@ async fn a_size_with_a_bit_suffix_is_the_size_tc_reads() -> nlink::Result<()> {
         "burst",
     )
     .await?;
-    known_bug!(
-        958,
+    assert!(
         by_nlink == by_tc,
         "`tbf burst 10kbit` is tc's burst (tc {by_tc:?}, nlink {by_nlink:?})"
     );
@@ -733,8 +732,7 @@ async fn a_cake_fwmark_is_read_in_the_base_tc_reads_it_in() -> nlink::Result<()>
     let config = CakeConfig::parse_params(&["fwmark", "16"])?;
     let (by_tc, by_nlink) =
         tc_and_nlink(&ns, &conn, &["cake", "fwmark", "16"], config, "fwmark").await?;
-    known_bug!(
-        958,
+    assert!(
         by_nlink == by_tc,
         "`cake fwmark 16` is tc's mask (tc {by_tc:?}, nlink {by_nlink:?})"
     );
