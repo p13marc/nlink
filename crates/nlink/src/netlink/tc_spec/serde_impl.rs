@@ -141,6 +141,11 @@ pub(super) struct NetemRepr {
     slot: Option<SlotRepr>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<u64>,
+    /// The delay distribution table, entry by entry: the kernel takes a
+    /// table, not a name, and a name would read a file that may differ
+    /// where the JSON is loaded. It was left out with no error (#959).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distribution: Option<Vec<i16>>,
     // 0.31: read, never written.
     #[serde(skip_serializing)]
     delay_us: Option<u32>,
@@ -216,6 +221,7 @@ impl From<&NetemConfig> for NetemRepr {
                 bytes: s.max_bytes,
             }),
             seed: c.seed,
+            distribution: c.distribution.as_ref().map(|d| d.table().to_vec()),
             ..NetemRepr::default()
         }
     }
@@ -267,6 +273,11 @@ impl TryFrom<NetemRepr> for NetemConfig {
             slot
         });
         c.seed = r.seed;
+        c.distribution = r
+            .distribution
+            .map(crate::netlink::tc::NetemDistribution::from_table)
+            .transpose()
+            .map_err(|e| e.to_string())?;
         Ok(c)
     }
 }

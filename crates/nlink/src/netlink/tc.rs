@@ -45,7 +45,7 @@ pub use super::types::tc::qdisc::taprio::TaprioSchedEntry;
 use super::{
     Connection,
     builder::MessageBuilder,
-    connection::{ack_request, create_request, replace_request},
+    connection::{ack_request, replace_request},
     error::{Error, Result},
     interface_ref::InterfaceRef,
     message::{NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NlMsgType},
@@ -125,6 +125,12 @@ pub enum InPlace {
     /// the same request, so the slot is never bare: the kind has no change
     /// operation, or a parameter only creation honours differs.
     Recreate,
+    /// The live qdisc is deleted and a new one added, so the slot is bare
+    /// in between: the kind has no change operation, and it keeps state on
+    /// the device that tearing down the old qdisc after the new one is in
+    /// would undo. An `mqprio` grafted over an `mqprio` loses its traffic
+    /// classes, which `mqprio_destroy` resets (#954).
+    Reinstall,
 }
 
 /// The handle a classful qdisc gets at the root when none is given:
@@ -182,9 +188,10 @@ pub trait QdiscConfig: Send + Sync {
     /// this kind already in the slot (#486).
     ///
     /// Default [`InPlace::Change`]: the kernel's `qdisc_change` takes the
-    /// new parameters. Kinds without a change operation (`htb`, `sfq`)
-    /// return [`InPlace::Recreate`], as does `fq_codel` when the declared
-    /// `flows` — which only `init` honours — differs from the live one.
+    /// new parameters. Kinds without a change operation (`htb`, `sfq`,
+    /// `etf`) return [`InPlace::Recreate`], as do `fq_codel` and `fq_pie`
+    /// when the declared `flows` — which only `init` honours — differs
+    /// from the live one. `mqprio` returns [`InPlace::Reinstall`].
     fn in_place(&self, live: &TcMessage) -> InPlace {
         let _ = live;
         InPlace::Change
@@ -2128,6 +2135,13 @@ impl QdiscConfig for MqConfig {
         "mq"
     }
 
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
+    }
+
     /// Classful: `1:` at the root unless a handle is given.
     fn default_handle(&self) -> Option<TcHandle> {
         Some(CLASSFUL_ROOT_HANDLE)
@@ -2166,7 +2180,8 @@ impl QdiscConfig for MqConfig {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct EtsConfig {
-    /// Total number of bands (`nbands`, 1..=16).
+    /// Total number of bands (`nbands`, 1..=16). `None`: as many as the
+    /// strict bands and the quanta imply, as tc infers it.
     pub bands: Option<u8>,
     /// Number of leading strict-priority bands (`nstrict`).
     pub strict: Option<u8>,
@@ -2304,7 +2319,15 @@ impl QdiscConfig for EtsConfig {
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        if let Some(nbands) = self.bands {
+        // The kernel requires the band count. With none given, tc sends as
+        // many as the strict bands and the quanta imply (`q_ets.c`:
+        // `nbands = nquanta + nstrict`), and so does this; with neither,
+        // nothing is sent and the kernel says the count is missing (#955).
+        let implied = usize::from(self.strict.unwrap_or(0)) + self.quanta.len();
+        let nbands = self
+            .bands
+            .or_else(|| u8::try_from(implied).ok().filter(|&n| n > 0));
+        if let Some(nbands) = nbands {
             builder.append_attr(ets::TCA_ETS_NBANDS, &[nbands]);
         }
         if let Some(nstrict) = self.strict {
@@ -4024,6 +4047,13 @@ impl QdiscConfig for PfifoFastConfig {
         "pfifo_fast"
     }
 
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
+    }
+
     fn write_options(&self, _builder: &mut MessageBuilder) -> Result<()> {
         // pfifo_fast ignores TCA_OPTIONS — bands and priomap are
         // hardcoded kernel-side. Send no options.
@@ -4949,12 +4979,40 @@ impl QdiscConfig for FqPieConfig {
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_fq_pie(builder, true)
+    }
+
+    fn write_change_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_fq_pie(builder, false)
+    }
+
+    /// `flows` sizes the flow table, which only `fq_pie_init` allocates: a
+    /// different value needs a new qdisc (#954, as fq_codel in #486).
+    fn in_place(&self, live: &TcMessage) -> InPlace {
+        let live_flows = match live.options() {
+            Some(crate::netlink::tc_options::QdiscOptions::FqPie(o)) => Some(o.flows),
+            _ => None,
+        };
+        match self.flows {
+            Some(want) if live_flows != Some(want) => InPlace::Recreate,
+            _ => InPlace::Change,
+        }
+    }
+}
+
+impl FqPieConfig {
+    /// `with_flows`: `false` for a change to a live fq_pie, whose
+    /// `fq_pie_change` refuses `TCA_FQ_PIE_FLOWS` outright, even with the
+    /// live value: "Number of flows cannot be changed" (#954).
+    fn write_fq_pie(&self, builder: &mut MessageBuilder, with_flows: bool) -> Result<()> {
         use super::types::tc::qdisc::fq_pie;
 
         if let Some(limit) = self.limit {
             builder.append_attr_u32(fq_pie::TCA_FQ_PIE_LIMIT, limit.as_u32());
         }
-        if let Some(flows) = self.flows {
+        if let Some(flows) = self.flows
+            && with_flows
+        {
             builder.append_attr_u32(fq_pie::TCA_FQ_PIE_FLOWS, flows);
         }
         if let Some(target) = self.target {
@@ -5052,6 +5110,13 @@ impl QdiscConfig for IngressConfig {
         "ingress"
     }
 
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
+    }
+
     /// `TC_H_INGRESS` — the only parent the kernel accepts here.
     /// `TC_H_CLSACT` is an alias of it.
     fn fixed_parent(&self) -> Option<TcHandle> {
@@ -5112,6 +5177,13 @@ impl QdiscConfig for ClsactConfig {
         "clsact"
     }
 
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
+    }
+
     /// `TC_H_INGRESS` — the only parent the kernel accepts here.
     /// `TC_H_CLSACT` is an alias of it.
     fn fixed_parent(&self) -> Option<TcHandle> {
@@ -5130,7 +5202,11 @@ impl QdiscConfig for ClsactConfig {
 
 /// Pfifo (packet FIFO) qdisc configuration.
 ///
-/// Simple FIFO queueing with a packet-based limit.
+/// Simple FIFO queueing with a packet-based limit. With no limit the
+/// request carries no options, as tc's does, and the kernel takes the
+/// device's `txqueuelen`; a replace or change with no limit leaves a live
+/// pfifo's limit as it is. Until 0.34 an unset limit was sent as 1000
+/// packets (#959).
 ///
 /// # Example
 ///
@@ -5150,8 +5226,8 @@ impl QdiscConfig for ClsactConfig {
 /// ```
 #[derive(Debug, Clone)]
 pub struct PfifoConfig {
-    /// Queue limit in packets.
-    pub limit: crate::util::Packets,
+    /// Queue limit in packets; `None` is the device's `txqueuelen`.
+    pub limit: Option<crate::util::Packets>,
 }
 
 impl Default for PfifoConfig {
@@ -5163,12 +5239,12 @@ impl Default for PfifoConfig {
 impl PfifoConfig {
     /// Create a new pfifo configuration builder.
     pub fn new() -> Self {
-        Self { limit: crate::util::Packets::new(1000) }
+        Self { limit: None }
     }
 
     /// Set the queue limit in packets.
     pub fn limit(mut self, packets: crate::util::Packets) -> Self {
-        self.limit = packets;
+        self.limit = Some(packets);
         self
     }
 
@@ -5195,13 +5271,13 @@ impl PfifoConfig {
                     let s = params.get(i + 1).copied().ok_or_else(|| {
                         Error::invalid_message("pfifo: `limit` requires a value")
                     })?;
-                    cfg.limit = crate::util::Packets::new(crate::util::parse::get_u32(s).map_err(
-                        |_| {
+                    cfg.limit = Some(crate::util::Packets::new(
+                        crate::util::parse::get_u32(s).map_err(|_| {
                             Error::invalid_message(format!(
                                 "pfifo: invalid limit `{s}` (expected packet count)"
                             ))
-                        },
-                    )?);
+                        })?,
+                    ));
                     i += 2;
                 }
                 other => {
@@ -5220,11 +5296,18 @@ impl QdiscConfig for PfifoConfig {
         "pfifo"
     }
 
+    /// No limit, no `TCA_OPTIONS`: `fifo_init` then takes the device's
+    /// `txqueuelen`, which is what `tc qdisc add … pfifo` gets (#959).
+    fn has_options(&self) -> bool {
+        self.limit.is_some()
+    }
+
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
         use super::types::tc::qdisc::fifo::TcFifoQopt;
 
-        let qopt = TcFifoQopt::new(self.limit.as_u32());
-        builder.append(&qopt);
+        if let Some(limit) = self.limit {
+            builder.append(&TcFifoQopt::new(limit.as_u32()));
+        }
         Ok(())
     }
 }
@@ -5235,7 +5318,11 @@ impl QdiscConfig for PfifoConfig {
 
 /// Bfifo (byte FIFO) qdisc configuration.
 ///
-/// Simple FIFO queueing with a byte-based limit.
+/// Simple FIFO queueing with a byte-based limit. With no limit the request
+/// carries no options, as tc's does, and the kernel takes the device's
+/// `txqueuelen` times its MTU; a replace or change with no limit leaves a
+/// live bfifo's limit as it is. Until 0.34 an unset limit was sent as
+/// 102400 bytes (#959).
 ///
 /// # Example
 ///
@@ -5255,8 +5342,9 @@ impl QdiscConfig for PfifoConfig {
 /// ```
 #[derive(Debug, Clone)]
 pub struct BfifoConfig {
-    /// Queue limit in bytes.
-    pub limit: u32,
+    /// Queue limit in bytes; `None` is the device's `txqueuelen` times its
+    /// MTU.
+    pub limit: Option<u32>,
 }
 
 impl Default for BfifoConfig {
@@ -5268,14 +5356,12 @@ impl Default for BfifoConfig {
 impl BfifoConfig {
     /// Create a new bfifo configuration builder.
     pub fn new() -> Self {
-        Self {
-            limit: 100 * 1024, // 100KB default
-        }
+        Self { limit: None }
     }
 
     /// Set the queue limit in bytes.
     pub fn limit(mut self, bytes: crate::util::Bytes) -> Self {
-        self.limit = bytes.as_u32_saturating();
+        self.limit = Some(bytes.as_u32_saturating());
         self
     }
 
@@ -5308,9 +5394,9 @@ impl BfifoConfig {
                             "bfifo: invalid limit `{s}` (expected tc-style size)"
                         ))
                     })?;
-                    cfg.limit = bytes.try_into().map_err(|_| {
+                    cfg.limit = Some(bytes.try_into().map_err(|_| {
                         Error::invalid_message(format!("bfifo: limit `{s}` exceeds u32 (max ~4GB)"))
-                    })?;
+                    })?);
                     i += 2;
                 }
                 other => {
@@ -5329,11 +5415,19 @@ impl QdiscConfig for BfifoConfig {
         "bfifo"
     }
 
+    /// No limit, no `TCA_OPTIONS`: `fifo_init` then takes the device's
+    /// `txqueuelen` times its MTU, which is what `tc qdisc add … bfifo`
+    /// gets (#959).
+    fn has_options(&self) -> bool {
+        self.limit.is_some()
+    }
+
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
         use super::types::tc::qdisc::fifo::TcFifoQopt;
 
-        let qopt = TcFifoQopt::new(self.limit);
-        builder.append(&qopt);
+        if let Some(limit) = self.limit {
+            builder.append(&TcFifoQopt::new(limit));
+        }
         Ok(())
     }
 }
@@ -6058,27 +6152,48 @@ impl QdiscConfig for HhfConfig {
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_hhf(builder, false)
+    }
+
+    /// Every attribute but the quantum, with the value `hhf_init` gives it
+    /// where the config sets none: `hhf_change` keeps what it is not sent
+    /// (#957). The quantum's default is the device's MTU plus its header,
+    /// which nothing reports, so an unset quantum stays what it was.
+    fn write_change_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_hhf(builder, true)
+    }
+}
+
+impl HhfConfig {
+    /// `change`: the options of a change to a live hhf, where an unset
+    /// field is written as the kernel's default for it.
+    fn write_hhf(&self, builder: &mut MessageBuilder, change: bool) -> Result<()> {
         use super::types::tc::qdisc::hhf::*;
 
-        if let Some(limit) = self.limit {
-            builder.append_attr_u32(TCA_HHF_BACKLOG_LIMIT, limit.as_u32());
+        // `hhf_init`'s values: 1000 packets, 2048 heavy hitters, a 40 ms
+        // reset, 128 KiB to be admitted, a 1 s eviction and a weight of 2.
+        let or_default = |set: Option<u32>, default: u32| set.or(change.then_some(default));
+        if let Some(limit) = or_default(self.limit.map(|l| l.as_u32()), 1000) {
+            builder.append_attr_u32(TCA_HHF_BACKLOG_LIMIT, limit);
         }
         if let Some(q) = self.quantum {
             builder.append_attr_u32(TCA_HHF_QUANTUM, q.as_u32_saturating());
         }
-        if let Some(hh) = self.hh_limit {
+        if let Some(hh) = or_default(self.hh_limit, 2048) {
             builder.append_attr_u32(TCA_HHF_HH_FLOWS_LIMIT, hh);
         }
-        if let Some(t) = self.reset_timeout {
-            builder.append_attr_u32(TCA_HHF_RESET_TIMEOUT, t.as_micros() as u32);
+        let us = |t: Duration| t.as_micros() as u32;
+        if let Some(t) = or_default(self.reset_timeout.map(us), 40_000) {
+            builder.append_attr_u32(TCA_HHF_RESET_TIMEOUT, t);
         }
-        if let Some(a) = self.admit_bytes {
-            builder.append_attr_u32(TCA_HHF_ADMIT_BYTES, a.as_u32_saturating());
+        let admit = self.admit_bytes.map(|a| a.as_u32_saturating());
+        if let Some(a) = or_default(admit, 128 * 1024) {
+            builder.append_attr_u32(TCA_HHF_ADMIT_BYTES, a);
         }
-        if let Some(t) = self.evict_timeout {
-            builder.append_attr_u32(TCA_HHF_EVICT_TIMEOUT, t.as_micros() as u32);
+        if let Some(t) = or_default(self.evict_timeout.map(us), 1_000_000) {
+            builder.append_attr_u32(TCA_HHF_EVICT_TIMEOUT, t);
         }
-        if let Some(w) = self.non_hh_weight {
+        if let Some(w) = or_default(self.non_hh_weight, 2) {
             builder.append_attr_u32(TCA_HHF_NON_HH_WEIGHT, w);
         }
         Ok(())
@@ -6313,6 +6428,13 @@ impl QdiscConfig for DrrConfig {
         "drr"
     }
 
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
+    }
+
     /// Classful: `1:` at the root unless a handle is given.
     fn default_handle(&self) -> Option<TcHandle> {
         Some(CLASSFUL_ROOT_HANDLE)
@@ -6386,6 +6508,13 @@ impl QfqConfig {
 impl QdiscConfig for QfqConfig {
     fn kind(&self) -> &'static str {
         "qfq"
+    }
+
+    /// No `TCA_OPTIONS`, as tc sends none: the kind has no options and no
+    /// change operation, and the kernel refuses a replace over a live one
+    /// when the request carries the attribute, even empty (#954).
+    fn has_options(&self) -> bool {
+        false
     }
 
     /// Classful: `1:` at the root unless a handle is given.
@@ -6723,7 +6852,8 @@ impl CakeConfig {
     /// - `overhead <bytes>` — per-packet overhead (signed i32).
     /// - `mpu <bytes>` — minimum packet unit.
     /// - `memlimit <bytes>` — per-qdisc memory limit.
-    /// - `fwmark <hex>` — fwmark mask for tin classification.
+    /// - `fwmark <mask>` — fwmark mask for tin classification, decimal or
+    ///   `0x` hex as tc reads it.
     ///
     /// Flag tokens for diffserv mode: `diffserv3`, `diffserv4`,
     /// `diffserv8`, `besteffort`, `precedence`.
@@ -6850,11 +6980,13 @@ impl CakeConfig {
                     i += 2;
                 }
                 "fwmark" => {
+                    // Base 0, as tc reads it (`get_u32(.., 0)`): `16` is
+                    // 16 and `0x10` is 16. It was read as hex whatever the
+                    // prefix, so `fwmark 16` installed 0x16 (#958).
                     let s = need_value()?;
-                    let trimmed = s.strip_prefix("0x").unwrap_or(s);
-                    cfg.fwmark = Some(u32::from_str_radix(trimmed, 16).map_err(|_| {
+                    cfg.fwmark = Some(crate::util::parse::get_u32(s).map_err(|_| {
                         Error::invalid_message(format!(
-                            "cake: invalid fwmark `{s}` (expected hex u32)"
+                            "cake: invalid fwmark `{s}` (expected a u32: decimal, or hex with 0x)"
                         ))
                     })?);
                     i += 2;
@@ -7005,14 +7137,38 @@ impl QdiscConfig for CakeConfig {
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_cake(builder, false)
+    }
+
+    /// Every valued attribute, with the value `cake_init` gives it where
+    /// the config sets none: `cake_change` keeps what it is not sent, so
+    /// a replace by a config without `bandwidth` left the live qdisc
+    /// shaping at the old one, where the field's doc says "unlimited"
+    /// (#957; #635 did this for the flags).
+    fn write_change_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        self.write_cake(builder, true)
+    }
+}
+
+impl CakeConfig {
+    /// `change`: the options of a change to a live cake, where an unset
+    /// field is written as the kernel's default for it; a new qdisc has
+    /// those already, and gets only what is set.
+    fn write_cake(&self, builder: &mut MessageBuilder, change: bool) -> Result<()> {
         use super::types::tc::qdisc::cake::*;
 
-        if let Some(bw) = self.bandwidth {
-            builder.append_attr_u64(TCA_CAKE_BASE_RATE64, bw.as_bytes_per_sec());
+        // `cake_init`'s values: no rate, a 100 ms interval with a 5 ms
+        // target, diffserv3, triple-isolate, and zero for the rest.
+        let bandwidth = self
+            .bandwidth
+            .map(|bw| bw.as_bytes_per_sec())
+            .or(change.then_some(0));
+        if let Some(bw) = bandwidth {
+            builder.append_attr_u64(TCA_CAKE_BASE_RATE64, bw);
         }
         let us = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
-        if let Some(rtt) = self.rtt {
-            builder.append_attr_u32(TCA_CAKE_RTT, us(rtt));
+        if let Some(rtt) = self.rtt.map(us).or(change.then_some(100_000)) {
+            builder.append_attr_u32(TCA_CAKE_RTT, rtt);
         }
         // tc(8) sends a twentieth of the RTT as the target with every
         // `rtt`, and has no `target` of its own; without it the kernel
@@ -7020,23 +7176,34 @@ impl QdiscConfig for CakeConfig {
         let target = self
             .target
             .map(us)
-            .or_else(|| self.rtt.map(|rtt| (us(rtt) / 20).max(1)));
+            .or_else(|| self.rtt.map(|rtt| (us(rtt) / 20).max(1)))
+            .or(change.then_some(5_000));
         if let Some(target) = target {
             builder.append_attr_u32(TCA_CAKE_TARGET, target);
         }
-        if let Some(overhead) = self.overhead {
+        // With no overhead a new cake is in raw mode with none. A live one
+        // gets there by an overhead of 0, which takes the old value away
+        // but leaves raw mode, and then `raw`, which the kernel reads
+        // after it.
+        let back_to_raw = change && self.overhead.is_none();
+        if let Some(overhead) = self.overhead.or(back_to_raw.then_some(0)) {
             builder.append_attr(TCA_CAKE_OVERHEAD, &overhead.to_ne_bytes());
         }
-        if let Some(mpu) = self.mpu {
+        if let Some(mpu) = self.mpu.or(change.then_some(0)) {
             builder.append_attr_u32(TCA_CAKE_MPU, mpu);
         }
-        if let Some(mem) = self.memory_limit {
-            builder.append_attr_u32(TCA_CAKE_MEMORY, mem.as_u32_saturating());
+        let memory = self
+            .memory_limit
+            .map(|mem| mem.as_u32_saturating())
+            .or(change.then_some(0));
+        if let Some(mem) = memory {
+            builder.append_attr_u32(TCA_CAKE_MEMORY, mem);
         }
-        if let Some(mask) = self.fwmark {
+        if let Some(mask) = self.fwmark.or(change.then_some(0)) {
             builder.append_attr_u32(TCA_CAKE_FWMARK, mask);
         }
-        if let Some(mode) = self.diffserv_mode {
+        let diffserv = self.diffserv_mode.or(change.then_some(CakeDiffserv::Diffserv3));
+        if let Some(mode) = diffserv {
             let v = match mode {
                 CakeDiffserv::Diffserv3 => CAKE_DIFFSERV_DIFFSERV3,
                 CakeDiffserv::Diffserv4 => CAKE_DIFFSERV_DIFFSERV4,
@@ -7046,7 +7213,7 @@ impl QdiscConfig for CakeConfig {
             };
             builder.append_attr_u32(TCA_CAKE_DIFFSERV_MODE, v);
         }
-        if let Some(mode) = self.flow_mode {
+        if let Some(mode) = self.flow_mode.or(change.then_some(CakeFlowMode::Triple)) {
             let v = match mode {
                 CakeFlowMode::Flowblind => CAKE_FLOW_NONE,
                 CakeFlowMode::Srchost => CAKE_FLOW_SRC_IP,
@@ -7059,7 +7226,7 @@ impl QdiscConfig for CakeConfig {
             };
             builder.append_attr_u32(TCA_CAKE_FLOW_MODE, v);
         }
-        if let Some(mode) = self.atm_mode {
+        if let Some(mode) = self.atm_mode.or(change.then_some(CakeAtmMode::None)) {
             let v = match mode {
                 CakeAtmMode::None => CAKE_ATM_NONE,
                 CakeAtmMode::Atm => CAKE_ATM_ATM,
@@ -7067,7 +7234,7 @@ impl QdiscConfig for CakeConfig {
             };
             builder.append_attr_u32(TCA_CAKE_ATM, v);
         }
-        if let Some(mode) = self.ack_filter {
+        if let Some(mode) = self.ack_filter.or(change.then_some(CakeAckFilter::Disabled)) {
             let v = match mode {
                 CakeAckFilter::Disabled => CAKE_ACK_NONE,
                 CakeAckFilter::Filter => CAKE_ACK_FILTER,
@@ -7082,7 +7249,7 @@ impl QdiscConfig for CakeConfig {
         // attribute's presence, and turns raw mode off with an overhead.
         builder.append_attr_u32(TCA_CAKE_AUTORATE, u32::from(self.autorate));
         builder.append_attr_u32(TCA_CAKE_NAT, u32::from(self.nat));
-        if self.raw {
+        if self.raw || back_to_raw {
             builder.append_attr_u32(TCA_CAKE_RAW, 1);
         }
         builder.append_attr_u32(TCA_CAKE_WASH, u32::from(self.wash));
@@ -7459,6 +7626,14 @@ impl MqprioConfig {
 impl QdiscConfig for MqprioConfig {
     fn kind(&self) -> &'static str {
         "mqprio"
+    }
+
+    /// `sch_mqprio` has no change operation: "Change operation not supported
+    /// by specified qdisc". And a new one cannot be grafted over the live
+    /// one: destroying the old mqprio resets the device's traffic classes,
+    /// the new one's included (#954).
+    fn in_place(&self, _live: &TcMessage) -> InPlace {
+        InPlace::Reinstall
     }
 
     /// Classful: `1:` at the root unless a handle is given.
@@ -7862,12 +8037,16 @@ impl QdiscConfig for TaprioConfig {
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
         use super::types::tc::qdisc::{mqprio::TcMqprioQopt, taprio::*};
 
-        // Write the mqprio-style priomap
-        let mut qopt = TcMqprioQopt::new().with_num_tc(self.num_tc).with_hw(false);
-        qopt.prio_tc_map = self.prio_tc_map;
-        qopt.count = self.count;
-        qopt.offset = self.offset;
-        builder.append_attr(TCA_TAPRIO_ATTR_PRIOMAP, qopt.as_bytes());
+        // The mqprio-style priomap, when there are traffic classes: tc
+        // sends none without (`if (opt.num_tc > 0)` in q_taprio.c). An
+        // all-zero one is a map the caller never declared (#959).
+        if self.num_tc > 0 {
+            let mut qopt = TcMqprioQopt::new().with_num_tc(self.num_tc).with_hw(false);
+            qopt.prio_tc_map = self.prio_tc_map;
+            qopt.count = self.count;
+            qopt.offset = self.offset;
+            builder.append_attr(TCA_TAPRIO_ATTR_PRIOMAP, qopt.as_bytes());
+        }
 
         // Clock ID
         if self.clockid >= 0 {
@@ -8249,6 +8428,12 @@ fn parse_etf_clockid(s: &str) -> Result<i32> {
 impl QdiscConfig for EtfConfig {
     fn kind(&self) -> &'static str {
         "etf"
+    }
+
+    /// `sch_etf` has no change operation: "Change operation not supported
+    /// by specified qdisc" (#954).
+    fn in_place(&self, _live: &TcMessage) -> InPlace {
+        InPlace::Recreate
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
@@ -8681,12 +8866,13 @@ impl HtbClassConfig {
     }
 
     /// The declared priority, if any.
-    pub(crate) fn priority(&self) -> Option<u32> {
-        self.prio
+    /// The priority the kernel keeps: 0 when none is declared, since
+    /// every request carries one, and at most 7 (`TC_HTB_NUMPRIO - 1`).
+    pub(crate) fn priority_as_kept(&self) -> u32 {
+        self.prio.unwrap_or(0).min(7)
     }
 
-    /// The declared quantum, if any; the kernel's (rate / r2q) otherwise,
-    /// and not compared (#789).
+    /// The declared quantum, if any; the kernel's (rate / r2q) otherwise.
     pub(crate) fn quantum_declared(&self) -> Option<u32> {
         self.quantum
     }
@@ -8701,13 +8887,16 @@ impl HtbClassConfig {
         self.linklayer as u8
     }
 
-    /// The declared ceil burst as a dump reads it back (through the tick
-    /// round trip at the ceil rate), if one is declared; the default the
-    /// kernel derives is not compared.
-    pub(crate) fn cburst_as_dumped(&self) -> Option<u32> {
+    /// The ceil burst as a dump reads it back (through the tick round trip
+    /// at the ceil rate): the declared one, or the default every request
+    /// without one carries (#950).
+    pub(crate) fn cburst_as_dumped(&self) -> u32 {
         let (_, ceil) = self.rates_bps();
-        let cburst = self.cburst?.as_u32_saturating();
-        Some(psched::tc_calc_xmitsize(ceil, psched::tc_calc_xmittime(ceil, cburst)))
+        let cburst = self
+            .cburst
+            .map(|b| b.as_u32_saturating())
+            .unwrap_or_else(|| (ceil / psched::hz()) as u32 + self.mtu);
+        psched::tc_calc_xmitsize(ceil, psched::tc_calc_xmittime(ceil, cburst))
     }
 
     pub(crate) fn burst_as_dumped(&self) -> u32 {
@@ -9288,9 +9477,10 @@ impl QfqClassConfig {
     ///
     /// The weight determines the relative bandwidth share. A class with
     /// weight 2 gets twice the bandwidth of a class with weight 1.
-    /// Valid range is 1-1023.
+    /// Valid range is 1-1024, the kernel's `QFQ_MAX_WEIGHT`; a value
+    /// outside it is clamped.
     pub fn weight(mut self, weight: u32) -> Self {
-        self.weight = Some(weight.clamp(1, 1023));
+        self.weight = Some(weight.clamp(1, 1024));
         self
     }
 
@@ -9317,7 +9507,7 @@ impl QfqClassConfig {
 
     /// Parse a `tc(8)`-style QFQ class param token slice.
     ///
-    /// QFQ class accepts: `weight <u32>` (1..=1023, clamped) and
+    /// QFQ class accepts: `weight <u32>` (1..=1024, clamped) and
     /// `lmax <bytes>`. Unknown tokens and unparseable values return
     /// `Error::invalid_message`.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
@@ -9684,22 +9874,30 @@ impl Connection<Route> {
         )))
     }
 
-    /// Replace a qdisc (add or update) — whatever is in the root slot.
+    /// Replace a qdisc (add or update) — whatever is in the root slot, or
+    /// at the ingress hook for an `ingress` or `clsact`
+    /// ([`QdiscConfig::fixed_parent`]).
     ///
     /// The kernel's answer to a replace depends on the live qdisc, so this
     /// looks first (#486):
     /// - nothing there, or a different kind under its own handle: created
     ///   and grafted in;
     /// - the same kind: changed in place ([`QdiscConfig::in_place`]), with
-    ///   the options in change mode (fq_codel without `flows`);
-    /// - the same kind that cannot change in place (`htb`, `sfq`, fq_codel
-    ///   with a different `flows`), or a different kind at the live
-    ///   qdisc's own handle: a new qdisc is grafted over the live one, so
-    ///   the slot is never bare. A same-kind qdisc with classes is refused
-    ///   instead (`is_not_supported`), because the new one would not have
-    ///   them. fq_codel and sfq are not refused: their classes are the
-    ///   flows that have packets queued, which a recreate drops along with
-    ///   the queue (#596).
+    ///   the options in change mode (fq_codel and fq_pie without `flows`).
+    ///   A kind with no options (`drr`, `qfq`, `mq`, `pfifo_fast`,
+    ///   `ingress`, `clsact`) is left as it is;
+    /// - the same kind that cannot change in place (`htb`, `sfq`, `etf`,
+    ///   fq_codel or fq_pie with a different `flows`), or a different kind
+    ///   at the live qdisc's own handle: a new qdisc is grafted over the
+    ///   live one, so the slot is never bare. A same-kind qdisc with
+    ///   classes is refused instead (`is_not_supported`), because the new
+    ///   one would not have them. fq_codel and sfq are not refused: their
+    ///   classes are the flows that have packets queued, which a recreate
+    ///   drops along with the queue (#596);
+    /// - an `mqprio` over an `mqprio` ([`InPlace::Reinstall`]): the live
+    ///   one is deleted and the new one added, because a graft would leave
+    ///   the device without traffic classes. It is refused when a qdisc
+    ///   was attached to one of its queues.
     ///
     /// # Example
     ///
@@ -9722,8 +9920,10 @@ impl Connection<Route> {
         dev: impl Into<InterfaceRef>,
         config: impl QdiscConfig,
     ) -> Result<()> {
-        self.replace_qdisc_full(dev, TcHandle::ROOT, None, config)
-            .await
+        // As `add_qdisc`: an ingress or clsact goes at its hook, not at the
+        // root, where the kernel can only refuse it (#954).
+        let parent = config.fixed_parent().unwrap_or(TcHandle::ROOT);
+        self.replace_qdisc_full(dev, parent, None, config).await
     }
 
     /// Replace a qdisc with explicit parent and handle.
@@ -9750,7 +9950,8 @@ impl Connection<Route> {
         ifindex: u32,
         config: impl QdiscConfig,
     ) -> Result<()> {
-        self.replace_qdisc_by_index_full(ifindex, TcHandle::ROOT, None, config)
+        let parent = config.fixed_parent().unwrap_or(TcHandle::ROOT);
+        self.replace_qdisc_by_index_full(ifindex, parent, None, config)
             .await
     }
 
@@ -9818,6 +10019,33 @@ impl Connection<Route> {
         // `walk` reports each flow that has packets queued, so a busy one
         // always has some. Recreating them drops the queue, as any graft
         // does (#596).
+        if same_kind && config.in_place(&live) == InPlace::Reinstall {
+            // The kind's classes are the kernel's (mqprio: one per traffic
+            // class and per queue). What a caller can have built is a qdisc
+            // on one of them, which the new qdisc would not have.
+            let attached = self
+                .get_qdiscs_by_index(ifindex)
+                .await?
+                .into_iter()
+                .filter(|q| q.parent().major() == live.handle().major() && q.handle().as_raw() != 0)
+                .count();
+            if attached > 0 {
+                return Err(Error::not_supported(format!(
+                    "replace_qdisc: a {} cannot be changed in place, and replacing it would \
+                     delete the {attached} qdisc(s) attached to it; delete the qdisc and add \
+                     the new one if that is what you want",
+                    config.kind()
+                )));
+            }
+            self.del_qdisc_by_index(ifindex, parent)
+                .await
+                .map_err(|e| e.with_context("replace_qdisc"))?;
+            let fin = handle.unwrap_or(live.handle());
+            return self
+                .send_qdisc(ifindex, parent, fin.as_raw(), replace, &config, false)
+                .await
+                .map_err(|e| e.with_context("replace_qdisc"));
+        }
         if same_kind && !matches!(config.kind(), "fq_codel" | "sfq") {
             let classes = self
                 .get_classes_by_index(ifindex)
@@ -10194,6 +10422,13 @@ impl Connection<Route> {
     /// `DrrClassConfig`, `QfqClassConfig`) and submits a single
     /// `RTM_NEWTCLASS` request.
     ///
+    /// A class that already exists is refused
+    /// ([`is_already_exists`](crate::Error::is_already_exists)), as
+    /// `tc class add` refuses it. To create or update, call
+    /// [`replace_class`](Self::replace_class); to update only,
+    /// [`change_class`](Self::change_class). Until 0.34 an add over a
+    /// live class changed it and returned `Ok` (#949).
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -10252,7 +10487,14 @@ impl Connection<Route> {
             .with_parent(parent_handle)
             .with_handle(class_handle);
 
-        let mut builder = create_request(NlMsgType::RTM_NEWTCLASS);
+        // NLM_F_EXCL, as `tc class add` sends: without it the kernel ran
+        // its change on a class that exists, so a second add with another
+        // rate rewrote the class and returned `Ok` (#949, the class twin
+        // of #486). `replace_class` is the verb for "whatever is there".
+        let mut builder = MessageBuilder::new(
+            NlMsgType::RTM_NEWTCLASS,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        );
         builder.append(&tcmsg);
         builder.append_attr_str(TcaAttr::Kind as u16, config.kind());
 
@@ -10655,11 +10897,16 @@ mod tests {
 
     #[test]
     fn test_pfifo_parse_params() {
+        // No limit, no options: the kernel takes the device's txqueuelen,
+        // as it does for tc. This used to send 1000 packets (#959).
         let cfg = PfifoConfig::parse_params(&[]).unwrap();
-        assert_eq!(cfg.limit, crate::util::Packets::new(1000)); // default
+        assert_eq!(cfg.limit, None);
+        assert!(!cfg.has_options());
+        assert!(!BfifoConfig::parse_params(&[]).unwrap().has_options());
 
         let cfg = PfifoConfig::parse_params(&["limit", "500"]).unwrap();
-        assert_eq!(cfg.limit, crate::util::Packets::new(500));
+        assert_eq!(cfg.limit, Some(crate::util::Packets::new(500)));
+        assert!(cfg.has_options());
 
         // missing value, unparseable value, and unknown token all error
         assert!(PfifoConfig::parse_params(&["limit"]).is_err());
@@ -10670,10 +10917,10 @@ mod tests {
     #[test]
     fn test_bfifo_parse_params() {
         let cfg = BfifoConfig::parse_params(&["limit", "100kb"]).unwrap();
-        assert_eq!(cfg.limit, 100 * 1024); // tc size suffixes are binary
+        assert_eq!(cfg.limit, Some(100 * 1024)); // tc size suffixes are binary
 
         let cfg = BfifoConfig::parse_params(&["limit", "4096"]).unwrap();
-        assert_eq!(cfg.limit, 4096);
+        assert_eq!(cfg.limit, Some(4096));
 
         assert!(BfifoConfig::parse_params(&["limit"]).is_err());
         assert!(BfifoConfig::parse_params(&["limit", "nope"]).is_err());
@@ -10998,11 +11245,51 @@ mod tests {
         assert_eq!(b.len() - header, TcPlugQopt::SIZE);
         assert_eq!(TcPlugQopt::SIZE, 8);
 
-        // Every other qdisc keeps the nest — the default is not
-        // "skip empty nests", which would break kinds that read their
-        // defaults from one.
+        // A kind with options keeps the nest — the default is not "skip
+        // empty nests", which would break kinds that read their defaults
+        // from one.
         assert!(NetemConfig::new().build().has_options());
-        assert!(IngressConfig::new().has_options());
+        assert!(PrioConfig::new().build().has_options());
+    }
+
+    /// The kinds with no options and no change operation send no nest, as
+    /// tc sends none: with one, a replace over a live qdisc of the kind is
+    /// "Change operation not supported by specified qdisc" (#954).
+    #[test]
+    fn option_less_kinds_send_no_options_nest() {
+        assert!(!DrrConfig::new().has_options());
+        assert!(!QfqConfig::new().has_options());
+        assert!(!MqConfig::new().has_options());
+        assert!(!PfifoFastConfig::new().has_options());
+        assert!(!IngressConfig::new().has_options());
+        assert!(!ClsactConfig::new().has_options());
+    }
+
+    /// #959: the kernel takes a QFQ weight of 1..=1024 (`QFQ_MAX_WEIGHT`).
+    /// The setter stopped at 1023.
+    #[test]
+    fn qfq_class_weight_reaches_the_kernels_maximum() {
+        assert_eq!(QfqClassConfig::new().weight(1024).weight_lmax().0, Some(1024));
+        assert_eq!(QfqClassConfig::new().weight(5000).weight_lmax().0, Some(1024));
+        assert_eq!(QfqClassConfig::new().weight(0).weight_lmax().0, Some(1));
+    }
+
+    /// #959: a taprio with no traffic classes sends no priomap, as tc
+    /// sends none (`if (opt.num_tc > 0)`). The kernel sets the device's
+    /// traffic classes from one whenever it is there, so an all-zero one
+    /// in a schedule change took them away.
+    #[test]
+    fn taprio_sends_no_priomap_without_traffic_classes() {
+        use crate::netlink::attr::AttrIter;
+        use crate::netlink::types::tc::qdisc::taprio::TCA_TAPRIO_ATTR_PRIOMAP;
+        let has_priomap = |cfg: &TaprioConfig| {
+            let mut b = MessageBuilder::new(0, 0);
+            let start = b.len();
+            cfg.write_options(&mut b).unwrap();
+            AttrIter::new(&b.as_bytes()[start..]).any(|(t, _)| t & 0x7FFF == TCA_TAPRIO_ATTR_PRIOMAP)
+        };
+        assert!(!has_priomap(&TaprioConfig::new()), "no traffic classes, no priomap");
+        assert!(has_priomap(&TaprioConfig::new().num_tc(2)), "traffic classes, a priomap");
     }
 
     #[test]
@@ -11833,9 +12120,12 @@ mod tests {
     fn cake_parse_params_fwmark_hex() {
         let cfg = CakeConfig::parse_params(&["fwmark", "0xff"]).unwrap();
         assert_eq!(cfg.fwmark, Some(0xff));
-        // Bare hex without 0x prefix.
-        let cfg = CakeConfig::parse_params(&["fwmark", "ff"]).unwrap();
-        assert_eq!(cfg.fwmark, Some(0xff));
+        // Base 0, as tc reads it: a bare number is decimal (#958).
+        let cfg = CakeConfig::parse_params(&["fwmark", "16"]).unwrap();
+        assert_eq!(cfg.fwmark, Some(16));
+        // Hex needs its prefix; tc refuses this too.
+        let err = CakeConfig::parse_params(&["fwmark", "ff"]).unwrap_err();
+        assert!(err.to_string().contains("cake: invalid fwmark `ff`"), "{err}");
     }
 
     #[test]
@@ -12819,7 +13109,7 @@ mod tests {
     #[test]
     fn qfq_class_parse_params_weight_clamped() {
         let cfg = QfqClassConfig::parse_params(&["weight", "9999"]).unwrap();
-        assert_eq!(cfg.weight, Some(1023));
+        assert_eq!(cfg.weight, Some(1024));
     }
 
     #[test]

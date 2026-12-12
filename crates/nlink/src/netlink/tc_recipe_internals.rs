@@ -151,6 +151,17 @@ pub(crate) async fn dump_live_tree(conn: &Connection<Route>, ifindex: u32) -> Re
     Ok(tree)
 }
 
+/// A live HTB qdisc's options.
+pub(crate) fn htb_qdisc_options(qdisc: &TcMessage) -> Option<HtbOptions> {
+    if qdisc.kind()? != "htb" {
+        return None;
+    }
+    match qdisc.options()? {
+        QdiscOptions::Htb(opts) => Some(opts),
+        _ => None,
+    }
+}
+
 /// Get the parsed HTB qdisc options from a live root qdisc, if present.
 pub(crate) fn root_htb_options(tree: &LiveTree) -> Option<HtbOptions> {
     let root = tree.root_qdisc.as_ref()?;
@@ -193,6 +204,30 @@ pub(crate) fn root_conflict(
     None
 }
 
+/// What makes the HTB at `root_handle` the other recipe's tree, if
+/// anything: a leaf qdisc under it of the kind only the other one makes.
+/// `PerHostLimiter` and `PerPeerImpairer` build the same root, so
+/// [`root_conflict`] passes for both; a reconcile that went on from there
+/// rewrote the other's classes, leaves and filters as its own (#959).
+pub(crate) fn other_recipes_leaves(
+    tree: &LiveTree,
+    root_handle: TcHandle,
+    other_leaf_kind: &str,
+) -> Option<String> {
+    let theirs = tree
+        .leaf_qdiscs
+        .values()
+        .filter(|q| q.parent().major() == root_handle.major() && q.handle_raw() != 0)
+        .filter(|q| q.kind() == Some(other_leaf_kind))
+        .count();
+    (theirs > 0).then(|| {
+        format!(
+            "HTB at {root_handle} with {theirs} {other_leaf_kind} leaf qdisc(s): another \
+             recipe's tree"
+        )
+    })
+}
+
 /// Whether the device's root is a tree a recipe built (#515): the HTB at
 /// `1:` with default class `default_minor`, whose leaf qdiscs under it are
 /// all `leaf_kind`. `PerHostLimiter` and `PerPeerImpairer` build the same
@@ -233,11 +268,15 @@ pub(crate) fn netem_matches(desired: &NetemConfig, live: &TcMessage) -> bool {
         return false;
     };
 
-    // Delay / jitter — `delay()` returns Some only when ns > 0.
-    if desired.delay != live_opts.delay() {
+    // Delay / jitter — `delay()` returns Some only when ns > 0, so a
+    // declared zero (`delay 10ms 0ms`) is no delay here too. Compared as
+    // `Some(ZERO)` it never equalled the kernel's, and the qdisc was
+    // rewritten on every apply (#953).
+    let set = |d: Option<std::time::Duration>| d.filter(|d| !d.is_zero());
+    if set(desired.delay) != live_opts.delay() {
         return false;
     }
-    if desired.jitter != live_opts.jitter() {
+    if set(desired.jitter) != live_opts.jitter() {
         return false;
     }
 
@@ -324,7 +363,13 @@ pub(crate) fn netem_matches(desired: &NetemConfig, live: &TcMessage) -> bool {
         want.unwrap_or(0) == live
     };
     let nanos = |d: std::time::Duration| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
-    match (&desired.slot, &live_opts.slot) {
+    // A slot with no delays is no slot, to the kernel (`get_slot`) and to
+    // the decoder, whatever its limits say (#953).
+    let desired_slot = desired
+        .slot
+        .as_ref()
+        .filter(|s| !(s.min_delay.is_zero() && s.max_delay.is_zero()));
+    match (desired_slot, &live_opts.slot) {
         (None, None) => {}
         (Some(d), Some(l))
             if nanos(d.min_delay) == l.min_delay_ns
@@ -400,6 +445,20 @@ pub(crate) fn codel_round_trip_us(us: u32) -> u32 {
     const NSEC_PER_USEC: u64 = 1_000;
     let ticks = (us as u64 * NSEC_PER_USEC) >> CODEL_SHIFT;
     ((ticks << CODEL_SHIFT) / NSEC_PER_USEC) as u32
+}
+
+/// The microseconds to send for a codel time the kernel echoes as
+/// `echoed`, so that it is echoed as `echoed` again: the inverse of
+/// [`codel_round_trip_us`]. The echo itself is not it. 20 ms is echoed as
+/// 19999 µs, and 19999 µs sent comes back as 19998: a spec read from a
+/// live fq_codel did not match the qdisc it was read from, and each undo
+/// took a microsecond off every time it put back (#959).
+pub(crate) fn codel_declared_us(echoed: u32) -> u32 {
+    // The echo is `floor(ticks * 1.024)`, which no two tick counts share;
+    // the smallest microsecond count that is `ticks` ticks echoes the same.
+    let ticks = (u64::from(echoed) * 1_000).div_ceil(1_024);
+    let us = u32::try_from((ticks * 1_024).div_ceil(1_000)).unwrap_or(u32::MAX);
+    if codel_round_trip_us(us) == echoed { us } else { echoed }
 }
 
 /// Split a netlink attribute blob into `(type, payload)` pairs.

@@ -147,7 +147,8 @@ pub fn get_rate(s: &str) -> Result<u64> {
 ///
 /// Supports tc-style suffixes (binary base for `k`/`m`/`g`/`t`): `b`,
 /// `k`, `kb`, `m`, `mb`, `g`, `gb`, `t`, `tb`. Bit-suffixes (`kbit`/
-/// `mbit`/`gbit`) are accepted and divided by 8 to yield bytes.
+/// `mbit`/`gbit`) are accepted and are binary as well, as in `tc(8)`:
+/// `1kbit` is 1024 bits, 128 bytes.
 ///
 /// # New code: prefer [`crate::util::Bytes`]
 ///
@@ -170,10 +171,14 @@ pub fn get_size(s: &str) -> Result<u64> {
         "m" | "mb" | "mib" => 1024 * 1024,
         "g" | "gb" | "gib" => 1024 * 1024 * 1024,
         "t" | "tb" | "tib" => 1024u64 * 1024 * 1024 * 1024,
-        "kbit" => 1000 / 8,
-        "mbit" => 1_000_000 / 8,
-        "gbit" => 1_000_000_000 / 8,
-        "tbit" => 1_000_000_000_000 / 8,
+        // In a size the bit suffixes are binary too: iproute2's `get_size`
+        // reads `kbit` as 1024/8 bytes, where its `get_rate` reads 1000
+        // bits. These were 1000-based, so `burst 10kbit` was 1250 bytes
+        // where tc installs 1280 (#958).
+        "kbit" => 1024 / 8,
+        "mbit" => 1024 * 1024 / 8,
+        "gbit" => 1024 * 1024 * 1024 / 8,
+        "tbit" => 1024u64 * 1024 * 1024 * 1024 / 8,
         _ => return Err(ParseError::UnknownUnit(unit.to_string())),
     };
 
@@ -397,6 +402,12 @@ mod tests {
     #[test]
     fn get_size_accepts_the_binary_ib_spellings() {
         assert_eq!(get_size("32kib").unwrap(), 32 * 1024);
+        // A size's bit suffixes are binary, as iproute2's `get_size` has
+        // them; only a rate's are decimal (#958).
+        assert_eq!(get_size("10kbit").unwrap(), 1280);
+        assert_eq!(get_size("1mbit").unwrap(), 1024 * 1024 / 8);
+        assert_eq!(get_size("1gbit").unwrap(), 1024 * 1024 * 1024 / 8);
+        assert_eq!(get_rate("10kbit").unwrap(), 10_000);
         assert_eq!(get_size("1mib").unwrap(), 1024 * 1024);
         assert_eq!(get_size("1gib").unwrap(), 1024 * 1024 * 1024);
     }

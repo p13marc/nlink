@@ -85,7 +85,8 @@ use super::{
     tc_recipe::{ReconcileOptions, ReconcileReport, StaleObject, UnmanagedObject},
     tc_recipe_internals::{
         DEFAULT_CLASS_MINOR, DEFAULT_LEAF_MAJOR, LiveTree, dump_live_tree, flower_classid,
-        flower_matches, htb_class_rates_match, netem_matches, recipe_owns_root, root_conflict,
+        flower_matches, htb_class_rates_match, netem_matches, other_recipes_leaves,
+        recipe_owns_root, root_conflict,
     },
 };
 use crate::netlink::eth_proto::EthProto;
@@ -582,7 +583,11 @@ impl PerPeerImpairer {
                 // another default class can be fixed in place. A change
                 // was always EINVAL; the default differs on a pre-0.26
                 // tree, or under an HTB `1:` another recipe built (#491).
-                if let Some(conflict) = root_conflict(q, &tree, root_handle, default_minor) {
+                // A `PerHostLimiter`'s tree has this root too, and
+                // fq_codel leaves (#959).
+                let conflict = root_conflict(q, &tree, root_handle, default_minor)
+                    .or_else(|| other_recipes_leaves(&tree, root_handle, "fq_codel"));
+                if let Some(conflict) = conflict {
                     if opts.fallback_to_apply {
                         if opts.dry_run {
                             // In dry-run with fallback: just report it
@@ -1141,19 +1146,35 @@ fn build_flower(classid: TcHandle, priority: FilterPriority, match_: &PeerMatch)
         PeerMatch::DstIp(IpAddr::V4(addr)) => f = f.dst_ipv4(addr, 32),
         PeerMatch::DstIp(IpAddr::V6(addr)) => f = f.dst_ipv6(addr, 128),
         PeerMatch::DstSubnet(IpAddr::V4(addr), prefix) => {
-            f = f.dst_ipv4(addr, prefix.min(32));
+            // A `/0` is every address: no key, since the kernel dumps none
+            // back for an all-zero mask (#959).
+            if prefix > 0 {
+                f = f.dst_ipv4(addr, prefix.min(32));
+            }
         }
         PeerMatch::DstSubnet(IpAddr::V6(addr), prefix) => {
-            f = f.dst_ipv6(addr, prefix.min(128));
+            // A `/0` is every address: no key, since the kernel dumps none
+            // back for an all-zero mask (#959).
+            if prefix > 0 {
+                f = f.dst_ipv6(addr, prefix.min(128));
+            }
         }
         PeerMatch::DstMac(mac) => f = f.dst_mac(mac),
         PeerMatch::SrcIp(IpAddr::V4(addr)) => f = f.src_ipv4(addr, 32),
         PeerMatch::SrcIp(IpAddr::V6(addr)) => f = f.src_ipv6(addr, 128),
         PeerMatch::SrcSubnet(IpAddr::V4(addr), prefix) => {
-            f = f.src_ipv4(addr, prefix.min(32));
+            // A `/0` is every address: no key, since the kernel dumps none
+            // back for an all-zero mask (#959).
+            if prefix > 0 {
+                f = f.src_ipv4(addr, prefix.min(32));
+            }
         }
         PeerMatch::SrcSubnet(IpAddr::V6(addr), prefix) => {
-            f = f.src_ipv6(addr, prefix.min(128));
+            // A `/0` is every address: no key, since the kernel dumps none
+            // back for an all-zero mask (#959).
+            if prefix > 0 {
+                f = f.src_ipv6(addr, prefix.min(128));
+            }
         }
         PeerMatch::SrcMac(mac) => f = f.src_mac(mac),
     }

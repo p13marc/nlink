@@ -249,6 +249,15 @@ pub struct DeclaredClass {
     pub spec: ClassSpec,
 }
 
+/// How a class gets back a default the kernel does not report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reset {
+    /// A change without the field puts the default back.
+    Change,
+    /// Only a new class has the default.
+    Recreate,
+}
+
 /// A class's kind and parameters: the kind of the qdisc it belongs to.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -350,15 +359,57 @@ impl ClassSpec {
         b.as_bytes()[start..].to_vec()
     }
 
-    /// Whether `live` is this class, as the kernel keeps it.
-    ///
-    /// What a spec leaves unset is the kernel's choice and is not
-    /// compared, except a QFQ weight, which every change sends as 1 when
-    /// it is not given. A DRR quantum and a QFQ `lmax` left unset are the
-    /// device's MTU when the class is made.
+    /// What dropping a field `previous` declared takes, when the kernel
+    /// has no way to say what the field's default is: a DRR quantum and a
+    /// QFQ `lmax` left unset are the device's MTU plus its link-layer
+    /// header, which no dump reports. So a drop is seen only against the
+    /// declaration that set the value, and only while the kernel still
+    /// holds that value (#950). A QFQ change with no `lmax` puts the
+    /// default back; a DRR change with no quantum keeps the old one, so
+    /// that class is made again.
+    fn reset_from(&self, previous: &ClassSpec, live: &TcMessage) -> Option<Reset> {
+        use crate::netlink::types::tc::qdisc::{drr::TCA_DRR_QUANTUM, qfq::TCA_QFQ_LMAX};
+        if live.kind() != Some(self.kind()) {
+            return None;
+        }
+        let attrs = class_attrs(live);
+        let holds = |id: u16, was: crate::util::Bytes| {
+            attrs.get(&id).and_then(|p| p.get(..4)) == Some(&was.as_u32_saturating().to_ne_bytes()[..])
+        };
+        match (self, previous) {
+            (Self::Drr(now), Self::Drr(was)) => match (now.quantum_bytes(), was.quantum_bytes()) {
+                (None, Some(q)) if holds(TCA_DRR_QUANTUM, q) => Some(Reset::Recreate),
+                _ => None,
+            },
+            (Self::Qfq(now), Self::Qfq(was)) => match (now.weight_lmax().1, was.weight_lmax().1) {
+                (None, Some(l)) if holds(TCA_QFQ_LMAX, l) => Some(Reset::Change),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// [`matches_under`](Self::matches_under) with no qdisc to read.
+    #[cfg(test)]
     fn matches(&self, live: &TcMessage) -> bool {
+        self.matches_under(live, None)
+    }
+
+    /// Whether `live` is this class, as the kernel keeps it. `qdisc` is
+    /// the live qdisc the class belongs to.
+    ///
+    /// A field the spec leaves unset is compared with what a request
+    /// without it leaves in the kernel, where that is a value: an HTB
+    /// class's `prio` (0), its ceil burst (computed, as the burst is) and
+    /// a leaf's quantum (the rate over the qdisc's `r2q`, within
+    /// 1000..=200000), and a QFQ weight (1). Comparing only what was
+    /// declared let a declaration that dropped `prio 3` converge with the
+    /// kernel still at 3 (#950). A DRR quantum and a QFQ `lmax` left unset
+    /// are the device's MTU plus its header when the class is made, which
+    /// nothing reports: see [`reset_from`](Self::reset_from).
+    fn matches_under(&self, live: &TcMessage, qdisc: Option<&TcMessage>) -> bool {
         use crate::netlink::{
-            tc_recipe_internals::{htb_class_matches, htb_class_options},
+            tc_recipe_internals::{htb_class_matches, htb_class_options, htb_qdisc_options},
             types::tc::qdisc::{
                 drr::TCA_DRR_QUANTUM,
                 qfq::{TCA_QFQ_LMAX, TCA_QFQ_WEIGHT},
@@ -386,13 +437,26 @@ impl ClassSpec {
                     })
                     .map(|(o, _)| o);
                 let (mpu, overhead) = c.mpu_and_overhead();
+                // What the kernel gives a leaf with no quantum:
+                // `rate / r2q`, within 1000..=200000 (`htb_change_class`).
+                // An inner class keeps the one it had as a leaf.
+                let r2q = qdisc.and_then(htb_qdisc_options).and_then(|o| o.rate2quantum());
+                let quantum_matches = |p: &crate::netlink::types::tc::qdisc::htb::TcHtbOpt| {
+                    match (c.quantum_declared(), r2q) {
+                        (Some(q), _) => p.quantum == q,
+                        (None, Some(r2q)) if p.level == 0 => {
+                            let derived = (c.rates_bps().0 / u64::from(r2q)).clamp(1000, 200_000);
+                            u64::from(p.quantum) == derived
+                        }
+                        (None, _) => true,
+                    }
+                };
                 htb_class_matches(live, c)
                     && htb_class_options(live).is_some_and(|o| {
-                        c.priority().is_none_or(|p| o.priority == p)
-                            && c.cburst_as_dumped().is_none_or(|b| o.cburst == b)
+                        o.priority == c.priority_as_kept() && o.cburst == c.cburst_as_dumped()
                     })
                     && parms.is_some_and(|p| {
-                        c.quantum_declared().is_none_or(|q| p.quantum == q)
+                        quantum_matches(&p)
                             && (p.rate.mpu, p.rate.overhead) == (mpu, overhead)
                             && (p.ceil.mpu, p.ceil.overhead) == (mpu, overhead)
                             && p.rate.linklayer == c.linklayer_wire()
@@ -1231,12 +1295,25 @@ pub(crate) fn diff_tree(
     // and a change cannot drop an HFSC curve.
     let mut recreated = Vec::new();
     for c in &tree.classes {
+        let qdisc = live_qdiscs
+            .iter()
+            .find(|q| q.handle() == TcHandle::major_only(c.id.major()));
+        let reset = |l: &TcMessage| {
+            let was = previous?.classes.iter().find(|p| p.id == c.id)?;
+            c.spec.reset_from(&was.spec, l)
+        };
         match live_classes.iter().find(|l| l.handle() == c.id) {
             None => diff.classes_to_add.push(c.clone()),
-            Some(l) if !same_parent(c.parent, l.parent()) || c.spec.needs_recreate(l) => {
+            Some(l)
+                if !same_parent(c.parent, l.parent())
+                    || c.spec.needs_recreate(l)
+                    || reset(l) == Some(Reset::Recreate) =>
+            {
                 recreated.push(c.id);
             }
-            Some(l) if !c.spec.matches(l) => diff.classes_to_change.push(c.clone()),
+            Some(l) if !c.spec.matches_under(l, qdisc) || reset(l) == Some(Reset::Change) => {
+                diff.classes_to_change.push(c.clone());
+            }
             Some(_) => {}
         }
     }
@@ -1247,8 +1324,14 @@ pub(crate) fn diff_tree(
     let mut i = 0;
     while i < recreated.len() {
         let h = recreated[i];
+        // The classes of the qdisc in it go with that qdisc (#956).
+        let in_its_leaf = |c: &DeclaredClass| {
+            tree.leaves
+                .iter()
+                .any(|l| l.class == h && l.handle.major() == c.id.major())
+        };
         for c in &tree.classes {
-            if c.parent == h
+            if (c.parent == h || in_its_leaf(c))
                 && !recreated.contains(&c.id)
                 && live_classes.iter().any(|l| l.handle() == c.id)
             {
@@ -1312,8 +1395,16 @@ pub(crate) fn diff_tree(
     let recreated_major = |parent: TcHandle| destroyed.contains(&parent.major());
     for f in &tree.filters {
         let chain = f.spec.chain();
+        // A u32 dump lists the hash table the kernel made for the priority
+        // (`800:`, a divisor and nothing else) before the key node
+        // (`800::800`). The table is not the filter: taken for it, it
+        // never matched, and a declared u32 filter was deleted and added
+        // on every apply (#952).
         let named = |l: &&TcMessage| {
-            l.parent() == f.parent && l.priority() == f.priority && l.protocol() == f.protocol
+            l.parent() == f.parent
+                && l.priority() == f.priority
+                && l.protocol() == f.protocol
+                && !super::preserve::automatic_u32_table(l)
         };
         // One of its name in another chain is another filter, and goes
         // (#793): the lookup used to take it for this one.
@@ -1383,8 +1474,11 @@ pub(crate) async fn read_live(
             Err(e) => return Err(e),
         }
     }
-    filters.sort_by_key(|f| (f.parent(), f.priority(), f.protocol(), f.handle()));
-    filters.dedup_by_key(|f| (f.parent(), f.priority(), f.protocol(), f.handle()));
+    // The chain is part of a filter's name: a flower's first handle is 1
+    // in every chain, and without the chain here one of two such filters
+    // was dropped as the other's duplicate (#959).
+    filters.sort_by_key(|f| (f.parent(), f.priority(), f.protocol(), f.chain(), f.handle()));
+    filters.dedup_by_key(|f| (f.parent(), f.priority(), f.protocol(), f.chain(), f.handle()));
     Ok(TcLive { classes, filters })
 }
 
@@ -1416,7 +1510,9 @@ pub(crate) async fn apply_declared(
 }
 
 /// Apply one device's tree diff: removals children first, then the
-/// classes parent first, the leaves, and the filters.
+/// classes parent first and the leaves, each class after the qdisc it
+/// belongs to, and the filters. A filter that is set again is unbound
+/// before any class is removed.
 async fn apply_tree(
     conn: &Connection<Route>,
     ifindex: u32,
@@ -1458,6 +1554,24 @@ async fn apply_tree(
         })?;
         changes += 1;
     }
+    // A filter that is set over a live one is deleted first, below. When a
+    // class goes in the same apply, that delete comes here: the kernel
+    // counts a filter as a user of the class it selects, and refuses to
+    // delete the class (EBUSY) while the old filter still points at it
+    // (#951).
+    let unbound_early = !diff.classes_to_remove.is_empty();
+    if unbound_early {
+        for f in &diff.filters_to_set {
+            gone_is_ok(
+                conn.del_filter_in_chain_by_index(ifindex, f.parent, f.spec.chain(), f.protocol, f.priority)
+                    .await,
+            )
+            .map_err(|e| {
+                e.with_context(format!("tc {}: remove filter", diff.dev))
+                    .with_object(filter(f.parent, f.priority, f.protocol))
+            })?;
+        }
+    }
     for (class, _) in &diff.leaves_to_remove {
         gone_is_ok(conn.del_qdisc_by_index(ifindex, *class).await)
             .map_err(|e| {
@@ -1494,47 +1608,70 @@ async fn apply_tree(
         pending = next;
     }
 
-    // Parents before children.
+    // Parents before children, and a qdisc before its classes: a class
+    // whose qdisc is a leaf this apply sets waits for the leaf, which waits
+    // for its own class. Every class used to be added before any leaf was
+    // set, so a class under a declared classful leaf had no qdisc to go
+    // under, on every apply (#956).
     let mut to_add: Vec<&DeclaredClass> = diff.classes_to_add.iter().collect();
-    while !to_add.is_empty() {
-        let (ready, waiting): (Vec<&DeclaredClass>, Vec<&DeclaredClass>) = to_add
+    let mut leaves: Vec<&DeclaredLeaf> = diff.leaves_to_set.iter().collect();
+    let mut changed = false;
+    loop {
+        let (ready, waiting): (Vec<&DeclaredClass>, Vec<&DeclaredClass>) =
+            to_add.iter().partition(|c| {
+                !to_add.iter().any(|p| p.id == c.parent)
+                    && !leaves.iter().any(|l| l.handle.major() == c.id.major())
+            });
+        if !ready.is_empty() {
+            for c in &ready {
+                conn.add_class_by_index(ifindex, c.parent, c.id, c.spec.clone())
+                    .await
+                    .map_err(|e| {
+                        e.with_context(format!("tc {}: add class {}", diff.dev, c.id))
+                            .with_object(class(c.id))
+                    })?;
+                changes += 1;
+            }
+            to_add = waiting;
+            continue;
+        }
+        // The classes that were there, once: after the adds that wait for
+        // nothing, as before, and before any leaf.
+        if !changed {
+            changed = true;
+            for c in &diff.classes_to_change {
+                conn.change_class_by_index(ifindex, c.parent, c.id, c.spec.clone())
+                    .await
+                    .map_err(|e| {
+                        e.with_context(format!("tc {}: change class {}", diff.dev, c.id))
+                            .with_object(class(c.id))
+                    })?;
+                changes += 1;
+            }
+        }
+        let (set, later): (Vec<&DeclaredLeaf>, Vec<&DeclaredLeaf>) = leaves
             .iter()
-            .partition(|c| !to_add.iter().any(|p| p.id == c.parent));
-        if ready.is_empty() {
+            .partition(|l| !to_add.iter().any(|c| c.id == l.class));
+        if set.is_empty() {
+            if to_add.is_empty() {
+                break;
+            }
             return Err(Error::invalid_message(format!(
                 "tc {}: classes {:?} are each other's parents",
                 diff.dev,
-                waiting.iter().map(|c| c.id).collect::<Vec<_>>()
+                to_add.iter().map(|c| c.id).collect::<Vec<_>>()
             )));
         }
-        for c in &ready {
-            conn.add_class_by_index(ifindex, c.parent, c.id, c.spec.clone())
+        for l in &set {
+            conn.replace_qdisc_by_index_full(ifindex, l.class, Some(l.handle), l.spec.clone())
                 .await
                 .map_err(|e| {
-                    e.with_context(format!("tc {}: add class {}", diff.dev, c.id))
-                        .with_object(class(c.id))
+                    e.with_context(format!("tc {}: leaf in {}", diff.dev, l.class))
+                        .with_object(leaf(l.class, Some(l.spec.kind())))
                 })?;
             changes += 1;
         }
-        to_add = waiting;
-    }
-    for c in &diff.classes_to_change {
-        conn.change_class_by_index(ifindex, c.parent, c.id, c.spec.clone())
-            .await
-            .map_err(|e| {
-                e.with_context(format!("tc {}: change class {}", diff.dev, c.id))
-                    .with_object(class(c.id))
-            })?;
-        changes += 1;
-    }
-    for l in &diff.leaves_to_set {
-        conn.replace_qdisc_by_index_full(ifindex, l.class, Some(l.handle), l.spec.clone())
-            .await
-            .map_err(|e| {
-                e.with_context(format!("tc {}: leaf in {}", diff.dev, l.class))
-                    .with_object(leaf(l.class, Some(l.spec.kind())))
-            })?;
-        changes += 1;
+        leaves = later;
     }
 
     for f in &diff.filters_to_set {
@@ -1545,11 +1682,13 @@ async fn apply_tree(
         // A filter of the same name that differs goes first: the kernel
         // refuses another kind at a priority and protocol, and a replace
         // keeps what it is not sent.
-        gone_is_ok(
-            conn.del_filter_in_chain_by_index(ifindex, f.parent, f.spec.chain(), f.protocol, f.priority)
-                .await,
-        )
-        .map_err(|e| e.with_object(filter(f.parent, f.priority, f.protocol)))?;
+        if !unbound_early {
+            gone_is_ok(
+                conn.del_filter_in_chain_by_index(ifindex, f.parent, f.spec.chain(), f.protocol, f.priority)
+                    .await,
+            )
+            .map_err(|e| e.with_object(filter(f.parent, f.priority, f.protocol)))?;
+        }
         cfg.install(conn, ifindex, f.parent, f.protocol, f.priority)
             .await
             .map_err(|e| {

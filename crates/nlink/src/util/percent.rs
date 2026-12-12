@@ -108,7 +108,9 @@ impl From<Percent> for f64 {
 impl FromStr for Percent {
     type Err = PercentParseError;
 
-    /// Parse a **percentage**: `"50"`, `"50%"`, `"1.5%"`, `"0.5"`.
+    /// Parse a **percentage**: `"50"`, `"50%"`, `"1.5%"`, `"0.5"`. One
+    /// outside 0..=100 is an error, as `tc(8)` has it; [`Percent::new`]
+    /// clamps.
     ///
     /// The number is always read as a percent, never as a fraction — a bare
     /// number in `tc(8)` is a percentage, and this follows it. So `"0.5"` is
@@ -126,7 +128,10 @@ impl FromStr for Percent {
         let value: f64 = s
             .parse()
             .map_err(|_| PercentParseError::Invalid(s.to_string()))?;
-        if !value.is_finite() {
+        // Out of range is an error, as in tc (`parse_percent`), not a
+        // clamp: `loss 150%` used to be 100 % and `loss -5%` 0 %, with no
+        // word that the text meant neither (#959).
+        if !value.is_finite() || !(0.0..=100.0).contains(&value) {
             return Err(PercentParseError::Invalid(s.to_string()));
         }
         Ok(Self::new(value))
@@ -143,6 +148,20 @@ pub enum PercentParseError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #959: a percentage outside 0..=100 is refused when parsed, as tc
+    /// refuses it (`parse_percent`). It was clamped: `loss 150%` dropped
+    /// everything and `loss -5%` nothing, with no error.
+    #[test]
+    fn a_parsed_percentage_outside_the_range_is_refused() {
+        assert!("150%".parse::<Percent>().is_err());
+        assert!("-5%".parse::<Percent>().is_err());
+        assert!("100.01".parse::<Percent>().is_err());
+        assert_eq!("100%".parse::<Percent>().unwrap(), Percent::new(100.0));
+        assert_eq!("0".parse::<Percent>().unwrap(), Percent::new(0.0));
+        // The constructor still clamps: it has no error to give.
+        assert_eq!(Percent::new(150.0), Percent::new(100.0));
+    }
 
     /// NaN is not in `0..=100`; `clamp` keeps it NaN, which wrote as 0 %
     /// while comparing unequal to itself. It is 0 % now, said so (#598).
@@ -253,12 +272,6 @@ mod tests {
     fn percent_fromstr_fractional() {
         let p: Percent = "1.5".parse().unwrap();
         assert_eq!(p.as_percent(), 1.5);
-    }
-
-    #[test]
-    fn percent_fromstr_clamps() {
-        let p: Percent = "150%".parse().unwrap();
-        assert_eq!(p.as_percent(), 100.0);
     }
 
     #[test]
