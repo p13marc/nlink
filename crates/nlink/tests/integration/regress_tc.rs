@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 use nlink::netlink::Connection;
 use nlink::netlink::Route;
 use nlink::netlink::config::{ApplyResult, NetworkConfig};
-use nlink::netlink::filter::{MatchallFilter, U32Filter};
+use nlink::netlink::filter::{FwFilter, MatchallFilter, U32Filter};
 use nlink::netlink::tc::{
     CakeConfig, DrrConfig, EtfConfig, EtsConfig, FqPieConfig, HtbClassConfig, HtbQdiscConfig,
     QdiscConfig, TbfConfig,
@@ -94,12 +94,88 @@ async fn adding_a_class_that_exists_is_refused() -> nlink::Result<()> {
         .await;
 
     let rate = word_after(&tc_show(&ns, "class", "d1"), "rate");
-    known_bug!(
-        949,
+    assert!(
         again.as_ref().is_err_and(|e| e.is_already_exists()) && rate.as_deref() == Some("1Mbit"),
         "a second add of class 1:10 is refused and the class keeps 1Mbit (got {}, rate {rate:?})",
         said(&again)
     );
+
+    // What an upsert calls instead.
+    conn.replace_class(
+        "d1",
+        h(1, 0),
+        h(1, 0x10),
+        HtbClassConfig::new(Rate::mbit(50)),
+    )
+    .await?;
+    let rate = word_after(&tc_show(&ns, "class", "d1"), "rate");
+    assert_eq!(rate.as_deref(), Some("50Mbit"), "replace_class updates it");
+    Ok(())
+}
+
+/// #949: adding a filter that exists is refused, as `tc filter add` refuses
+/// it. An fw filter's handle is its mark, so a second add for the same mark
+/// found the first and, without `NLM_F_EXCL`, retargeted it.
+#[tokio::test]
+async fn adding_a_filter_that_exists_is_refused() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "cls_fw");
+    let (ns, conn) = two_dummies("rg-filterexcl")?;
+    ns.exec(
+        "tc",
+        &["qdisc", "add", "dev", "d1", "root", "handle", "1:", "htb"],
+    )?;
+    for minor in [0x10, 0x20] {
+        conn.add_class(
+            "d1",
+            h(1, 0),
+            h(1, minor),
+            HtbClassConfig::new(Rate::mbit(1)),
+        )
+        .await?;
+    }
+    let mark = Some(TcHandle::from_raw(5));
+    let prio = FilterPriority::new(3);
+    conn.add_filter_full(
+        "d1",
+        h(1, 0),
+        mark,
+        EthProto::IP,
+        prio,
+        FwFilter::new().classid(h(1, 0x10)),
+    )
+    .await?;
+
+    let again = conn
+        .add_filter_full(
+            "d1",
+            h(1, 0),
+            mark,
+            EthProto::IP,
+            prio,
+            FwFilter::new().classid(h(1, 0x20)),
+        )
+        .await;
+
+    let target = word_after(&tc_show(&ns, "filter", "d1"), "classid");
+    assert!(
+        again.as_ref().is_err_and(|e| e.is_already_exists()) && target.as_deref() == Some("1:10"),
+        "a second add of mark 5 is refused and it still selects 1:10 (got {}, classid {target:?})",
+        said(&again)
+    );
+
+    // What an upsert calls instead.
+    conn.replace_filter_full(
+        "d1",
+        h(1, 0),
+        mark,
+        EthProto::IP,
+        prio,
+        FwFilter::new().classid(h(1, 0x20)),
+    )
+    .await?;
+    let target = word_after(&tc_show(&ns, "filter", "d1"), "classid");
+    assert_eq!(target.as_deref(), Some("1:20"), "replace_filter updates it");
     Ok(())
 }
 

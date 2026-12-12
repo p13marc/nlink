@@ -45,7 +45,7 @@ pub use super::types::tc::qdisc::taprio::TaprioSchedEntry;
 use super::{
     Connection,
     builder::MessageBuilder,
-    connection::{ack_request, create_request, replace_request},
+    connection::{ack_request, replace_request},
     error::{Error, Result},
     interface_ref::InterfaceRef,
     message::{NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NlMsgType},
@@ -10194,6 +10194,13 @@ impl Connection<Route> {
     /// `DrrClassConfig`, `QfqClassConfig`) and submits a single
     /// `RTM_NEWTCLASS` request.
     ///
+    /// A class that already exists is refused
+    /// ([`is_already_exists`](crate::Error::is_already_exists)), as
+    /// `tc class add` refuses it. To create or update, call
+    /// [`replace_class`](Self::replace_class); to update only,
+    /// [`change_class`](Self::change_class). Until 0.34 an add over a
+    /// live class changed it and returned `Ok` (#949).
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -10252,7 +10259,14 @@ impl Connection<Route> {
             .with_parent(parent_handle)
             .with_handle(class_handle);
 
-        let mut builder = create_request(NlMsgType::RTM_NEWTCLASS);
+        // NLM_F_EXCL, as `tc class add` sends: without it the kernel ran
+        // its change on a class that exists, so a second add with another
+        // rate rewrote the class and returned `Ok` (#949, the class twin
+        // of #486). `replace_class` is the verb for "whatever is there".
+        let mut builder = MessageBuilder::new(
+            NlMsgType::RTM_NEWTCLASS,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        );
         builder.append(&tcmsg);
         builder.append_attr_str(TcaAttr::Kind as u16, config.kind());
 

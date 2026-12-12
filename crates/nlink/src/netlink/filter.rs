@@ -51,7 +51,7 @@ use super::{
     error::{Error, Result},
     eth_proto::EthProto,
     interface_ref::InterfaceRef,
-    message::NlMsgType,
+    message::{NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NlMsgType},
     protocol::Route,
     tc_handle::{FilterPriority, TcHandle},
     types::tc::{
@@ -6381,6 +6381,14 @@ impl Connection<Route> {
     /// The config's own `protocol` and `priority` are honored. Until 0.25
     /// they were silently discarded and every filter went on as
     /// `protocol ip, prio auto` (#201).
+    ///
+    /// A filter that already exists is refused
+    /// ([`is_already_exists`](crate::Error::is_already_exists)), as
+    /// `tc filter add` refuses it: the same handle at the same priority,
+    /// whether the handle was given, is an fw mark or is derived from a
+    /// route key. To create or update, call
+    /// [`replace_filter`](Self::replace_filter). Until 0.34 such an add
+    /// changed the live filter and returned `Ok` (#949).
     #[tracing::instrument(level = "debug", skip_all, fields(method = "add_filter"))]
     pub async fn add_filter(
         &self,
@@ -6455,7 +6463,15 @@ impl Connection<Route> {
             .with_handle(filter_handle)
             .with_filter_info(protocol.as_u16(), priority.as_u16());
 
-        let mut builder = create_request(NlMsgType::RTM_NEWTFILTER);
+        // NLM_F_EXCL, as `tc filter add` sends: without it the kernel ran
+        // its change on a filter the handle finds (an explicit handle, an
+        // fw mark, a route's derived handle), so a second add retargeted
+        // the first and returned `Ok` (#949). `replace_filter` is the verb
+        // for "whatever is there".
+        let mut builder = MessageBuilder::new(
+            NlMsgType::RTM_NEWTFILTER,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        );
         builder.append(&tcmsg);
 
         builder.append_attr_str(TcaAttr::Kind as u16, config.kind());

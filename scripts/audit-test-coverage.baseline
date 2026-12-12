@@ -395,7 +395,6 @@ crates/nlink/src/netlink/tc.rs::del_qdisc_kind_by_index
 crates/nlink/src/netlink/tc.rs::plug_buffer
 crates/nlink/src/netlink/tc.rs::plug_release_one
 crates/nlink/src/netlink/tc.rs::plug_set_limit
-crates/nlink/src/netlink/tc.rs::replace_class
 crates/nlink/src/netlink/tc.rs::replace_class_by_index
 crates/nlink/src/netlink/uevent.rs::recv_matching
 crates/nlink/src/netlink/xfrm.rs::del_sp
