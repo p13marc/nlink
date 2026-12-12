@@ -34,8 +34,8 @@ fi
 # The first argument is on the marker's line, or, when rustfmt-style
 # wrapping put the arguments on their own lines, on the next one.
 markers=$(
-    grep -rl --include='*.rs' 'known_bug!(' "$ROOT" \
-        | grep -vxF "$SELF_CHECK" \
+    { grep -rl --include='*.rs' 'known_bug!(' "$ROOT" || true; } \
+        | { grep -vxF "$SELF_CHECK" || true; } \
         | sort \
         | while IFS= read -r file; do
             awk -v FILE="$file" '
@@ -70,7 +70,7 @@ markers=$(
 )
 
 if [[ -z "$markers" ]]; then
-    echo "audit-known-bugs: no known_bug! markers."
+    echo "audit-known-bugs: 0 known_bug! markers."
     exit 0
 fi
 
@@ -84,7 +84,7 @@ fi
 count=$(printf '%s\n' "$good" | grep -c . || true)
 issues=$(printf '%s\n' "$good" | awk -F'\t' 'NF { print $1 }' | sort -u | grep -c . || true)
 echo
-echo "audit-known-bugs: $count known_bug! markers for $issues open issues."
+echo "audit-known-bugs: $count known_bug! markers for $issues issues."
 echo "Each passes while its bug is there and fails once it is fixed;"
 echo "the PR that fixes #N turns its markers into assert!."
 

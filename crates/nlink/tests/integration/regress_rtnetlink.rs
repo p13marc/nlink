@@ -293,6 +293,19 @@ async fn replacing_an_ipv4_address_in_its_subnet_leaves_the_new_address() -> nli
             )],
         )
     };
+    // A new namespace copies `all` from the host's (`devconf_inherit_init_net`
+    // 0), and a host may have it on. Turn it off where /proc/sys can be
+    // written; the skip below is for where it cannot, and the CI lane's
+    // skip ledger does not list this test.
+    if read("all")?.trim() != "0" {
+        let _ = ns.exec(
+            "sh",
+            &[
+                "-c",
+                "echo 0 > /proc/sys/net/ipv4/conf/all/promote_secondaries",
+            ],
+        );
+    }
     let (all, own) = (read("all")?, read("d1")?);
     if all.trim() != "0" {
         eprintln!(
