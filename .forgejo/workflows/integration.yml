@@ -54,7 +54,7 @@ jobs:
 
   integration:
     needs: changes
-    if: needs.changes.outputs.integration == 'true'
+    if: always() && needs.changes.outputs.integration != 'false'
     runs-on: integration
     container:
       image: rust:1.97-bookworm

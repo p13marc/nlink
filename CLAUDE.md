@@ -78,7 +78,8 @@ check; a recipe (any Markdown `src/recipe_doctests.rs` compiles) runs the
 doctests, which a path filter on the trigger used to skip altogether.
 Library source, a manifest, the lockfile, a workflow, or a file with no
 rule runs everything. A skipped job reports success, so nothing downstream
-changes. `python3 scripts/ci_changes.py --base origin/master --explain`
+changes; that is also why each gate reads `always() && … != 'false'`: a
+job is skipped only when `changes` said so, never because it failed. `python3 scripts/ci_changes.py --base origin/master`
 says what a branch will run; a new job gets a line in the script's `JOBS`,
 an output in `changes`, and its `if:`. The filter does not pick tests
 inside a job: one crate with a shared core has no safe file-to-test map.

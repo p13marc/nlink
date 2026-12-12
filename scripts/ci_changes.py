@@ -2,12 +2,14 @@
 """Which CI jobs a change needs, from the files it touches.
 
     scripts/ci_changes.py --base origin/master     the jobs, as `job=true|false`
-    scripts/ci_changes.py --explain --base …       and which file asked for which
+                                                   (stdout), and which file
+                                                   asked for which (stderr)
     scripts/ci_changes.py --files a.rs b.md        classify a list (no git)
     scripts/ci_changes.py --self-test
 
 Both workflows start with a `changes` job that runs this and exposes each
-line as an output; every other job has `if: needs.changes.outputs.<job>`.
+line as an output; every other job is skipped when its output is `false`,
+and only then (a `changes` job that fails skips nothing).
 A change to a script used to run clippy, both test jobs, MSRV, semver, the
 big-endian check and the privileged suite: about 42 minutes of runner time
 for nothing a compiler would see.
@@ -74,7 +76,6 @@ RULES = [
     # Prose. The Markdown that is compiled is matched before this, in
     # `jobs_for`.
     ("**/*.md", NONE),
-    ("*.md", NONE),
     ("docs/**", NONE),
     ("changelog.d/**", NONE),
     ("LICENSE*", NONE),
@@ -103,14 +104,30 @@ def matches(path, pattern):
     return re.fullmatch(regex, path) is not None
 
 
+DOCTESTS = "crates/nlink/src/recipe_doctests.rs"
+
+
 def compiled_docs():
-    """The Markdown files rustdoc compiles as doctests, repo-relative."""
-    source = ROOT / "crates/nlink/src/recipe_doctests.rs"
-    if not source.exists():
+    """Markdown that source includes: path -> the jobs that read it.
+
+    What recipe_doctests.rs includes is compiled as doctests and nothing
+    else (the module is `cfg(doctest)`). Markdown any other source file
+    includes is part of the crate, so it runs everything. None when the
+    doctest file is gone: then no Markdown is known to be prose.
+    """
+    if not (ROOT / DOCTESTS).exists():
         return None
-    found = set()
-    for include in re.findall(r'include_str!\("([^"]+)"\)', source.read_text()):
-        found.add((source.parent / include).resolve().relative_to(ROOT).as_posix())
+    found = {}
+    for source in sorted(ROOT.glob("crates/*/src/**/*.rs")) + sorted(ROOT.glob("bins/*/src/**/*.rs")):
+        for include in re.findall(r'include_str!\(\s*"([^"]+\.md)"\s*\)', source.read_text()):
+            try:
+                path = (source.parent / include).resolve().relative_to(ROOT).as_posix()
+            except ValueError:
+                continue
+            if source.relative_to(ROOT).as_posix() == DOCTESTS:
+                found.setdefault(path, frozenset({"doctest"}))
+            else:
+                found[path] = ALL
     return found
 
 
@@ -119,7 +136,7 @@ def jobs_for(path, docs):
     if docs is None and path.endswith(".md"):
         return ALL, "recipe_doctests.rs is missing"
     if docs and path in docs:
-        return frozenset({"doctest"}), "compiled by recipe_doctests.rs"
+        return docs[path], "included by source"
     for pattern, jobs in RULES:
         if matches(path, pattern):
             return jobs, pattern
@@ -160,6 +177,8 @@ SELF_TEST = [
     (["docs/recipes/bridge-vlan.md"], {"doctest"}),
     (["README.md"], {"doctest"}),
     (["docs/recipes/README.md"], NONE),
+    # Markdown a source file other than recipe_doctests.rs includes.
+    (["docs/intro.md"], ALL),
     (["deny.toml"], {"deny"}),
     (["bins/tc/src/main.rs"], BUILD),
     (["bins/ip/tests/cli_parsing.rs"], BUILD),
@@ -183,7 +202,8 @@ SELF_TEST = [
 
 
 def self_test():
-    docs = {"README.md", "docs/recipes/bridge-vlan.md"}
+    doctest = frozenset({"doctest"})
+    docs = {"README.md": doctest, "docs/recipes/bridge-vlan.md": doctest, "docs/intro.md": ALL}
     failed = 0
     for files, expected in SELF_TEST:
         got, _ = classify(files, docs)
@@ -192,7 +212,7 @@ def self_test():
             print(f"FAIL {files}: got {sorted(got)}, expected {sorted(expected)}")
     # The real list comes from the real file.
     real = compiled_docs()
-    if not real or "README.md" not in real or not any(d.startswith("docs/recipes/") for d in real):
+    if not real or real.get("README.md") != doctest or not any(d.startswith("docs/recipes/") for d in real):
         failed += 1
         print(f"FAIL compiled_docs(): {real}")
     # With no list of compiled docs, Markdown is not assumed to be prose.
@@ -220,6 +240,33 @@ def self_test():
             if name != source or name not in JOBS:
                 failed += 1
                 print(f"FAIL {workflow.name}: `changes` declares `{name}` from `{source}`")
+    # A script a gated job runs must send its changes to that job. The
+    # generic `scripts/**` rule is for what only `audits` runs.
+    for workflow in workflows:
+        job = None
+        for line in workflow.read_text().splitlines():
+            head = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+            if head:
+                job = head.group(1)
+            if job in (None, "audits", "changes") or line.lstrip().startswith("#"):
+                continue
+            for script in re.findall(r"\bscripts/[A-Za-z0-9_./-]+", line):
+                jobs, rule = jobs_for(script, {})
+                if rule == "scripts/**":
+                    failed += 1
+                    print(f"FAIL {workflow.name}: job `{job}` runs {script}, which has no rule of its own")
+    # A job is skipped only on an explicit `false`: a gate written
+    # `== 'true'` skips, green, when the `changes` job fails.
+    for workflow in workflows:
+        for number, line in enumerate(workflow.read_text().splitlines(), 1):
+            if line.lstrip().startswith("#") or "needs.changes.outputs." not in line:
+                continue
+            if "== 'true'" in line or "!= 'false'" not in line:
+                failed += 1
+                print(f"FAIL {workflow.name}:{number}: gate on `!= 'false'`, not `== 'true'`")
+            if line.startswith("    if:") and "always()" not in line:
+                failed += 1
+                print(f"FAIL {workflow.name}:{number}: a job's gate needs `always() &&`, or a failed `changes` skips it")
     read = set()
     for workflow in workflows:
         read |= set(re.findall(r"needs\.changes\.outputs\.([A-Za-z_]+)", workflow.read_text()))
@@ -236,7 +283,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", help="the pull request's base, e.g. origin/master")
     parser.add_argument("--files", nargs="*", help="classify these paths instead of a diff")
-    parser.add_argument("--explain", action="store_true", help="say which file asked for which jobs (stderr)")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -255,7 +301,7 @@ def main():
         print("ci_changes: no base to compare with: every job runs", file=sys.stderr)
     else:
         needed, why = classify(paths, compiled_docs())
-    if args.explain or paths is not None:
+    if paths is not None:
         for path, rule, jobs in why:
             label = "everything" if jobs == ALL else (", ".join(j for j in JOBS if j in jobs) or "audits only")
             print(f"  {path}  [{rule}]  ->  {label}", file=sys.stderr)

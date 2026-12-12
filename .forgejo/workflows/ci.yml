@@ -47,6 +47,11 @@ jobs:
   # `needs: changes` and an `if:` on its own output; a file the script has
   # no rule for, a workflow, a manifest or the lockfile runs them all, and
   # so does a scheduled or manual run.
+  #
+  # The `if:` is `always() && … != 'false'`: a job is skipped only when
+  # this one said so. A skipped job reports success here, so with
+  # `== 'true'` a `changes` that failed (or an output misspelled) would
+  # skip every job and leave them green; this way they run (probe #1027).
   changes:
     runs-on: ubuntu-24.04
     outputs:
@@ -79,7 +84,7 @@ jobs:
   # never enforced formatting. Add one after an explicit `cargo fmt` sweep.
   clippy:
     needs: changes
-    if: needs.changes.outputs.clippy == 'true'
+    if: always() && needs.changes.outputs.clippy != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
@@ -102,7 +107,7 @@ jobs:
 
   test:
     needs: changes
-    if: needs.changes.outputs.test == 'true'
+    if: always() && needs.changes.outputs.test != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
@@ -115,7 +120,7 @@ jobs:
 
   test-all-features:
     needs: changes
-    if: needs.changes.outputs.test_all_features == 'true' || needs.changes.outputs.doctest == 'true'
+    if: always() && (needs.changes.outputs.test_all_features != 'false' || needs.changes.outputs.doctest != 'false')
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
@@ -127,20 +132,20 @@ jobs:
       # A change to Markdown that recipe_doctests.rs compiles needs only the
       # last step; the three before it are for a change to code.
       - run: cargo build --workspace --all-targets --all-features
-        if: needs.changes.outputs.test_all_features == 'true'
+        if: needs.changes.outputs.test_all_features != 'false'
       # nlink's tests/integration.rs needs root/netns — it runs on the
       # privileged lane (integration.yml); everything else runs here.
       - run: cargo test --workspace --all-features --exclude nlink
-        if: needs.changes.outputs.test_all_features == 'true'
+        if: needs.changes.outputs.test_all_features != 'false'
       - run: cargo test -p nlink --all-features --lib
-        if: needs.changes.outputs.test_all_features == 'true'
+        if: needs.changes.outputs.test_all_features != 'false'
       # Doc examples compile under every feature too: the `test` job only
       # covers the default set, and 40 of these are feature-gated (#304).
       - run: cargo test -p nlink --all-features --doc
 
   msrv:
     needs: changes
-    if: needs.changes.outputs.msrv == 'true'
+    if: always() && needs.changes.outputs.msrv != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
@@ -157,7 +162,7 @@ jobs:
 
   docs:
     needs: changes
-    if: needs.changes.outputs.docs == 'true'
+    if: always() && needs.changes.outputs.docs != 'false'
     runs-on: ubuntu-24.04
     env:
       # private_intra_doc_links: a link from public documentation to a private
@@ -220,7 +225,7 @@ jobs:
   # bans, sources — config in deny.toml.
   deny:
     needs: changes
-    if: needs.changes.outputs.deny == 'true'
+    if: always() && needs.changes.outputs.deny != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
@@ -233,7 +238,7 @@ jobs:
 
   semver:
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.semver == 'true'
+    if: always() && github.event_name == 'pull_request' && needs.changes.outputs.semver != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
@@ -243,7 +248,7 @@ jobs:
 
   machete:
     needs: changes
-    if: needs.changes.outputs.machete == 'true'
+    if: always() && needs.changes.outputs.machete != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
@@ -257,7 +262,7 @@ jobs:
 
   big-endian-check:
     needs: changes
-    if: needs.changes.outputs.big_endian == 'true'
+    if: always() && needs.changes.outputs.big_endian != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
