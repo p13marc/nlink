@@ -94,10 +94,15 @@ const UNIX_DIAG_UID: u16 = 7;
 // Netlink diag show flags
 const NDIAG_SHOW_MEMINFO: u32 = 0x01;
 const NDIAG_SHOW_GROUPS: u32 = 0x02;
+const NDIAG_SHOW_RING_CFG: u32 = 0x04;
+const NDIAG_SHOW_FLAGS: u32 = 0x08;
 
 // Netlink diag attributes
 const NETLINK_DIAG_MEMINFO: u16 = 0;
 const NETLINK_DIAG_GROUPS: u16 = 1;
+const NETLINK_DIAG_RX_RING: u16 = 2;
+const NETLINK_DIAG_TX_RING: u16 = 3;
+const NETLINK_DIAG_FLAGS: u16 = 4;
 
 #[nlink_macros::send_futures]
 impl Connection<SockDiag> {
@@ -822,6 +827,12 @@ impl Connection<SockDiag> {
             }
             if filter.show_groups {
                 show |= NDIAG_SHOW_GROUPS;
+            }
+            if filter.show_flags {
+                show |= NDIAG_SHOW_FLAGS;
+            }
+            if filter.show_rings {
+                show |= NDIAG_SHOW_RING_CFG;
             }
             buf.extend_from_slice(&show.to_ne_bytes());
             buf.extend_from_slice(&[0u8; 8]);
@@ -1834,6 +1845,19 @@ fn parse_netlink_msg(
         recv_q: None,
         send_q: None,
         mem_info: None,
+        flags: None,
+        rx_ring: None,
+        tx_ring: None,
+    };
+    // `struct netlink_diag_ring`: four `u32`s.
+    let ring = |data: &[u8]| {
+        let word = |i: usize| data.get(i * 4..i * 4 + 4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
+        Some(crate::sockdiag::socket::NetlinkRing {
+            block_size: word(0)?,
+            block_nr: word(1)?,
+            frame_size: word(2)?,
+            frame_nr: word(3)?,
+        })
     };
 
     // Parse attributes
@@ -1867,6 +1891,12 @@ fn parse_netlink_msg(
                     sock.groups = u64::from_ne_bytes(word) as u32;
                 }
             }
+            NETLINK_DIAG_FLAGS if attr_data.len() >= 4 => {
+                let bits = u32::from_ne_bytes([attr_data[0], attr_data[1], attr_data[2], attr_data[3]]);
+                sock.flags = Some(crate::sockdiag::socket::NetlinkSocketFlags::from_bits(bits));
+            }
+            NETLINK_DIAG_RX_RING => sock.rx_ring = ring(attr_data),
+            NETLINK_DIAG_TX_RING => sock.tx_ring = ring(attr_data),
             _ => {}
         }
 
@@ -1895,6 +1925,34 @@ mod netlink_tests {
             msg.extend_from_slice(&payload);
         }
         msg
+    }
+
+    /// #1010: the flags word, and the rings of a memory-mapped socket.
+    /// No kernel since 4.6 sends a ring, so these bytes are written from
+    /// `struct netlink_diag_ring` in `linux/netlink_diag.h`.
+    #[test]
+    fn a_netlink_sockets_flags_and_rings_are_read() {
+        use crate::sockdiag::socket::{NetlinkRing, NetlinkSocketFlags};
+        let mut msg = record(0, 77, None);
+        let mut attr = |kind: u16, words: &[u32]| {
+            msg.extend_from_slice(&((4 + words.len() * 4) as u16).to_ne_bytes());
+            msg.extend_from_slice(&kind.to_ne_bytes());
+            for word in words {
+                msg.extend_from_slice(&word.to_ne_bytes());
+            }
+        };
+        attr(4, &[0x28]); // NETLINK_DIAG_FLAGS: NO_ENOBUFS | CAP_ACK
+        attr(2, &[4096, 8, 2048, 16]); // NETLINK_DIAG_RX_RING
+        attr(3, &[4096, 4, 1024]); // NETLINK_DIAG_TX_RING, a word short
+        let sock = parse_netlink_msg(&msg, &NetlinkFilter::default()).expect("the record parses");
+        let flags = sock.flags.expect("the flags");
+        assert!(flags.contains(NetlinkSocketFlags::NO_ENOBUFS | NetlinkSocketFlags::CAP_ACK));
+        assert!(!flags.contains(NetlinkSocketFlags::PKTINFO));
+        assert_eq!(
+            sock.rx_ring,
+            Some(NetlinkRing { block_size: 4096, block_nr: 8, frame_size: 2048, frame_nr: 16 })
+        );
+        assert_eq!(sock.tx_ring, None, "a ring cut short is not one");
     }
 
     /// #969: a socket in no group sends 16 + 28 bytes and no attribute. It

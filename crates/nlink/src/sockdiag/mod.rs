@@ -104,7 +104,9 @@ pub use filter::{
 };
 pub use procmap::{CgroupPathMap, ProcessRef, SocketOwnerMap};
 pub use rate::{SocketRate, SocketRateTracker};
-pub use socket::{InetSocket, NetlinkSocket, PacketSocket, SocketInfo, UnixSocket};
+pub use socket::{
+    InetSocket, NetlinkRing, NetlinkSocket, NetlinkSocketFlags, PacketSocket, SocketInfo, UnixSocket,
+};
 pub use types::{
     AddressFamily, BbrInfo, CcInfo, DctcpInfo, DestroyError, DestroyResult, InetExtension,
     Protocol, SocketState, SocketSummary, TcpFastopenClientFail, TcpInfo, TcpState, TcpSummary,

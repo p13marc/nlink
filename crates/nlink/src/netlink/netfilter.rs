@@ -249,7 +249,7 @@ impl TcpConntrackState {
 }
 
 /// A connection tracking tuple (source/destination).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConntrackTuple {
     /// Source IP address.
     pub src_ip: Option<IpAddr>,
@@ -441,7 +441,7 @@ impl TcpConntrackState {
 }
 
 /// Packet/byte counters.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConntrackCounters {
     /// Number of packets.
     pub packets: u64,
@@ -455,7 +455,7 @@ pub struct ConntrackCounters {
 /// builder from it with [`ConntrackBuilder::from_entry`].
 /// `#[non_exhaustive]`, so that the next field the kernel reports is not
 /// a break (#883).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConntrackEntry {
     /// Address family: [`AddressFamily::Inet`] or

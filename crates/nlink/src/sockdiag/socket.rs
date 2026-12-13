@@ -327,6 +327,84 @@ pub struct NetlinkSocket {
     pub send_q: Option<u32>,
     /// Memory information.
     pub mem_info: Option<MemInfo>,
+    /// The socket's flags (`NETLINK_DIAG_FLAGS`), when the query asked
+    /// for them: [`NetlinkFilterBuilder::show_flags`], which is the
+    /// default.
+    ///
+    /// [`NetlinkFilterBuilder::show_flags`]: crate::sockdiag::filter::NetlinkFilterBuilder::show_flags
+    #[serde(default)]
+    pub flags: Option<NetlinkSocketFlags>,
+    /// The receive ring of a memory-mapped socket (`NETLINK_DIAG_RX_RING`).
+    /// Linux 4.6 removed memory-mapped netlink, and no kernel since
+    /// reports one.
+    #[serde(default)]
+    pub rx_ring: Option<NetlinkRing>,
+    /// The transmit ring (`NETLINK_DIAG_TX_RING`); see
+    /// [`rx_ring`](Self::rx_ring).
+    #[serde(default)]
+    pub tx_ring: Option<NetlinkRing>,
+}
+
+const NDIAG_FLAG_CB_RUNNING: u32 = 0x0000_0001;
+const NDIAG_FLAG_PKTINFO: u32 = 0x0000_0002;
+const NDIAG_FLAG_BROADCAST_ERROR: u32 = 0x0000_0004;
+const NDIAG_FLAG_NO_ENOBUFS: u32 = 0x0000_0008;
+const NDIAG_FLAG_LISTEN_ALL_NSID: u32 = 0x0000_0010;
+const NDIAG_FLAG_CAP_ACK: u32 = 0x0000_0020;
+
+/// The flags of a netlink socket, as `netlink_diag` reports them (#1010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NetlinkSocketFlags(u32);
+
+impl NetlinkSocketFlags {
+    /// A dump is running on the socket.
+    pub const CB_RUNNING: Self = Self(NDIAG_FLAG_CB_RUNNING);
+    /// `NETLINK_PKTINFO` is on.
+    pub const PKTINFO: Self = Self(NDIAG_FLAG_PKTINFO);
+    /// `NETLINK_BROADCAST_ERROR` is on.
+    pub const BROADCAST_ERROR: Self = Self(NDIAG_FLAG_BROADCAST_ERROR);
+    /// `NETLINK_NO_ENOBUFS` is on.
+    pub const NO_ENOBUFS: Self = Self(NDIAG_FLAG_NO_ENOBUFS);
+    /// `NETLINK_LISTEN_ALL_NSID` is on.
+    pub const LISTEN_ALL_NSID: Self = Self(NDIAG_FLAG_LISTEN_ALL_NSID);
+    /// `NETLINK_CAP_ACK` is on.
+    pub const CAP_ACK: Self = Self(NDIAG_FLAG_CAP_ACK);
+
+    /// From the kernel's word.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// The kernel's word.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether every flag of `other` is set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl std::ops::BitOr for NetlinkSocketFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+/// A memory-mapped netlink socket's ring (`struct netlink_diag_ring`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetlinkRing {
+    /// The size of a block, in bytes.
+    pub block_size: u32,
+    /// How many blocks.
+    pub block_nr: u32,
+    /// The size of a frame, in bytes.
+    pub frame_size: u32,
+    /// How many frames.
+    pub frame_nr: u32,
 }
 
 impl NetlinkSocket {

@@ -1256,6 +1256,158 @@ async fn nflog_reads_what_a_log_group_rule_sends() -> nlink::Result<()> {
     Ok(())
 }
 
+/// #1010: a group's batching, numbering and conntrack attachment are set
+/// at the bind. None could be: every group ran on the kernel's defaults,
+/// 100 packets or one second.
+#[tokio::test]
+async fn an_nflog_groups_tuning_is_what_the_listener_gets() -> nlink::Result<()> {
+    use nlink::netlink::Nflog;
+    use nlink::netlink::nflog::{NflogGroupConfig, NflogPacket};
+    use std::net::SocketAddr;
+    use tokio_stream::StreamExt;
+
+    use crate::common::{events::expect_event, traffic::deliver_udp};
+    nlink::require_root!();
+    nlink::require_modules!(
+        "nf_tables",
+        "nft_log",
+        "nfnetlink_log",
+        "veth",
+        "nf_conntrack",
+        "nf_conntrack_netlink",
+        "nft_ct"
+    );
+
+    let pair = crate::common::topo::NsPair::new("nflogcfg", 96).await?;
+    pair.b.exec("nft", &["add", "table", "inet", "f"])?;
+    pair.b.exec(
+        "nft",
+        &["add", "chain", "inet", "f", "in", "{ type filter hook input priority 0; }"],
+    )?;
+    for (port, group) in [("7992", "7"), ("7993", "8"), ("7994", "9"), ("7995", "10"), ("7996", "11")] {
+        pair.b.exec(
+            "nft",
+            &["add", "rule", "inet", "f", "in", "udp", "dport", port, "ct", "state", "new,established", "log", "group", group],
+        )?;
+    }
+    let send = |port: u16, count: usize| deliver_udp(&pair.a, &pair.b, SocketAddr::from((pair.b_addr, port)), count);
+    let long = Duration::from_secs(60);
+
+    // Group 7: each packet at once, cut to 28 bytes, numbered, with its
+    // conntrack entry. The timeout is a minute, so a packet that arrives
+    // was sent by the threshold.
+    let each = pair.b.connection_for::<Nflog>()?;
+    let config = NflogGroupConfig::new()
+        .copy_range(28)
+        .queue_threshold(1)
+        .timeout(long)
+        .sequence(true)
+        .conntrack(true);
+    each.bind_group_with(7, &config).await?;
+    let mut packets = each.events().await;
+    assert_eq!(send(7992, 2), 2);
+    let mut got: Vec<NflogPacket> = Vec::new();
+    for what in ["the first datagram", "the second datagram"] {
+        got.push(expect_event(&mut packets, Duration::from_secs(5), what, |p: &NflogPacket| p.group == 7).await?);
+    }
+    assert_eq!(got.iter().map(|p| p.seq).collect::<Vec<_>>(), [Some(0), Some(1)]);
+    assert!(got.iter().all(|p| p.payload.len() == 28), "cut to the copy range: {got:?}");
+    let tracked = got[0].conntrack.as_ref().expect("the packet's conntrack entry");
+    assert_eq!((tracked.orig.dst_port, tracked.orig.dst_ip), (Some(7992), Some(pair.b_addr.into())));
+    assert_eq!(got[0].ct_info, Some(2), "IP_CT_NEW: the flow's first packet");
+    assert!(got.iter().all(|p| p.seq_global.is_none()), "not asked for");
+
+    // Group 8: three packets make a batch, and the timeout is a minute.
+    // Two wait; the third sends all three.
+    let batched = pair.b.connection_for::<Nflog>()?;
+    batched
+        .bind_group_with(8, &NflogGroupConfig::new().queue_threshold(3).timeout(long))
+        .await?;
+    let mut packets_of_8 = batched.events().await;
+    assert_eq!(send(7993, 2), 2);
+    // The kernel's own second has passed by now, were it still the timeout.
+    let early = tokio::time::timeout(Duration::from_millis(1500), packets_of_8.next()).await;
+    assert!(early.is_err(), "two packets are no batch of three: {early:?}");
+    assert_eq!(send(7993, 1), 1);
+    for what in ["the first of three", "the second of three", "the third of three"] {
+        expect_event(&mut packets_of_8, Duration::from_secs(5), what, |p: &NflogPacket| p.group == 8).await?;
+    }
+
+    // Group 9: a batch of a hundred that waits two seconds at most. One
+    // packet is not there at one and a half, and is soon after.
+    let timed = pair.b.connection_for::<Nflog>()?;
+    timed
+        .bind_group_with(9, &NflogGroupConfig::new().timeout(Duration::from_secs(2)))
+        .await?;
+    let mut packets = timed.events().await;
+    // The kernel's timer starts when the packet is logged, after `sent`, so
+    // a second and a half from `sent` is always early. Counted from when
+    // `send` returns, it was not: under load the sender's thread took the
+    // half second of margin, and the batch came inside the window.
+    let sent = std::time::Instant::now();
+    assert_eq!(send(7994, 1), 1);
+    match Duration::from_millis(1500).checked_sub(sent.elapsed()) {
+        Some(left) => {
+            let early = tokio::time::timeout(left, packets.next()).await;
+            assert!(early.is_err(), "the batch waits out its two seconds: {early:?}");
+        }
+        None => eprintln!("the send took a second and a half: too late to see the batch wait"),
+    }
+    expect_event(&mut packets, Duration::from_secs(10), "the packet at the timeout", |p: &NflogPacket| {
+        p.group == 9 && p.seq.is_none() && p.conntrack.is_none()
+    })
+    .await?;
+
+    drop(packets);
+
+    // The buffer a batch is built in. Six 1200-byte datagrams overflow
+    // the default one (about a page), which sends the first ones though
+    // the threshold is a hundred and the timeout a minute. A 64 KiB
+    // buffer holds all six.
+    let big = |port: u16| {
+        let to = SocketAddr::from((pair.b_addr, port));
+        crate::common::traffic::in_ns(&pair.a, move || {
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("a socket");
+            for _ in 0..6 {
+                socket.send_to(&[0u8; 1200], to).expect("a datagram");
+            }
+        });
+    };
+    let page = pair.b.connection_for::<Nflog>()?;
+    page.bind_group_with(10, &NflogGroupConfig::new().timeout(long)).await?;
+    let mut packets = page.events().await;
+    big(7995);
+    let first = expect_event(&mut packets, Duration::from_secs(5), "a full buffer's packets", |p: &NflogPacket| p.group == 10).await?;
+    assert_eq!(first.payload.len(), 1228, "the whole datagram");
+    let roomy = pair.b.connection_for::<Nflog>()?;
+    roomy
+        .bind_group_with(11, &NflogGroupConfig::new().timeout(long).buffer_size(65536))
+        .await?;
+    let mut packets = roomy.events().await;
+    big(7996);
+    let early = tokio::time::timeout(Duration::from_millis(1500), packets.next()).await;
+    assert!(early.is_err(), "six datagrams fit in 64 KiB: {early:?}");
+    drop(packets);
+
+    // A bound group is configured, not bound again; one nobody bound is
+    // not there to configure.
+    let again = timed.bind_group_with(9, &NflogGroupConfig::new()).await;
+    assert!(again.as_ref().is_err_and(nlink::Error::is_busy), "{again:?}");
+    let unbound = timed.configure_group(12, &NflogGroupConfig::new()).await;
+    let theirs = timed.configure_group(10, &NflogGroupConfig::new()).await;
+    assert!(theirs.as_ref().is_err_and(nlink::Error::is_permission_denied), "another socket's group: {theirs:?}");
+    assert!(unbound.as_ref().is_err_and(nlink::Error::is_no_device), "{unbound:?}");
+
+    // A→B on a live group: group 8 goes from batches of three to each
+    // packet at once, and the next packet arrives alone.
+    drop(packets_of_8);
+    batched.configure_group(8, &NflogGroupConfig::new().queue_threshold(1)).await?;
+    let mut packets = batched.events().await;
+    assert_eq!(send(7993, 1), 1);
+    expect_event(&mut packets, Duration::from_secs(5), "one packet, sent at once", |p: &NflogPacket| p.group == 8).await?;
+    Ok(())
+}
+
 /// The rule lines of `nft list chain <family> <table> <chain>`.
 fn listed_rules(ns: &TestNamespace, family: &str, table: &str, chain: &str) -> nlink::Result<Vec<String>> {
     let out = ns.exec("nft", &["list", "chain", family, table, chain])?;

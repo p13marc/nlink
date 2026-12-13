@@ -505,6 +505,11 @@ pub struct NetlinkFilter {
     pub show_meminfo: bool,
     /// Show groups.
     pub show_groups: bool,
+    /// Show the socket's flags (`NDIAG_SHOW_FLAGS`).
+    pub show_flags: bool,
+    /// Ask for the rings of a memory-mapped socket
+    /// (`NDIAG_SHOW_RING_CFG`). No kernel since 4.6 has any.
+    pub show_rings: bool,
 }
 
 impl Default for NetlinkFilter {
@@ -513,6 +518,8 @@ impl Default for NetlinkFilter {
             protocol: None,
             show_meminfo: false,
             show_groups: true,
+            show_flags: true,
+            show_rings: false,
         }
     }
 }
@@ -546,6 +553,21 @@ impl NetlinkFilterBuilder {
     /// Show groups.
     pub fn show_groups(mut self) -> Self {
         self.filter.show_groups = true;
+        self
+    }
+
+    /// Show the socket's flags: [`NetlinkSocket::flags`]. On by default.
+    ///
+    /// [`NetlinkSocket::flags`]: crate::sockdiag::socket::NetlinkSocket::flags
+    pub fn show_flags(mut self) -> Self {
+        self.filter.show_flags = true;
+        self
+    }
+
+    /// Ask for the rings of a memory-mapped socket. No kernel since 4.6
+    /// has any.
+    pub fn show_rings(mut self) -> Self {
+        self.filter.show_rings = true;
         self
     }
 
