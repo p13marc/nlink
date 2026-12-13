@@ -38,14 +38,13 @@ if [[ ${1:-} == --list ]]; then
 fi
 [[ $# -eq 0 ]] || { echo "usage: scripts/host-root-tests.sh [--list]" >&2; exit 2; }
 
-FEATURES=$(grep -oE 'cargo nextest run -p nlink [^\n]*--features [a-z_,]+' "$WORKFLOW" | grep -oE '[a-z_,]+$' | head -n1)
+# The lane's nextest command, its `\` continuations joined, wherever
+# `--features` sits in it.
+FEATURES=$(sed -e ':a' -e '/\\$/N; s/\\\n//; ta' "$WORKFLOW" \
+    | grep -oE 'cargo nextest run -p nlink .*--features[ =][a-z_,]+' \
+    | grep -oE '[a-z_,]+$' | head -n1 || true)
 [[ -n $FEATURES ]] || { echo "host-root-tests: no nextest --features line in $WORKFLOW" >&2; exit 2; }
 cargo nextest --version >/dev/null 2>&1 || { echo "host-root-tests: cargo-nextest is not installed" >&2; exit 2; }
-sudo -n true 2>/dev/null || { echo "host-root-tests: needs sudo without a password prompt (run 'sudo -v' first)" >&2; exit 2; }
-if [[ "$(sudo -n cat /proc/self/uid_map | awk '{ print $1, $2, $3 }')" != "0 0 4294967295" ]]; then
-    echo "host-root-tests: sudo here is not root in the initial user namespace (a container?)" >&2
-    exit 2
-fi
 
 filter=$(printf 'test(=%s) | ' "${TESTS[@]}")
 filter=${filter% | }
@@ -53,6 +52,15 @@ log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
 echo "host-root-tests: ${#TESTS[@]} tests from $LEDGER, as host root, features $FEATURES"
+# Build first, as the caller: a cold build can outlast sudo's timestamp,
+# and the runner's `sudo -E` would then prompt inside nextest.
+cargo nextest run -p nlink --test integration --profile ci --features "$FEATURES" --no-run \
+    || { echo "host-root-tests: the integration tests do not build" >&2; exit 1; }
+sudo -n true 2>/dev/null || { echo "host-root-tests: needs sudo without a password prompt (run 'sudo -v' first)" >&2; exit 2; }
+if [[ "$(sudo -n cat /proc/self/uid_map | awk '{ print $1, $2, $3 }')" != "0 0 4294967295" ]]; then
+    echo "host-root-tests: sudo here is not root in the initial user namespace (a container?)" >&2
+    exit 2
+fi
 status=0
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' NLINK_TEST_STRICT_HOST_ROOT=1 \
     cargo nextest run -p nlink --test integration --profile ci --features "$FEATURES" \
