@@ -74,14 +74,6 @@ fn place_rule(tx: Transaction, body: Rule, placement: RulePlacement) -> Transact
 /// `NFT_MSG_NEWCHAIN`; the modify pass leaves out `NLM_F_EXCL`, so the
 /// kernel treats it as an update of the existing chain (#456).
 fn build_chain(table: &str, family: Family, declared: &DeclaredChain) -> Result<Chain> {
-    // `validate()` reports this before any diff exists; a diff built some
-    // other way must not turn the chain into a regular one.
-    if let Some(why) = &declared.invalid {
-        return Err(Error::invalid_message(format!(
-            "{table}/{}: {why}",
-            declared.name()
-        )));
-    }
     let mut chain = Chain::new(table, declared.name())?.family(family);
     if let Some(base) = declared.base() {
         chain = chain.base(base.clone());

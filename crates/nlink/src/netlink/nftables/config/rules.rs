@@ -367,21 +367,19 @@ fn check_interval_lookups(table: &super::types::DeclaredTable) -> Result<()> {
     Ok(())
 }
 
-/// The chain checks of [`validate`](super::types::NftablesConfig::validate):
-/// what the table's family does not have ([`BaseChain::family_problem`]),
-/// and parts that describe no chain at all, which only the chain setters
-/// 0.34 removed could write (#1015).
+/// The chain check of [`validate`](super::types::NftablesConfig::validate):
+/// what the table's family does not have ([`BaseChain::family_problem`]).
+/// Everything else about a chain's shape is settled when its
+/// [`BaseChain`] is built (#1056).
 ///
 /// [`BaseChain::family_problem`]: crate::netlink::nftables::BaseChain
+/// [`BaseChain`]: crate::netlink::nftables::BaseChain
 fn validate_chain(
     table: &str,
     family: crate::netlink::nftables::Family,
     chain: &super::types::DeclaredChain,
 ) -> Result<()> {
-    let problem = chain
-        .invalid
-        .clone()
-        .or_else(|| chain.base().and_then(|base| base.family_problem(family)));
+    let problem = chain.base().and_then(|base| base.family_problem(family));
     match problem {
         Some(why) => Err(Error::invalid_message(format!(
             "{table}/{}: {why}",

@@ -414,35 +414,6 @@ impl ChainKind {
             Self::Regular => None,
         }
     }
-
-    /// The kind a chain's parts describe, or why they describe none: a
-    /// policy without a hook, a nat chain on forward.
-    pub(crate) fn from_parts(
-        hook: Option<Hook>,
-        chain_type: Option<ChainType>,
-        priority: Option<Priority>,
-        policy: Option<Policy>,
-        devices: &[String],
-    ) -> std::result::Result<Self, String> {
-        let Some(hook) = hook else {
-            if policy.is_some() {
-                return Err("a policy needs a base chain; a chain without a hook has none".into());
-            }
-            // The kernel reads a type, a priority and devices only in a
-            // hook, so without one they say nothing.
-            return Ok(Self::Regular);
-        };
-        let base = BaseChain::of_parts(
-            chain_type.unwrap_or(ChainType::Filter),
-            hook,
-            priority.unwrap_or(Priority::Filter),
-            devices.to_vec(),
-        )?;
-        Ok(Self::Base(match policy {
-            Some(policy) => base.policy(policy),
-            None => base,
-        }))
-    }
 }
 
 /// A base chain: its type and hook, its priority, and its default policy
@@ -2546,11 +2517,7 @@ pub struct Chain {
     pub(crate) table: TableName,
     pub(crate) name: ChainName,
     pub(crate) family: Family,
-    pub(crate) hook: Option<Hook>,
-    pub(crate) priority: Option<Priority>,
-    pub(crate) chain_type: Option<ChainType>,
-    pub(crate) policy: Option<Policy>,
-    pub(crate) devices: Vec<String>,
+    pub(crate) kind: ChainKind,
     pub(crate) comment: Option<String>,
     /// Tag it as the declarative apply's own (#527).
     pub(crate) owned: bool,
@@ -2576,11 +2543,7 @@ impl Chain {
             table: table.try_into().map_err(Into::into)?,
             name: name.try_into().map_err(Into::into)?,
             family: Family::Inet,
-            hook: None,
-            priority: None,
-            chain_type: None,
-            policy: None,
-            devices: Vec::new(),
+            kind: ChainKind::Regular,
             comment: None,
             owned: false,
         })
@@ -2613,36 +2576,24 @@ impl Chain {
     /// # Ok::<(), nlink::Error>(())
     /// ```
     pub fn base(mut self, base: BaseChain) -> Self {
-        self.hook = Some(base.hook);
-        self.priority = Some(base.priority);
-        self.chain_type = Some(base.chain_type);
-        self.policy = base.policy;
-        self.devices = base.devices;
+        self.kind = ChainKind::Base(base);
         self
     }
 
-    /// What this chain is, checked against its family, or why it is no
-    /// chain the kernel would create.
-    pub(crate) fn kind(&self) -> Result<ChainKind> {
-        let at = |e: Error| {
-            e.with_context(format!(
-                "chain {}/{}",
-                self.table.as_str(),
-                self.name.as_str()
-            ))
-        };
-        let kind = ChainKind::from_parts(
-            self.hook,
-            self.chain_type,
-            self.priority,
-            self.policy,
-            &self.devices,
-        )
-        .map_err(|why| at(Error::invalid_message(why)))?;
-        if let Some(base) = kind.base() {
-            base.check_family(self.family).map_err(at)?;
+    /// What this chain is, or why its family cannot hold it. A
+    /// [`BaseChain`] is a chain of some family by construction, so the
+    /// family is all there is left to check (#1056).
+    pub(crate) fn kind(&self) -> Result<&ChainKind> {
+        if let Some(base) = self.kind.base() {
+            base.check_family(self.family).map_err(|e| {
+                e.with_context(format!(
+                    "chain {}/{}",
+                    self.table.as_str(),
+                    self.name.as_str()
+                ))
+            })?;
         }
-        Ok(kind)
+        Ok(&self.kind)
     }
 }
 

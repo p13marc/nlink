@@ -372,7 +372,7 @@ impl Connection<Nftables> {
         builder.append(&nfgenmsg);
         builder.append_attr_str(NFTA_CHAIN_TABLE, chain.table.as_str());
         builder.append_attr_str(NFTA_CHAIN_NAME, chain.name.as_str());
-        append_chain_kind(&mut builder, chain.family, &kind);
+        append_chain_kind(&mut builder, chain.family, kind);
         append_userdata(&mut builder, NFTA_CHAIN_USERDATA, NFTNL_UDATA_COMMENT, chain.comment.as_deref(), chain.owned)?;
 
         self.nft_request_ack(builder).await
@@ -2333,7 +2333,7 @@ impl Transaction {
 
     fn push_newchain(mut self, chain: Chain, flags: u16) -> Self {
         let kind = match chain.kind() {
-            Ok(kind) => kind,
+            Ok(kind) => kind.clone(),
             Err(e) => {
                 self.defer(e);
                 return self;
