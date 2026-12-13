@@ -95,6 +95,10 @@ job is skipped only when `changes` said so, never because it failed. `python3 sc
 says what a branch will run; a new job gets a line in the script's `JOBS`,
 an output in `changes`, and its `if:`. The filter does not pick tests
 inside a job: one crate with a shared core has no safe file-to-test map.
+`semver` is also skipped for the rest of a cycle once its first breaking
+pull request bumps the workspace version: cargo-semver-checks then allows
+every change, and `publish-crates.yml` still gates the release. `cargo
+machete` is a step of `audits`, not a job.
 
 **Batch by area.** One pull request per issue costs one CI run and one
 review each, in series. Fixes in one area go in one pull request, one commit
