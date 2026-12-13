@@ -1,5 +1,5 @@
-- **The items deprecated in 0.33.0 or earlier are removed** (#1015). Each
-  was a wrapper over, or an alias of, its replacement; the migration
+- **The items deprecated in 0.33.0 or earlier are removed** (#1015). Most
+  were a wrapper over, or an alias of, their replacement; the migration
   guide's table maps every one:
   - the namespace spellings: `namespace::connection_for*`,
     `NamespaceSpec::connection{,_async}`, `Connection::{for_namespace,
@@ -23,3 +23,11 @@
     (use `{redirect,mirror}_to_{egress,ingress}`), and `tc::AtmConfig` and
     `tc::DsmarkConfig`, whose qdiscs Linux 6.8 removed; `nlink-tc` no
     longer offers `atm` or `dsmark`.
+  - nftables: `Hook::{NetdevIngress, InetIngress, NetdevEgress}` (use
+    `Hook::Ingress` and `Hook::Egress`, numbered by the family),
+    `Hook::to_u32` (use `number(family)`), and the chain setters
+    `Chain::{hook, chain_type, priority, policy, device}` and
+    `DeclaredChainBuilder::{hook, chain_type, priority, policy, device}`
+    (use `base(BaseChain::..)`).
+
+  `Connection::<FibLookup>::lookup_with_mark`, deprecated in 0.34.0, stays.

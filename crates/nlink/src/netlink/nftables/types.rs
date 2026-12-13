@@ -92,7 +92,7 @@ impl std::str::FromStr for Family {
 /// 0.19 split a family-blind `Ingress`, which always encoded `0` and so put
 /// an inet chain on prerouting, into `NetdevIngress` and `InetIngress`
 /// (Plan 211 M1). Since `number` takes the family, one `Ingress` is right
-/// in both again (#708), and the split variants are deprecated.
+/// in both again (#708); the split variants were removed in 0.34 (#1015).
 ///
 /// A base chain is built as a [`BaseChain`], whose hooks are
 /// [`FilterHook`] and [`NatHook`]; this type names the hook of one.
@@ -107,15 +107,6 @@ pub enum Hook {
     Forward,
     Output,
     Postrouting,
-    /// Ingress hook for `Family::Netdev`. Encodes `NF_NETDEV_INGRESS = 0`.
-    #[deprecated(since = "0.33.0", note = "use `Hook::Ingress`, numbered by the family")]
-    NetdevIngress,
-    /// Ingress hook for `Family::Inet`. Encodes `NF_INET_INGRESS = 5`.
-    #[deprecated(since = "0.33.0", note = "use `Hook::Ingress`, numbered by the family")]
-    InetIngress,
-    /// Egress hook for `Family::Netdev`. Encodes `NF_NETDEV_EGRESS = 1`.
-    #[deprecated(since = "0.33.0", note = "use `Hook::Egress`")]
-    NetdevEgress,
     /// The ingress hook: `NF_INET_INGRESS` in an inet table (kernel 5.10+),
     /// `NF_NETDEV_INGRESS` in a netdev one. It takes a device.
     Ingress,
@@ -140,8 +131,11 @@ impl Hook {
             (Family::Netdev, Self::Ingress) => 0, // NF_NETDEV_INGRESS
             (_, Self::Ingress) => 5,              // NF_INET_INGRESS
             (_, Self::Egress) => 1,               // NF_NETDEV_EGRESS
-            #[allow(deprecated)]
-            _ => self.to_u32(),
+            (_, Self::Prerouting) => 0,           // NF_INET_PRE_ROUTING
+            (_, Self::Input) => 1,                // NF_INET_LOCAL_IN
+            (_, Self::Forward) => 2,              // NF_INET_FORWARD
+            (_, Self::Output) => 3,               // NF_INET_LOCAL_OUT
+            (_, Self::Postrouting) => 4,          // NF_INET_POST_ROUTING
         }
     }
 
@@ -165,45 +159,17 @@ impl Hook {
         })
     }
 
-    /// Returns the kernel hook number for the `inet`, `ip`, `ip6`, `bridge`
-    /// and `netdev` families. Verified against
-    /// `include/uapi/linux/netfilter.h` (`enum nf_inet_hooks`) and
-    /// `include/uapi/linux/netfilter_netdev.h`
-    /// (`enum nf_dev_hooks`). Wrong for `arp`, which numbers its hooks
-    /// differently, and for an inet `Ingress`: use [`number`](Self::number).
-    #[deprecated(
-        since = "0.31.0",
-        note = "the number depends on the family; use `number(family)`"
-    )]
-    pub fn to_u32(self) -> u32 {
-        #[allow(deprecated)]
-        match self {
-            Self::Prerouting => 0,    // NF_INET_PRE_ROUTING
-            Self::Input => 1,         // NF_INET_LOCAL_IN
-            Self::Forward => 2,       // NF_INET_FORWARD
-            Self::Output => 3,        // NF_INET_LOCAL_OUT
-            Self::Postrouting => 4,   // NF_INET_POST_ROUTING
-            Self::InetIngress => 5,   // NF_INET_INGRESS
-            Self::NetdevIngress => 0, // NF_NETDEV_INGRESS
-            Self::NetdevEgress => 1,  // NF_NETDEV_EGRESS
-            Self::Ingress => 0,       // NF_NETDEV_INGRESS
-            Self::Egress => 1,        // NF_NETDEV_EGRESS
-        }
-    }
-
     /// Returns `true` if a `filter` chain in a `family` table can take this
     /// hook, as the kernel's chain types allow: the five L3 hooks in ip,
     /// ip6, inet and bridge tables, input and output in arp, ingress in
     /// inet and netdev, egress in netdev.
     pub fn is_valid_for_family(self, family: Family) -> bool {
-        #[allow(deprecated)]
         match (self, family) {
-            (Self::Ingress | Self::NetdevIngress, Family::Netdev) => true,
-            (Self::Egress | Self::NetdevEgress, Family::Netdev) => true,
+            (Self::Ingress | Self::Egress, Family::Netdev) => true,
             // The ip and ip6 filter chain types have no ingress hook; only
             // inet's has (`nft_chain_filter_inet`). nft refuses it with
             // "the ip family does not support this hook".
-            (Self::Ingress | Self::InetIngress, Family::Inet) => true,
+            (Self::Ingress, Family::Inet) => true,
             (
                 Self::Prerouting
                 | Self::Input
@@ -221,28 +187,18 @@ impl Hook {
 
     /// The ingress and egress hooks bind to a device.
     fn takes_devices(self) -> bool {
-        matches!(self.neutral(), Self::Ingress | Self::Egress)
-    }
-
-    /// The hook with the deprecated per-family spellings folded in.
-    fn neutral(self) -> Self {
-        #[allow(deprecated)]
-        match self {
-            Self::NetdevIngress | Self::InetIngress => Self::Ingress,
-            Self::NetdevEgress => Self::Egress,
-            other => other,
-        }
+        matches!(self, Self::Ingress | Self::Egress)
     }
 
     fn name(self) -> &'static str {
-        match self.neutral() {
+        match self {
             Self::Prerouting => "prerouting",
             Self::Input => "input",
             Self::Forward => "forward",
             Self::Output => "output",
             Self::Postrouting => "postrouting",
             Self::Ingress => "ingress",
-            _ => "egress",
+            Self::Egress => "egress",
         }
     }
 }
@@ -459,8 +415,8 @@ impl ChainKind {
         }
     }
 
-    /// The kind the deprecated setters describe, or why it is none: they
-    /// can name a policy without a hook, a nat chain on forward.
+    /// The kind a chain's parts describe, or why they describe none: a
+    /// policy without a hook, a nat chain on forward.
     pub(crate) fn from_parts(
         hook: Option<Hook>,
         chain_type: Option<ChainType>,
@@ -603,7 +559,6 @@ impl BaseChain {
         priority: Priority,
         devices: Vec<String>,
     ) -> std::result::Result<Self, String> {
-        let hook = hook.neutral();
         let refuse = Err;
         if hook.takes_devices() && devices.is_empty() {
             return refuse(format!("an {hook} chain needs a device"));
@@ -2647,8 +2602,7 @@ impl Chain {
 
     /// Make this a base chain (#708): its type and hook, priority and
     /// policy. Without it the chain is a regular one, which only a `jump`
-    /// or `goto` enters. A deprecated setter called after it changes that
-    /// part of what it set, and the chain is checked as a whole when sent.
+    /// or `goto` enters.
     ///
     /// ```
     /// use nlink::netlink::nftables::{BaseChain, Chain, Family, FilterHook, Policy, Priority};
@@ -2664,52 +2618,6 @@ impl Chain {
         self.chain_type = Some(base.chain_type);
         self.policy = base.policy;
         self.devices = base.devices;
-        self
-    }
-
-    /// Set the hook point (makes this a base chain).
-    #[deprecated(
-        since = "0.33.0",
-        note = "use `base(BaseChain::filter(..))`, `nat` or `route`"
-    )]
-    pub fn hook(mut self, hook: Hook) -> Self {
-        self.hook = Some(hook);
-        self
-    }
-
-    /// Set the chain priority.
-    #[deprecated(since = "0.33.0", note = "a `BaseChain` takes its priority")]
-    pub fn priority(mut self, priority: Priority) -> Self {
-        self.priority = Some(priority);
-        self
-    }
-
-    /// Set the chain type.
-    #[deprecated(
-        since = "0.33.0",
-        note = "use `base(BaseChain::filter(..))`, `BaseChain::nat` or `BaseChain::route`"
-    )]
-    pub fn chain_type(mut self, chain_type: ChainType) -> Self {
-        self.chain_type = Some(chain_type);
-        self
-    }
-
-    /// Set the default policy.
-    #[deprecated(since = "0.33.0", note = "use `BaseChain::policy`")]
-    pub fn policy(mut self, policy: Policy) -> Self {
-        self.policy = Some(policy);
-        self
-    }
-
-    /// Bind a base chain to an interface (`type filter hook ingress device
-    /// eth0 priority -150`). Call it again to bind the chain to several
-    /// devices (#703).
-    #[deprecated(
-        since = "0.33.0",
-        note = "use `FilterHook::ingress(..)` or `FilterHook::egress(..)`"
-    )]
-    pub fn device(mut self, dev: impl Into<String>) -> Self {
-        self.devices.push(dev.into());
         self
     }
 
