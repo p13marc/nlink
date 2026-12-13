@@ -65,32 +65,44 @@ against a different model to isolate driver vs. lib path.
 
 ### Devlink rate limits
 
-Hardware: devlink-capable NIC, typically Mellanox ConnectX-4+
-in SR-IOV mode. Confirm via `devlink dev show`.
+**Covered by the sim lane** since #1061: `scripts/sim-lane.sh` (which
+`scripts/cut-release.sh` runs) adds, sets and deletes a node on netdevsim,
+puts a VF's leaf under it, and compares every step with
+`devlink port function rate show`. Walking this item on netdevsim before
+the 0.34.0 cut is how #1061 was found: no leaf could be set.
+
+On real hardware (a devlink-capable NIC, typically a Mellanox
+ConnectX-4+ in SR-IOV switchdev mode; confirm with `devlink dev show`):
 
 ```bash
-# Quick exercise: add a rate node, set tx_max, list, delete.
-# (Adapt the example invocation; no canonical --apply runner yet.)
-sudo cargo run --example genl_devlink -- list-rates <pci-addr>
+sudo nlink-devlink rate show
+sudo nlink-devlink rate add pci 0000:03:00.0 grp --tx-max 1gbit
+sudo nlink-devlink rate set pci 0000:03:00.0 <vf-port-index> --tx-max 100mbit --parent grp
+sudo nlink-devlink rate show
+sudo nlink-devlink rate set pci 0000:03:00.0 <vf-port-index> --parent ''
+sudo nlink-devlink rate del pci 0000:03:00.0 grp
 ```
 
-Expected: rate listing matches `devlink port function rate show`.
+Expected: each `rate show` matches `devlink port function rate show`.
 If the lib reports rates `devlink` doesn't, the wire-format
 parsing is over-eager.
 
 ### Devlink port function state
 
-Same hardware. **High-risk path** — the 0.16 audit found a wire-
-format bug here.
+**Partly covered by the sim lane:** netdevsim has no function state, and
+the kernel says so ("Function does not support state setting") only
+after it has read the state attribute out of the port-function nest. The
+sim lane asserts those words, so the request's shape is checked on every
+cut. Activating a function still needs the hardware. **High-risk path**:
+the 0.16 audit found a wire-format bug here.
 
 ```bash
-sudo cargo run --example genl_devlink -- \
-    set-port-function-state <pci-addr> active
+sudo nlink-devlink port function pci 0000:03:00.0 <vf-port-index> active
 ```
 
-Expected: `devlink port show <pci-addr>` reports `function.state
-active`. The lib's request must use attribute ID 2 (NOT 174,
-which is what an older revision used).
+Expected: `devlink port show pci/0000:03:00.0/<vf-port-index>` reports
+`function.state active`. The lib's request must use attribute ID 2 (NOT
+174, which is what an older revision used).
 
 ### `net_shaper` capabilities
 

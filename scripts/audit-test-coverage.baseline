@@ -111,8 +111,6 @@ crates/nlink/src/netlink/filter.rs::del_filter_in_chain_by_index
 crates/nlink/src/netlink/filter.rs::flush_filters_by_index
 crates/nlink/src/netlink/filter.rs::list_bpf_programs_by_index
 crates/nlink/src/netlink/filter.rs::replace_filter_by_index_full
-crates/nlink/src/netlink/genl/devlink/connection.rs::add_rate
-crates/nlink/src/netlink/genl/devlink/connection.rs::del_rate
 crates/nlink/src/netlink/genl/devlink/connection.rs::flash_update
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_device_info
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_device_ports
@@ -130,8 +128,6 @@ crates/nlink/src/netlink/genl/devlink/connection.rs::get_traps
 crates/nlink/src/netlink/genl/devlink/connection.rs::port_split
 crates/nlink/src/netlink/genl/devlink/connection.rs::port_unsplit
 crates/nlink/src/netlink/genl/devlink/connection.rs::reload
-crates/nlink/src/netlink/genl/devlink/connection.rs::set_port_function_state
-crates/nlink/src/netlink/genl/devlink/connection.rs::set_rate
 crates/nlink/src/netlink/genl/dpll/connection.rs::dump_devices
 crates/nlink/src/netlink/genl/dpll/connection.rs::dump_pins
 crates/nlink/src/netlink/genl/dpll/connection.rs::get_pin

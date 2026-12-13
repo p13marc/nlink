@@ -114,17 +114,16 @@ enum Command {
 
 #[derive(Subcommand)]
 enum RateAction {
-    /// Add a rate object (leaf by default; --node for a scheduler node).
+    /// Show every rate object: each port's leaf and each node.
+    Show,
+    /// Add a scheduler node (a port's leaf is the driver's; use `set`).
     Add {
         /// Bus name.
         bus: String,
         /// Device name.
         device: String,
-        /// Rate-object node name.
+        /// The node's name.
         node: String,
-        /// Create a scheduler node instead of a leaf.
-        #[arg(long)]
-        node_type: bool,
         /// Guaranteed share (tc-style rate, e.g. `100mbit`).
         #[arg(long)]
         tx_share: Option<String>,
@@ -135,34 +134,33 @@ enum RateAction {
         #[arg(long)]
         parent: Option<String>,
     },
-    /// Set parameters on an existing rate object.
+    /// Set a rate object: a port's leaf, by its index, or a node, by its
+    /// name, as `devlink port function rate set` reads it.
     Set {
         /// Bus name.
         bus: String,
         /// Device name.
         device: String,
-        /// Rate-object node name.
+        /// A port index (the port's leaf) or a node's name.
         node: String,
-        /// Create/treat as a scheduler node instead of a leaf.
-        #[arg(long)]
-        node_type: bool,
         /// Guaranteed share (tc-style rate).
         #[arg(long)]
         tx_share: Option<String>,
         /// Maximum cap (tc-style rate).
         #[arg(long)]
         tx_max: Option<String>,
-        /// Parent scheduler node name.
+        /// Parent scheduler node name; an empty name takes it out of its
+        /// parent.
         #[arg(long)]
         parent: Option<String>,
     },
-    /// Delete a rate object.
+    /// Delete a scheduler node.
     Del {
         /// Bus name.
         bus: String,
         /// Device name.
         device: String,
-        /// Rate-object node name.
+        /// The node's name.
         node: String,
     },
 }
@@ -585,17 +583,49 @@ async fn main() -> Result<()> {
         }
 
         Command::Rate { action } => match action {
+            RateAction::Show => {
+                let rates = conn.get_rates().await?;
+                if json {
+                    let arr: Vec<_> = rates
+                        .iter()
+                        .map(|r| {
+                            serde_json::json!({
+                                "bus": r.bus_name,
+                                "device": r.device_name,
+                                "name": rate_name(r),
+                                "type": rate_kind(r),
+                                "tx_share": r.tx_share,
+                                "tx_max": r.tx_max,
+                                "parent": r.parent_node,
+                            })
+                        })
+                        .collect();
+                    print_json(&serde_json::Value::Array(arr));
+                } else {
+                    for r in &rates {
+                        let (bus, dev, kind) = (&r.bus_name, &r.device_name, rate_kind(r));
+                        print!("{bus}/{dev}/{}: type {kind}", rate_name(r));
+                        for (label, value) in [("tx_share", r.tx_share), ("tx_max", r.tx_max)] {
+                            if let Some(v) = value.filter(|v| *v > 0) {
+                                print!(" {label} {}", Rate::bytes_per_sec(v));
+                            }
+                        }
+                        if let Some(parent) = &r.parent_node {
+                            print!(" parent {parent}");
+                        }
+                        println!();
+                    }
+                }
+            }
             RateAction::Add {
                 bus,
                 device,
                 node,
-                node_type,
                 tx_share,
                 tx_max,
                 parent,
             } => {
-                let rate =
-                    build_rate(&bus, &device, &node, node_type, &tx_share, &tx_max, &parent)?;
+                let rate = build_rate(&bus, &device, &node, &tx_share, &tx_max, &parent)?;
                 conn.add_rate(&rate).await?;
                 eprintln!("Rate object {node} added");
             }
@@ -603,13 +633,11 @@ async fn main() -> Result<()> {
                 bus,
                 device,
                 node,
-                node_type,
                 tx_share,
                 tx_max,
                 parent,
             } => {
-                let rate =
-                    build_rate(&bus, &device, &node, node_type, &tx_share, &tx_max, &parent)?;
+                let rate = build_rate(&bus, &device, &node, &tx_share, &tx_max, &parent)?;
                 conn.set_rate(&rate).await?;
                 eprintln!("Rate object {node} updated");
             }
@@ -753,20 +781,39 @@ fn parse_rate(s: &str) -> Result<Rate> {
     })
 }
 
-/// Build a `DevlinkRate` from CLI args, parsing the rate strings.
+/// A rate object's type as devlink prints it.
+fn rate_kind(rate: &DevlinkRate) -> &'static str {
+    match rate.rate_type {
+        DevlinkRateType::Leaf => "leaf",
+        DevlinkRateType::Node => "node",
+        _ => "unknown",
+    }
+}
+
+/// A rate object's name as devlink prints it: a leaf's port index, a
+/// node's name.
+fn rate_name(rate: &DevlinkRate) -> String {
+    match rate.port_index {
+        Some(port) => port.to_string(),
+        None => rate.node_name.clone(),
+    }
+}
+
+/// Build a `DevlinkRate` from CLI args, parsing the rate strings. A number
+/// is a port index, the port's leaf; anything else a node's name, as
+/// devlink(8) reads `DEV/{ NODE_NAME | PORT_INDEX }` (#1061).
 fn build_rate(
     bus: &str,
     device: &str,
     node: &str,
-    node_type: bool,
     tx_share: &Option<String>,
     tx_max: &Option<String>,
     parent: &Option<String>,
 ) -> Result<DevlinkRate> {
-    let mut rate = DevlinkRate::new(bus, device, node);
-    if node_type {
-        rate = rate.rate_type(DevlinkRateType::Node);
-    }
+    let mut rate = match node.parse::<u32>() {
+        Ok(port) => DevlinkRate::leaf(bus, device, port),
+        Err(_) => DevlinkRate::new(bus, device, node),
+    };
     if let Some(s) = tx_share {
         rate = rate.tx_share(parse_rate(s)?);
     }
@@ -961,29 +1008,28 @@ mod tests {
     }
 
     #[test]
-    fn build_rate_sets_type_and_fields() {
-        let leaf = build_rate("pci", "0000:01:00.0", "vf0", false, &None, &None, &None).unwrap();
+    fn build_rate_reads_a_port_index_as_its_leaf_and_a_name_as_a_node() {
+        let leaf = build_rate("pci", "0000:01:00.0", "128", &None, &None, &None).unwrap();
         assert_eq!(leaf.rate_type, DevlinkRateType::Leaf);
-        assert_eq!(leaf.node_name, "vf0");
+        assert_eq!(leaf.port_index, Some(128));
+        assert_eq!(rate_name(&leaf), "128");
 
         let node = build_rate(
             "pci",
             "0000:01:00.0",
             "group0",
-            true,
             &Some("100mbit".to_string()),
             &Some("1gbit".to_string()),
             &Some("root".to_string()),
         )
         .unwrap();
         assert_eq!(node.rate_type, DevlinkRateType::Node);
+        assert_eq!((node.port_index, rate_name(&node).as_str()), (None, "group0"));
         assert_eq!(node.parent_node.as_deref(), Some("root"));
         assert!(node.tx_share.is_some());
         assert!(node.tx_max.is_some());
 
         // bad rate string propagates
-        assert!(
-            build_rate("pci", "d", "n", false, &Some("bad".into()), &None, &None).is_err()
-        );
+        assert!(build_rate("pci", "d", "n", &Some("bad".into()), &None, &None).is_err());
     }
 }
