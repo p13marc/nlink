@@ -709,18 +709,15 @@ All notable changes to this project will be documented in this file.
   multicast group are now skipped, as the eager dumps and the dispatcher
   already did (#944).
 - **`syscall_batch`: a datagram over 32 KiB is read whole wherever it is in
-  a batch** (#945). One queued behind smaller ones was cut to its slot by
-  the kernel and lost. Each slot now has room for 1 MiB, the cap of the
-  other receive paths. A batch of slots is 32 MiB of address space, not
-  zeroed, taken from a pool shared by every thread for the length of one
-  receive (two are kept idle), so it scales with the receives in flight,
-  not with the threads. A datagram past 1 MiB is reported as
+  a batch** (#945). `recv_batch` and `poll_recv_batch` read into 32 KiB
+  slots: a datagram that did not fit one failed the receive with
+  `InvalidData`, losing the datagrams the same `recvmmsg` had read, and one
+  queued behind smaller ones was cut to its slot by the kernel and lost.
+  Each slot now has room for 1 MiB, the cap of the other receive paths. A
+  batch of slots is 32 MiB of address space, not zeroed, taken from a pool
+  shared by every thread for the length of one receive (two are kept idle),
+  so it scales with the receives in flight, not with the threads. A datagram past 1 MiB is reported as
   `FrameTruncated` in its place, after the ones before it.
-- **`syscall_batch`: a datagram larger than 32 KiB no longer fails the
-  receive and loses the ones read with it.** `recv_batch` and
-  `poll_recv_batch` read into 32 KiB slots and returned `InvalidData` when a
-  datagram did not fit one, dropping the datagrams the same `recvmmsg` had
-  read (#945).
 - **`get_time` refuses a time too long to hold instead of panicking, and
   `Rate::parse` documents its units as they are.**
   `util::parse::get_time("100000000000000000000s")` panicked inside
