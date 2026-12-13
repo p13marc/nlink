@@ -2173,23 +2173,23 @@ fn diff_nexthops(
 /// with only the selectors and actions [`DeclaredRule`] has.
 pub(crate) fn rule_from_live(r: &RuleMessage) -> Option<DeclaredRule> {
     use crate::netlink::types::rule::FibRuleAction as A;
+    let l3mdev = r.l3mdev().is_some_and(|on| on != 0);
     let action = match r.action() {
+        A::ToTbl if l3mdev => RuleAction::L3mdev,
         A::ToTbl => RuleAction::Table(r.table_id()),
         A::Blackhole => RuleAction::Blackhole,
         A::Unreachable => RuleAction::Unreachable,
         A::Prohibit => RuleAction::Prohibit,
+        A::Goto => RuleAction::Goto(r.goto()?),
         _ => return None,
     };
-    // What a declaration has no word for makes another rule (#793): a TOS,
-    // realms (`FRA_FLOW`) or a suppressed interface group read back
-    // without it would pass for the declared rule, which does not exist.
-    if r.goto().is_some()
-        || r.tun_id().is_some()
-        || r.uid_range().is_some()
-        || r.l3mdev().is_some()
-        || r.header.tos != 0
+    // What a declaration has no word for makes another rule (#793):
+    // realms (`FRA_FLOW`), a tunnel id, or `l3mdev` beside a drop action
+    // read back without it would pass for the declared rule, which does
+    // not exist.
+    if r.tun_id().is_some()
+        || (l3mdev && action != RuleAction::L3mdev)
         || r.flow().is_some_and(|f| f != 0)
-        || r.suppress_ifgroup().is_some_and(|g| g != u32::MAX)
     {
         return None;
     }
@@ -2210,6 +2210,9 @@ pub(crate) fn rule_from_live(r: &RuleMessage) -> Option<DeclaredRule> {
         invert: r.is_invert(),
         // The kernel reports -1 for "not set" (`ip rule` shows none).
         suppress_prefixlen: r.suppress_prefixlen().filter(|l| *l != u32::MAX),
+        suppress_ifgroup: r.suppress_ifgroup().filter(|g| *g != u32::MAX),
+        tos: Some(r.header.tos).filter(|tos| *tos != 0),
+        uid_range: r.uid_range().map(|u| (u.start, u.end)),
         action,
     })
 }
@@ -2234,6 +2237,8 @@ pub(crate) fn normal_rule(r: &DeclaredRule) -> DeclaredRule {
         r.fwmask = None;
     }
     r.ipv6 = r.is_ipv6();
+    // A TOS of 0 is none.
+    r.tos = r.tos.filter(|tos| *tos != 0);
     r.from = r.from.filter(|(_, len)| *len != 0);
     r.to = r.to.filter(|(_, len)| *len != 0);
     r

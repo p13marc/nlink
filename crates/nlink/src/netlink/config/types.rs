@@ -332,6 +332,21 @@ impl NetworkConfig {
                     bad(format!("{what} {a}-{b} runs backwards"));
                 }
             }
+            if let Some((a, b)) = r.uid_range
+                && a > b
+            {
+                bad(format!("uid-range {a}-{b} runs backwards"));
+            }
+            if let Some(tos) = r.tos
+                && tos & 0x3 != 0
+            {
+                bad(format!("tos {tos:#x}: the two ECN bits must be 0"));
+            }
+            if let RuleAction::Goto(target) = r.action
+                && target <= r.priority
+            {
+                bad(format!("goto {target}: the target must be after the rule; the kernel refuses a backward goto"));
+            }
             if self.rules[..i].contains(r) {
                 bad("declared twice".into());
             }
@@ -1173,7 +1188,11 @@ impl NetworkConfig {
     /// let config = NetworkConfig::new()
     ///     .rule(100, |r| r.from(Ipv4Addr::new(10, 0, 0, 0), 8).table(100))
     ///     .rule(110, |r| r.invert().fwmark(0xca6c).table(51820))
-    ///     .rule(120, |r| r.table(254).suppress_prefixlen(0));
+    ///     .rule(120, |r| r.table(254).suppress_prefixlen(0))
+    ///     // One rule for every VRF, and the selectors `ip rule` has (#991).
+    ///     .rule(1000, |r| r.l3mdev())
+    ///     .rule(130, |r| r.uid_range(1000, 1999).tos(0x10).table(200))
+    ///     .rule(140, |r| r.fwmark(0x1).goto(1000));
     /// config.validate().unwrap();
     /// ```
     pub fn rule(mut self, priority: u32, f: impl FnOnce(PolicyRuleBuilder) -> PolicyRuleBuilder) -> Self {
@@ -1192,6 +1211,9 @@ impl NetworkConfig {
                 dport: None,
                 invert: false,
                 suppress_prefixlen: None,
+                suppress_ifgroup: None,
+                tos: None,
+                uid_range: None,
                 action: RuleAction::Table(254),
             },
         });
@@ -3710,6 +3732,17 @@ pub struct DeclaredRule {
     /// (`suppress_prefixlength`).
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub suppress_prefixlen: Option<u32>,
+    /// Ignore a lookup whose route leaves through a device of this group
+    /// (`suppress_ifgroup`).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub suppress_ifgroup: Option<u32>,
+    /// The TOS / DS field to match (`tos`). The two ECN bits are 0.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub tos: Option<u8>,
+    /// The uids of the sending socket's owner, `[first, last]`
+    /// (`uidrange`).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub uid_range: Option<(u32, u32)>,
     /// What it does.
     pub action: RuleAction,
 }
@@ -3729,6 +3762,13 @@ pub enum RuleAction {
     Unreachable,
     /// Drop with ICMP prohibited.
     Prohibit,
+    /// Continue at the rule with this priority, which is after this one
+    /// (`goto`).
+    Goto(u32),
+    /// For a packet on a device of an L3 master device (a VRF), look that
+    /// device's table up (`l3mdev`): what a VRF setup needs in place of
+    /// one rule per VRF.
+    L3mdev,
 }
 
 impl DeclaredRule {
@@ -3765,6 +3805,12 @@ impl std::fmt::Display for DeclaredRule {
         if let Some(oif) = &self.oif {
             write!(f, " oif {oif}")?;
         }
+        if let Some(tos) = self.tos {
+            write!(f, " tos {tos:#x}")?;
+        }
+        if let Some((a, b)) = self.uid_range {
+            write!(f, " uidrange {a}-{b}")?;
+        }
         if let Some(p) = self.ipproto {
             write!(f, " ipproto {p}")?;
         }
@@ -3780,9 +3826,14 @@ impl std::fmt::Display for DeclaredRule {
             RuleAction::Blackhole => f.write_str(" blackhole")?,
             RuleAction::Unreachable => f.write_str(" unreachable")?,
             RuleAction::Prohibit => f.write_str(" prohibit")?,
+            RuleAction::Goto(target) => write!(f, " goto {target}")?,
+            RuleAction::L3mdev => f.write_str(" lookup [l3mdev-table]")?,
         }
         if let Some(len) = self.suppress_prefixlen {
             write!(f, " suppress_prefixlength {len}")?;
+        }
+        if let Some(group) = self.suppress_ifgroup {
+            write!(f, " suppress_ifgroup {group}")?;
         }
         Ok(())
     }
@@ -3890,6 +3941,39 @@ impl PolicyRuleBuilder {
     /// Drop with ICMP prohibited.
     pub fn prohibit(mut self) -> Self {
         self.rule.action = RuleAction::Prohibit;
+        self
+    }
+
+    /// Continue at the rule with priority `target`, which must be after
+    /// this one; it need not be declared.
+    pub fn goto(mut self, target: u32) -> Self {
+        self.rule.action = RuleAction::Goto(target);
+        self
+    }
+
+    /// For a packet on a device that belongs to a VRF, look the VRF's
+    /// table up (`ip rule add l3mdev`). One such rule serves every VRF.
+    pub fn l3mdev(mut self) -> Self {
+        self.rule.action = RuleAction::L3mdev;
+        self
+    }
+
+    /// Ignore a lookup whose route leaves through a device of `group`.
+    pub fn suppress_ifgroup(mut self, group: u32) -> Self {
+        self.rule.suppress_ifgroup = Some(group);
+        self
+    }
+
+    /// Match the TOS / DS field. The two ECN bits must be 0.
+    pub fn tos(mut self, tos: u8) -> Self {
+        self.rule.tos = Some(tos);
+        self
+    }
+
+    /// Match the sending socket's owner: a uid from `first` to `last`,
+    /// both included.
+    pub fn uid_range(mut self, first: u32, last: u32) -> Self {
+        self.rule.uid_range = Some((first, last));
         self
     }
 }

@@ -749,11 +749,22 @@ fn rule_config(r: &super::DeclaredRule, protocol: u8) -> crate::netlink::rule::R
     if let Some(len) = r.suppress_prefixlen {
         b = b.suppress_prefixlen(len);
     }
+    if let Some(group) = r.suppress_ifgroup {
+        b = b.suppress_ifgroup(group);
+    }
+    if let Some(tos) = r.tos {
+        b = b.tos(tos);
+    }
+    if let Some((first, last)) = r.uid_range {
+        b = b.uid_range(first, last);
+    }
     match r.action {
         super::RuleAction::Table(t) => b.table(t),
         super::RuleAction::Blackhole => b.blackhole(),
         super::RuleAction::Unreachable => b.unreachable(),
         super::RuleAction::Prohibit => b.prohibit(),
+        super::RuleAction::Goto(target) => b.goto(target),
+        super::RuleAction::L3mdev => b.l3mdev(),
     }
 }
 
@@ -2524,9 +2535,16 @@ fn rule_delete_matches(live: &RuleMessage, rule: &super::DeclaredRule) -> bool {
         super::RuleAction::Blackhole => live.action() == A::Blackhole,
         super::RuleAction::Unreachable => live.action() == A::Unreachable,
         super::RuleAction::Prohibit => live.action() == A::Prohibit,
+        // The target is not compared.
+        super::RuleAction::Goto(_) => live.action() == A::Goto,
+        // No table is sent, so any matches; the flag is compared.
+        super::RuleAction::L3mdev => live.action() == A::ToTbl && live.l3mdev().is_some_and(|on| on != 0),
     };
     action
         && live.priority() == rule.priority
+        && rule.tos.is_none_or(|tos| tos == 0 || live.header.tos == tos)
+        && rule.uid_range.is_none_or(|want| live.uid_range().map(|r| (r.start, r.end)) == Some(want))
+        && rule.suppress_ifgroup.is_none_or(|group| live.suppress_ifgroup() == Some(group))
         && prefix(rule.from, live.source(), live.src_len())
         && prefix(rule.to, live.destination(), live.dst_len())
         && rule.iif.as_deref().is_none_or(|dev| live.iifname() == Some(dev))
@@ -2568,7 +2586,7 @@ fn first_missing(have: &[super::DeclaredRule], now: &[super::DeclaredRule]) -> O
 /// after the other rules of their priority, and are absent in between.
 ///
 /// A rule ahead that the delete would take and that a declaration cannot
-/// describe (one with a TOS, realms, a uid range) could not be put back,
+/// describe (one with realms or a tunnel id) could not be put back,
 /// so the delete is refused instead.
 async fn del_rule_alone(
     conn: &Connection<Route>,

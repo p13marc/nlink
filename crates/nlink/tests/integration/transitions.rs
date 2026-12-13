@@ -2048,6 +2048,139 @@ async fn a_purge_removes_the_rules_the_config_owns() -> nlink::Result<()> {
     .await
 }
 
+/// #991: `tos`, `uidrange`, `goto`, `suppress_ifgroup` and `l3mdev` can be
+/// declared. Each converges, changes A→B in place (under a purge, which
+/// removes the rule A left), and reads back through `ip -N -j -d rule`.
+/// A live rule with one could not be a declaration at all, so the diff
+/// added it again on every apply.
+#[tokio::test]
+async fn rule_selectors_a_declaration_had_no_word_for_converge() -> nlink::Result<()> {
+    use serde_json::json;
+    use std::net::Ipv6Addr;
+    require_root!();
+
+    // The config's rules of `family` as `ip` prints them, by priority, with
+    // the protocol left out.
+    fn ours(ns: &TestNamespace, family: &str) -> Result<Vec<serde_json::Value>, String> {
+        let all = ip_json(ns, &["-N", family, "-d", "rule", "show"])?;
+        Ok(all
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["protocol"] == "3")
+            .map(|r| {
+                let mut r = r.clone();
+                r.as_object_mut().unwrap().remove("protocol");
+                r
+            })
+            .collect())
+    }
+    let expect = |family: &'static str, want: serde_json::Value| {
+        move |ns: &TestNamespace| {
+            let have = serde_json::Value::Array(ours(ns, family)?);
+            if have == want { Ok(()) } else { Err(format!("the kernel has {have}, not {want}")) }
+        }
+    };
+    let rule = |f: fn(nlink::netlink::config::PolicyRuleBuilder) -> nlink::netlink::config::PolicyRuleBuilder| {
+        NetworkConfig::new().rule(100, f)
+    };
+
+    let cases = vec![
+        case("tos", vec![rule(|r| r.tos(0x10).table(100)), rule(|r| r.tos(0x08).table(100))])
+            .purging()
+            .check(expect("-4", json!([{"priority": 100, "src": "all", "tos": "0x08", "table": "100"}]))),
+        case("tos, ipv6", vec![rule(|r| r.ipv6().tos(0x20).table(100)), rule(|r| r.ipv6().tos(0x40).table(100))])
+            .purging()
+            .check(expect("-6", json!([{"priority": 100, "src": "all", "tos": "0x40", "table": "100"}]))),
+        case(
+            "uid range",
+            vec![rule(|r| r.uid_range(1000, 2000).table(100)), rule(|r| r.uid_range(1000, 3000).table(100))],
+        )
+        .purging()
+        .check(expect(
+            "-4",
+            json!([{"priority": 100, "src": "all", "uid_start": 1000, "uid_end": 3000, "table": "100"}]),
+        )),
+        case("goto", vec![rule(|r| r.goto(200)), rule(|r| r.goto(300)), rule(|r| r.table(100))])
+            .purging()
+            .check(expect("-4", json!([{"priority": 100, "src": "all", "table": "100"}]))),
+        case("goto, unresolved", vec![rule(|r| r.goto(200)), rule(|r| r.goto(300))])
+            .purging()
+            .check(expect("-4", json!([{"priority": 100, "src": "all", "goto": 300, "unresolved": null}]))),
+        case(
+            "goto, resolved",
+            vec![
+                rule(|r| r.goto(300)),
+                rule(|r| r.goto(300)).rule(300, |r| r.from(Ipv4Addr::new(10, 91, 0, 0), 16).table(100)),
+            ],
+        )
+        .purging()
+        .check(expect(
+            "-4",
+            json!([
+                {"priority": 100, "src": "all", "goto": 300},
+                {"priority": 300, "src": "10.91.0.0", "srclen": 16, "table": "100"},
+            ]),
+        )),
+        case(
+            "suppress ifgroup",
+            vec![
+                rule(|r| r.table(254).suppress_ifgroup(7)),
+                rule(|r| r.table(254).suppress_ifgroup(8).suppress_prefixlen(0)),
+            ],
+        )
+        .purging()
+        .check(expect(
+            "-4",
+            json!([{"priority": 100, "src": "all", "table": "254", "suppress_prefixlen": 0, "suppress_ifgroup": "8"}]),
+        )),
+        case("l3mdev", vec![rule(|r| r.table(100)), rule(|r| r.l3mdev())])
+            .purging()
+            .check(expect("-4", json!([{"priority": 100, "src": "all", "l3mdev": null}]))),
+        case("l3mdev to a table", vec![rule(|r| r.ipv6().l3mdev()), rule(|r| r.ipv6().table(100))])
+            .purging()
+            .check(expect("-6", json!([{"priority": 100, "src": "all", "table": "100"}]))),
+        case(
+            "all of them, beside the selectors there were",
+            vec![
+                NetworkConfig::new()
+                    .rule(100, |r| {
+                        r.from(Ipv4Addr::new(10, 91, 0, 0), 16).tos(0x10).uid_range(0, 0).fwmark(0x1).table(100)
+                    })
+                    .rule(110, |r| r.to(Ipv6Addr::new(0xfd00, 0x91, 0, 0, 0, 0, 0, 0), 64).uid_range(5, 9).goto(120)),
+            ],
+        )
+        .check(expect(
+            "-4",
+            json!([{
+                "priority": 100, "src": "10.91.0.0", "srclen": 16, "tos": "0x10", "fwmark": "0x1",
+                "uid_start": 0, "uid_end": 0, "table": "100",
+            }]),
+        )),
+    ];
+    assert_converges("tr-rsel", cases).await?;
+
+    // And through JSON.
+    let cfg = NetworkConfig::new()
+        .rule(100, |r| r.tos(0x10).uid_range(1000, 2000).suppress_ifgroup(7).table(100))
+        .rule(110, |r| r.goto(200))
+        .rule(120, |r| r.l3mdev());
+    let text = cfg.to_json_string().expect("to JSON");
+    for word in ["\"tos\":16", "\"uid-range\":[1000,2000]", "\"suppress-ifgroup\":7", "{\"goto\":200}", "\"l3mdev\""] {
+        assert!(text.contains(word), "{word} in {text}");
+    }
+    assert_eq!(NetworkConfig::from_json_str(&text).expect("from JSON").rules(), cfg.rules());
+    for (bad, why) in [
+        (NetworkConfig::new().rule(100, |r| r.goto(100)), "backward goto"),
+        (NetworkConfig::new().rule(100, |r| r.tos(0x11).table(100)), "ECN bits"),
+        (NetworkConfig::new().rule(100, |r| r.uid_range(2, 1).table(100)), "runs backwards"),
+    ] {
+        let error = bad.validate().expect_err(why).to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    Ok(())
+}
+
 /// A veth whose peer lives in another namespace, A→B→C→D (#516). Step 1
 /// creates the peer in namespace B; step 2 declares it in C, which
 /// recreates the pair — not refused over the peer, whose namespace the
