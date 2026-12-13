@@ -1833,6 +1833,65 @@ async fn a_route_with_what_a_declaration_cannot_say_is_another() -> Result<()> {
     .await
 }
 
+/// #994: the undo puts a route back with its realms, locked MTU,
+/// congestion control, TOS and expiry. No declaration had any of them, so
+/// the replace or the purge of such a route was reported as irreversible,
+/// and the delete of one with a TOS did not name the TOS.
+#[tokio::test]
+async fn the_undo_puts_back_a_routes_realm_lock_congctl_tos_and_expiry() -> Result<()> {
+    nlink::require_root!();
+    nlink::require_modules!("dummy");
+
+    with_timeout(async {
+        let ns = TestNamespace::new("route-undo994")?;
+        let conn = conn_in_ns(&ns)?;
+        let cfg = NetworkConfig::new()
+            .link("d0", |l| l.dummy().up())
+            .address("d0", "10.87.0.1/24")?
+            .address_with("d0", "fd87::1/64", |a| a.nodad())?
+            .route("10.88.0.0/16", |r| r.via("10.87.0.2").dev("d0"))?;
+        let applied = cfg.apply(&conn).await?;
+        assert!(applied.is_success(), "{applied:?}");
+        // Replaced by the apply, then purged by it, in both families.
+        for route in [
+            "replace 10.88.0.0/16 via 10.87.0.2 dev d0 realm 5/7 mtu lock 1400 congctl reno proto boot",
+            "add 10.88.0.0/16 tos 0x10 via 10.87.0.3 dev d0 realm 9 proto boot",
+            "add fd88::/64 dev d0 expires 300 mtu lock 1300 proto boot",
+        ] {
+            let mut args = vec!["route"];
+            args.extend(route.split(' '));
+            ns.exec("ip", &args)?;
+        }
+        let show = || -> Result<String> {
+            let v4 = ns.exec("ip", &["-N", "-d", "route", "show", "10.88.0.0/16"])?;
+            let v6 = ns.exec("ip", &["-N", "-d", "-6", "route", "show", "fd88::/64"])?;
+            // The clock runs: the expiry is checked apart.
+            let v6: Vec<&str> = v6.split_whitespace().filter(|w| *w != "expires" && !w.ends_with("sec")).collect();
+            let v6 = v6.join(" ");
+            Ok(format!("{v4}{v6}"))
+        };
+        let before = show()?;
+        for word in ["realms 5/7", "mtu lock 1400", "congctl reno", "tos 0x10", "realm 9", "mtu lock 1300"] {
+            assert!(before.contains(word), "`{word}` in: {before}");
+        }
+
+        let applied = cfg.apply_with_options(&conn, ApplyOptions::default().with_purge(true)).await?;
+        assert!(applied.is_success(), "{applied:?}");
+        let stuck: Vec<String> = applied.irreversible().map(|s| s.to_string()).collect();
+        assert!(stuck.is_empty(), "what a declaration can say now: {stuck:?}");
+        let after = show()?;
+        assert!(!after.contains("realm") && !after.contains("tos") && !after.contains("fd88"), "{after}");
+
+        let undone = applied.undo().apply(&conn, nlink::ExecOptions::new()).await?;
+        assert!(undone.is_success(), "{undone:?}");
+        assert_eq!(show()?, before);
+        let left = ns.exec("ip", &["-6", "route", "show", "fd88::/64"])?;
+        assert!(left.contains(" expires "), "{left}");
+        Ok(())
+    })
+    .await
+}
+
 /// A route through a nexthop object reads back as unicast, and one stuck as
 /// a blackhole is not the declared route (#783). The kernel dumps the
 /// object's type while the object is a blackhole, so the read-back took a

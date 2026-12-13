@@ -2372,6 +2372,12 @@ async fn add_route(
                     crate::netlink::mpls::MplsEncap::new().labels(&route.attrs.mpls_encap),
                 );
             }
+            if let Some(tos) = route.attrs.tos {
+                config = config.tos(tos);
+            }
+            if route.attrs.realms() != 0 {
+                config = config.realms(route.attrs.realm_from.unwrap_or(0), route.attrs.realm.unwrap_or(0));
+            }
 
             // Plan 207d H3 — use NLM_F_REPLACE so a change to
             // gateway/dev/metric on the same `(dst, prefix, table)`
@@ -2423,6 +2429,9 @@ async fn add_route(
                 config = config.mpls_encap(
                     crate::netlink::mpls::MplsEncap::new().labels(&route.attrs.mpls_encap),
                 );
+            }
+            if let Some(seconds) = route.attrs.expires {
+                config = config.expires(seconds);
             }
 
             // Plan 207d H3 — use NLM_F_REPLACE so a change to
@@ -2816,6 +2825,10 @@ async fn del_route(conn: &Connection<Route>, route: &DeclaredRoute) -> Result<bo
             // destination.
             if let Some(id) = route.attrs.nhid {
                 config = config.nexthop_group(id);
+            }
+            // And the TOS, which is part of the key (#994).
+            if let Some(tos) = route.attrs.tos {
+                config = config.tos(tos);
             }
             conn.del_route_if_exists(config).await
         }

@@ -145,6 +145,29 @@ impl NetworkConfig {
             if let Some(why) = r.gateway_family_mismatch() {
                 errors.push(ValidationErrorInfo::new(at(), why));
             }
+            // What one family has and the other ignores or refuses (#994):
+            // sent anyway, it would never read back.
+            let a = &r.attrs;
+            if r.destination.is_ipv6() {
+                if a.tos.is_some() {
+                    errors.push(ValidationErrorInfo::new(at(), "tos: an IPv6 route has none"));
+                }
+                if a.realm.is_some() || a.realm_from.is_some() {
+                    errors.push(ValidationErrorInfo::new(at(), "realm: an IPv6 route has none"));
+                }
+            } else if a.expires.is_some() {
+                errors.push(ValidationErrorInfo::new(at(), "expires: an IPv4 route does not expire"));
+            }
+            if a.tos.is_some_and(|t| t & 0x03 != 0) {
+                errors.push(ValidationErrorInfo::new(at(), "tos: the two ECN bits must be 0"));
+            }
+            if a.expires == Some(0) {
+                errors.push(ValidationErrorInfo::new(at(), "expires 0: a route that is gone at once"));
+            }
+            // `TCP_CA_NAME_MAX` is 16, with the NUL.
+            if a.congctl.as_ref().is_some_and(|c| c.is_empty() || c.len() > 15) {
+                errors.push(ValidationErrorInfo::new(at(), "congctl: a name of 1 to 15 bytes"));
+            }
             // `rtnh_hops` is a u8, the weight less one (#783). The builder
             // reads 0 as 1; JSON has to say it, or the 0 is sent as 1 and
             // never matches what is read back (#936).
@@ -723,11 +746,12 @@ impl NetworkConfig {
                 r.prefix_len,
                 r.table.unwrap_or(254),
                 super::diff::kernel_metric(r),
+                r.attrs.tos.unwrap_or(0),
             );
             if !routes.insert(key) {
                 errors.push(ValidationErrorInfo::new(
                     format!("routes.{}/{}", r.destination, r.prefix_len),
-                    "declared more than once with the same table and metric",
+                    "declared more than once with the same table, metric and TOS",
                 ));
             }
         }
@@ -4701,6 +4725,20 @@ pub(crate) struct RouteAttrs {
     pub(crate) initcwnd: Option<u32>,
     pub(crate) initrwnd: Option<u32>,
     pub(crate) hoplimit: Option<u32>,
+    /// The metrics locked (`mtu lock 1400`), as `RTAX_LOCK` has them: a
+    /// bit per metric; 0 for none (#994).
+    pub(crate) lock: u32,
+    /// The congestion control (`congctl`).
+    pub(crate) congctl: Option<String>,
+    /// The TOS an IPv4 route is for (`tos`); part of its key, so a route
+    /// with one sits next to the route with none.
+    pub(crate) tos: Option<u8>,
+    /// An IPv4 route's realms (`realm FROM/TO`): destination, source.
+    pub(crate) realm: Option<u16>,
+    pub(crate) realm_from: Option<u16>,
+    /// The seconds an IPv6 route is installed for (`expires`). The kernel
+    /// counts them down, so it is compared as set or not.
+    pub(crate) expires: Option<u32>,
     /// The nexthop object the route goes through (`nhid`, `RTA_NH_ID`),
     /// in place of a gateway and device.
     pub(crate) nhid: Option<u32>,
@@ -4812,18 +4850,29 @@ impl RouteAttrs {
             initcwnd: self.initcwnd,
             initrwnd: self.initrwnd,
             hoplimit: self.hoplimit,
+            lock: (self.lock != 0).then_some(self.lock),
+            congctl: self.congctl.clone(),
             ..Default::default()
         };
         (m != crate::netlink::route::RouteMetrics::default()).then_some(m)
     }
 
-    /// The six metrics a declaration has, from a route's metrics.
+    /// The six metrics a declaration has, the locks and the congestion
+    /// control, from a route's metrics.
     pub(crate) fn with_metrics(mut self, m: Option<&crate::netlink::route::RouteMetrics>) -> Self {
         if let Some(m) = m {
             (self.mtu, self.advmss, self.window) = (m.mtu, m.advmss, m.window);
             (self.initcwnd, self.initrwnd, self.hoplimit) = (m.initcwnd, m.initrwnd, m.hoplimit);
+            self.lock = m.lock.unwrap_or(0);
+            self.congctl.clone_from(&m.congctl);
         }
         self
+    }
+
+    /// `RTA_FLOW`: the source realm in the high half, the destination
+    /// realm in the low; 0 for none.
+    pub(crate) fn realms(&self) -> u32 {
+        u32::from(self.realm_from.unwrap_or(0)) << 16 | u32::from(self.realm.unwrap_or(0))
     }
 }
 
@@ -4880,6 +4929,24 @@ struct RouteRepr {
     /// Hop limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hoplimit: Option<u32>,
+    /// The metrics locked against change, by name (`["mtu"]` is `mtu lock`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lock: Vec<crate::netlink::route::RouteMetric>,
+    /// The congestion control for connections over the route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    congctl: Option<String>,
+    /// The TOS an IPv4 route is for; part of its key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tos: Option<u8>,
+    /// An IPv4 route's destination realm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    realm: Option<u16>,
+    /// An IPv4 route's source realm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    realm_from: Option<u16>,
+    /// The seconds an IPv6 route is installed for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires: Option<u32>,
     /// The nexthop object it goes through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nhid: Option<u32>,
@@ -4943,6 +5010,12 @@ impl From<DeclaredRoute> for RouteRepr {
             initcwnd: a.initcwnd,
             initrwnd: a.initrwnd,
             hoplimit: a.hoplimit,
+            lock: crate::netlink::route::RouteMetric::from_lock_mask(a.lock),
+            congctl: a.congctl,
+            tos: a.tos,
+            realm: a.realm,
+            realm_from: a.realm_from,
+            expires: a.expires,
             nhid: a.nhid,
             nexthops: a.multipath,
             encap_mpls: a.mpls_encap,
@@ -5021,6 +5094,12 @@ impl TryFrom<RouteRepr> for DeclaredRoute {
                 initcwnd: r.initcwnd,
                 initrwnd: r.initrwnd,
                 hoplimit: r.hoplimit,
+                lock: r.lock.iter().fold(0, |mask, m| mask | m.lock_bit()),
+                congctl: r.congctl,
+                tos: r.tos,
+                realm: r.realm,
+                realm_from: r.realm_from,
+                expires: r.expires,
                 nhid: r.nhid,
                 multipath: r.nexthops,
                 mpls_encap: r.encap_mpls,
@@ -5356,6 +5435,55 @@ impl RouteBuilder {
     /// The hop limit (`hoplimit`).
     pub fn hoplimit(mut self, hoplimit: u32) -> Self {
         self.attrs.hoplimit = Some(hoplimit);
+        self
+    }
+
+    /// Lock a metric against change (`ip route … mtu lock 1400` is
+    /// `.mtu(1400).lock(RouteMetric::Mtu)`).
+    pub fn lock(mut self, metric: crate::netlink::route::RouteMetric) -> Self {
+        self.attrs.lock |= metric.lock_bit();
+        self
+    }
+
+    /// Lock the MTU: no path MTU discovery over the route.
+    pub fn lock_mtu(self) -> Self {
+        self.lock(crate::netlink::route::RouteMetric::Mtu)
+    }
+
+    /// The congestion control for connections over the route (`congctl`).
+    /// The kernel refuses one it does not have.
+    pub fn congctl(mut self, name: &str) -> Self {
+        self.attrs.congctl = Some(name.to_string());
+        self
+    }
+
+    /// The TOS the route is for (`tos`), IPv4 only. It is part of the
+    /// route's key: the route carries only packets with that TOS, next to
+    /// a route with none to the same destination. The ECN bits are 0.
+    pub fn tos(mut self, tos: u8) -> Self {
+        self.attrs.tos = Some(tos);
+        self
+    }
+
+    /// The route's realm (`realm`), IPv4 only: what the `route` classifier
+    /// and `nft meta rtclassid` match.
+    pub fn realm(mut self, to: u16) -> Self {
+        self.attrs.realm = Some(to);
+        self
+    }
+
+    /// The source realm (`realm FROM/TO`), IPv4 only.
+    pub fn realm_from(mut self, from: u16) -> Self {
+        self.attrs.realm_from = Some(from);
+        self
+    }
+
+    /// Install an IPv6 route for that many seconds (`expires`). The kernel
+    /// counts them down and removes the route, so the diff compares
+    /// whether the route expires, not when: a route that is gone is added
+    /// again by the next apply, and one still there keeps its clock.
+    pub fn expires(mut self, seconds: u32) -> Self {
+        self.attrs.expires = Some(seconds);
         self
     }
 

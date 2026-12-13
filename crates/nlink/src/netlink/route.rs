@@ -170,6 +170,92 @@ pub trait RouteConfig: Send + Sync {
     }
 }
 
+/// A route metric by name: what a lock names ([`RouteMetrics::lock_metric`],
+/// `ip route … mtu lock 1400`).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RouteMetric {
+    /// Path MTU
+    Mtu,
+    /// Window size
+    Window,
+    /// RTT estimate
+    Rtt,
+    /// RTT variance
+    Rttvar,
+    /// Slow-start threshold
+    Ssthresh,
+    /// Congestion window
+    Cwnd,
+    /// Advertised MSS
+    Advmss,
+    /// Reordering
+    Reordering,
+    /// Hop limit
+    Hoplimit,
+    /// Initial congestion window
+    Initcwnd,
+    /// Features
+    Features,
+    /// RTO minimum
+    RtoMin,
+    /// Initial receive window
+    Initrwnd,
+    /// Quick ACK
+    Quickack,
+}
+
+impl RouteMetric {
+    /// Every metric, in the kernel's order.
+    pub const ALL: [Self; 14] = [
+        Self::Mtu,
+        Self::Window,
+        Self::Rtt,
+        Self::Rttvar,
+        Self::Ssthresh,
+        Self::Cwnd,
+        Self::Advmss,
+        Self::Reordering,
+        Self::Hoplimit,
+        Self::Initcwnd,
+        Self::Features,
+        Self::RtoMin,
+        Self::Initrwnd,
+        Self::Quickack,
+    ];
+
+    /// Its bit in a lock mask (`1 << RTAX_*`), as
+    /// [`RouteMessage::metrics_lock`](super::messages::RouteMessage::metrics_lock)
+    /// reports it.
+    pub fn lock_bit(self) -> u32 {
+        let id = match self {
+            Self::Mtu => rtax::MTU,
+            Self::Window => rtax::WINDOW,
+            Self::Rtt => rtax::RTT,
+            Self::Rttvar => rtax::RTTVAR,
+            Self::Ssthresh => rtax::SSTHRESH,
+            Self::Cwnd => rtax::CWND,
+            Self::Advmss => rtax::ADVMSS,
+            Self::Reordering => rtax::REORDERING,
+            Self::Hoplimit => rtax::HOPLIMIT,
+            Self::Initcwnd => rtax::INITCWND,
+            Self::Features => rtax::FEATURES,
+            Self::RtoMin => rtax::RTO_MIN,
+            Self::Initrwnd => rtax::INITRWND,
+            Self::Quickack => rtax::QUICKACK,
+        };
+        1 << id
+    }
+
+    /// The metrics a lock mask names; a bit that is no metric is left out.
+    pub fn from_lock_mask(mask: u32) -> Vec<Self> {
+        Self::ALL.into_iter().filter(|m| mask & m.lock_bit() != 0).collect()
+    }
+}
+
 /// Route metrics configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteMetrics {
@@ -201,6 +287,15 @@ pub struct RouteMetrics {
     pub reordering: Option<u32>,
     /// Features
     pub features: Option<u32>,
+    /// The metrics path discovery and TCP may not change (`RTAX_LOCK`): a
+    /// bit per `RTAX_*` id, so bit 2 is the MTU (`ip route … mtu lock`).
+    /// Read back with
+    /// [`RouteMessage::metrics_lock`](super::messages::RouteMessage::metrics_lock).
+    pub lock: Option<u32>,
+    /// The congestion control for connections over the route
+    /// (`RTAX_CC_ALGO`, `ip route … congctl`). Read back with
+    /// [`RouteMessage::congctl`](super::messages::RouteMessage::congctl).
+    pub congctl: Option<String>,
 }
 
 impl RouteMetrics {
@@ -209,16 +304,22 @@ impl RouteMetrics {
         Self::default()
     }
 
-    /// Read an `RTA_METRICS` nest. Unknown `RTAX_*` attributes (and
-    /// `RTAX_CC_ALGO`, a string) are skipped.
+    /// Read an `RTA_METRICS` nest. Unknown `RTAX_*` attributes are
+    /// skipped.
     pub(crate) fn parse(nest: &[u8]) -> Self {
         let mut m = Self::default();
         for (ty, payload) in crate::netlink::attr::AttrIter::new(nest) {
+            if ty & 0x3FFF == rtax::CC_ALGO {
+                let name = payload.split(|b| *b == 0).next().unwrap_or_default();
+                m.congctl = Some(String::from_utf8_lossy(name).into_owned());
+                continue;
+            }
             let Some(v) = payload.get(..4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()))
             else {
                 continue;
             };
             let slot = match ty & 0x3FFF {
+                rtax::LOCK => &mut m.lock,
                 rtax::MTU => &mut m.mtu,
                 rtax::WINDOW => &mut m.window,
                 rtax::RTT => &mut m.rtt,
@@ -288,6 +389,70 @@ impl RouteMetrics {
         self
     }
 
+    /// Set the initial RTT estimate, as the kernel stores it
+    /// (`RTAX_RTT`: milliseconds times 8).
+    pub fn rtt(mut self, rtt: u32) -> Self {
+        self.rtt = Some(rtt);
+        self
+    }
+
+    /// Set the initial RTT variance (`RTAX_RTTVAR`: milliseconds times 4).
+    pub fn rttvar(mut self, rttvar: u32) -> Self {
+        self.rttvar = Some(rttvar);
+        self
+    }
+
+    /// Set the slow-start threshold.
+    pub fn ssthresh(mut self, ssthresh: u32) -> Self {
+        self.ssthresh = Some(ssthresh);
+        self
+    }
+
+    /// Set the congestion window clamp (used only when locked).
+    pub fn cwnd(mut self, cwnd: u32) -> Self {
+        self.cwnd = Some(cwnd);
+        self
+    }
+
+    /// Set the reordering threshold.
+    pub fn reordering(mut self, reordering: u32) -> Self {
+        self.reordering = Some(reordering);
+        self
+    }
+
+    /// Set the feature bits (`RTAX_FEATURES`: `RTAX_FEATURE_ECN` is 1).
+    pub fn features(mut self, features: u32) -> Self {
+        self.features = Some(features);
+        self
+    }
+
+    /// Lock metrics against change (`RTAX_LOCK`): `mask` has bit
+    /// `RTAX_<metric>` set for each. [`lock_mtu`](Self::lock_mtu) is the
+    /// common one.
+    pub fn lock(mut self, mask: u32) -> Self {
+        self.lock = Some(self.lock.unwrap_or(0) | mask);
+        self
+    }
+
+    /// Lock one metric.
+    pub fn lock_metric(self, metric: RouteMetric) -> Self {
+        self.lock(metric.lock_bit())
+    }
+
+    /// Lock the MTU (`ip route … mtu lock 1400`): path MTU discovery is
+    /// off for the route, and packets go out without the DF bit.
+    pub fn lock_mtu(self) -> Self {
+        self.lock_metric(RouteMetric::Mtu)
+    }
+
+    /// Set the congestion control for connections over the route
+    /// (`ip route … congctl bbr`). The kernel refuses one it does not
+    /// have.
+    pub fn congctl(mut self, name: impl Into<String>) -> Self {
+        self.congctl = Some(name.into());
+        self
+    }
+
     /// Check if any metrics are set.
     pub fn has_any(&self) -> bool {
         self.mtu.is_some()
@@ -304,6 +469,8 @@ impl RouteMetrics {
             || self.quickack.is_some()
             || self.reordering.is_some()
             || self.features.is_some()
+            || self.lock.is_some()
+            || self.congctl.is_some()
     }
 
     /// Write metrics as nested attribute.
@@ -351,6 +518,13 @@ impl RouteMetrics {
         }
         if let Some(v) = self.features {
             builder.append_attr_u32(rtax::FEATURES, v);
+        }
+        if let Some(v) = self.lock {
+            builder.append_attr_u32(rtax::LOCK, v);
+        }
+        // The name alone, as `ip route` sends it.
+        if let Some(name) = &self.congctl {
+            builder.append_attr(rtax::CC_ALGO, name.as_bytes());
         }
 
         builder.nest_end(metrics);
@@ -508,6 +682,11 @@ pub struct Ipv4Route {
     srv6_encap: Option<Srv6Encap>,
     /// `rtm_flags`: `RTNH_F_ONLINK` for [`onlink`](Self::onlink).
     flags: u32,
+    /// `rtm_tos`: part of the route's key.
+    tos: Option<u8>,
+    /// `RTA_FLOW`: source realm in the high 16 bits, destination realm in
+    /// the low.
+    realms: Option<u32>,
 }
 
 impl Ipv4Route {
@@ -555,6 +734,8 @@ impl Ipv4Route {
             mpls_encap: None,
             srv6_encap: None,
             flags: 0,
+            tos: None,
+            realms: None,
         }
     }
 
@@ -579,6 +760,8 @@ impl Ipv4Route {
             mpls_encap: None,
             srv6_encap: None,
             flags: 0,
+            tos: None,
+            realms: None,
         }
     }
 
@@ -669,6 +852,30 @@ impl Ipv4Route {
     /// (`ip route … onlink`, `RTNH_F_ONLINK`). Needs a device.
     pub fn onlink(mut self) -> Self {
         self.flags |= u32::from(rtnh_flags::ONLINK);
+        self
+    }
+
+    /// The TOS the route is for (`ip route … tos 0x10`, `rtm_tos`). It is
+    /// part of the route's key: a route with a TOS carries only packets
+    /// with it, next to the route with none, and a delete has to name it.
+    /// The two ECN bits must be 0. IPv4 only: the kernel refuses a TOS on
+    /// an IPv6 route.
+    pub fn tos(mut self, tos: u8) -> Self {
+        self.tos = Some(tos);
+        self
+    }
+
+    /// The route's realm (`ip route … realm 10`, `RTA_FLOW`): what the
+    /// `route` classifier and `nft meta rtclassid` match, and what
+    /// `/proc/net/rt_acct` counts by. IPv4 only.
+    pub fn realm(self, to: u16) -> Self {
+        self.realms(0, to)
+    }
+
+    /// Both realms (`realm FROM/TO`): the source realm in the high half
+    /// of `RTA_FLOW`, the destination realm in the low.
+    pub fn realms(mut self, from: u16, to: u16) -> Self {
+        self.realms = Some(u32::from(from) << 16 | u32::from(to));
         self
     }
 
@@ -840,6 +1047,7 @@ impl RouteConfig for Ipv4Route {
             .with_protocol(self.protocol.unwrap_or(RouteProtocol::Boot).number())
             .with_scope(scope as u8)
             .with_type(self.route_type.unwrap_or(RouteType::Unicast) as u8)
+            .with_tos(self.tos.unwrap_or(0))
             .with_flags(self.flags);
 
         builder.append(&rtmsg);
@@ -847,6 +1055,11 @@ impl RouteConfig for Ipv4Route {
         // RTA_DST
         if self.prefix_len > 0 {
             builder.append_attr(RtaAttr::Dst as u16, &self.destination.octets());
+        }
+
+        // RTA_FLOW
+        if let Some(realms) = self.realms {
+            builder.append_attr_u32(RtaAttr::Flow as u16, realms);
         }
 
         // RTA_GATEWAY
@@ -927,6 +1140,7 @@ impl RouteConfig for Ipv4Route {
         let rtmsg = RtMsg::new()
             .with_family(AF_INET)
             .with_dst_len(self.prefix_len)
+            .with_tos(self.tos.unwrap_or(0))
             .with_table(table_u8);
 
         builder.append(&rtmsg);
@@ -984,6 +1198,8 @@ impl RouteConfig for Ipv4Route {
             .with_protocol(self.protocol.map_or(0, |p| p.number()))
             .with_scope(self.scope.unwrap_or(RouteScope::Nowhere) as u8)
             .with_type(self.route_type.map_or(0, |t| t as u8))
+            // Part of the key: `fib_table_delete` compares it.
+            .with_tos(self.tos.unwrap_or(0))
             .with_flags(self.flags);
 
         builder.append(&rtmsg);
@@ -1069,6 +1285,8 @@ pub struct Ipv6Route {
     srv6_encap: Option<Srv6Encap>,
     /// `rtm_flags`: `RTNH_F_ONLINK` for [`onlink`](Self::onlink).
     flags: u32,
+    /// `RTA_EXPIRES`: seconds until the kernel removes the route.
+    expires: Option<u32>,
 }
 
 impl Ipv6Route {
@@ -1108,6 +1326,7 @@ impl Ipv6Route {
             mpls_encap: None,
             srv6_encap: None,
             flags: 0,
+            expires: None,
         }
     }
 
@@ -1132,6 +1351,7 @@ impl Ipv6Route {
             mpls_encap: None,
             srv6_encap: None,
             flags: 0,
+            expires: None,
         }
     }
 
@@ -1212,6 +1432,15 @@ impl Ipv6Route {
     /// (`ip route … onlink`, `RTNH_F_ONLINK`). Needs a device.
     pub fn onlink(mut self) -> Self {
         self.flags |= u32::from(rtnh_flags::ONLINK);
+        self
+    }
+
+    /// Let the route expire (`ip -6 route … expires 300`, `RTA_EXPIRES`):
+    /// the kernel removes it that many seconds from now. A dump reports
+    /// what is left ([`RouteMessage::expires`](super::messages::RouteMessage::expires)).
+    /// IPv6 only: an IPv4 route has no expiry to set.
+    pub fn expires(mut self, seconds: u32) -> Self {
+        self.expires = Some(seconds);
         self
     }
 
@@ -1387,6 +1616,11 @@ impl RouteConfig for Ipv6Route {
         // RTA_PREF
         if let Some(pref) = self.pref {
             builder.append_attr_u8(RtaAttr::Pref as u16, pref);
+        }
+
+        // RTA_EXPIRES
+        if let Some(seconds) = self.expires {
+            builder.append_attr_u32(RtaAttr::Expires as u16, seconds);
         }
 
         // RTA_METRICS

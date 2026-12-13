@@ -1232,6 +1232,129 @@ async fn route_attributes_change_in_place() -> nlink::Result<()> {
     .await
 }
 
+/// #994: a route's TOS, realms, metric locks and congestion control, and
+/// an IPv6 route's expiry, declared and changed A→B→none. `route_lost`
+/// named all five as what no declaration has, so a route carrying one was
+/// refused by the undo and stripped by a replace. The TOS is part of the
+/// key: the route with one is declared next to the route with none, and a
+/// purge removes it by that key.
+#[tokio::test]
+async fn route_tos_realm_locks_congctl_and_expiry_are_declared() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy");
+
+    type RB = nlink::netlink::config::RouteBuilder;
+    let step = |v4: fn(RB) -> RB, tos: Option<u8>, v6: fn(RB) -> RB| {
+        let mut cfg = dummy(|l| l)
+            .address("d0", "10.80.0.1/24")
+            .expect("address")
+            .address_with("d0", "fd80::1/64", |a| a.nodad())
+            .expect("v6 address")
+            .route("10.81.0.0/16", move |r| v4(r.via("10.80.0.2").dev("d0")))
+            .and_then(|c| c.route("fd81::/64", move |r| v6(r.via("fd80::2").dev("d0"))))
+            .expect("routes");
+        if let Some(tos) = tos {
+            cfg = cfg.route("10.81.0.0/16", move |r| r.via("10.80.0.3").dev("d0").tos(tos)).expect("tos route");
+        }
+        cfg
+    };
+    let steps = [
+        step(|r| r.mtu(1400).lock_mtu().congctl("reno").realm(10), Some(0x10), |r| r.expires(300).congctl("reno")),
+        // Only the expiry's number: nothing to change, the clock is kept.
+        step(|r| r.mtu(1400).lock_mtu().congctl("reno").realm(10), Some(0x10), |r| r.expires(900).congctl("reno")),
+        step(|r| r.mtu(1400).congctl("cubic").realm(20).realm_from(5), Some(0x20), |r| r.expires(600).mtu(1300).lock_mtu()),
+        step(|r| r, None, |r| r),
+    ];
+    // What `ip -d route` prints for the plain IPv4 route and the IPv6 one,
+    // and the TOS route's own line.
+    type Words = &'static [&'static str];
+    let first: (Words, Words, Option<&str>, Words, Words) = (
+        &["realm 10", "mtu lock 1400", "congctl reno"],
+        &["realms "],
+        Some("tos 0x10 via 10.80.0.3"),
+        &["expires", "congctl reno"],
+        &["lock"],
+    );
+    let want = [
+        first,
+        first,
+        (
+            &["realms 5/20", "mtu 1400", "congctl cubic"],
+            &["lock", "reno"],
+            Some("tos 0x20 via 10.80.0.3"),
+            &["expires", "mtu lock 1300"],
+            &["congctl"],
+        ),
+        (&[], &["realm", "mtu", "congctl"], None, &[], &["expires", "mtu", "congctl"]),
+    ];
+    let ns = TestNamespace::new("tr-rt994")?;
+    crate::common::converge::assert_transition(&ns, &steps, true, async |i, _conn| {
+        let (has, lacks, tos, has6, lacks6) = want[i];
+        let show = |args: &[&str]| ns.exec("ip", args).map_err(|e| e.to_string());
+        let v4 = show(&["-N", "-d", "route", "show", "10.81.0.0/16"])?;
+        let plain = v4.lines().find(|l| l.contains("via 10.80.0.2")).ok_or(format!("no plain route: {v4}"))?;
+        let v6 = show(&["-N", "-6", "-d", "route", "show", "fd81::/64"])?;
+        for (line, has, lacks) in [(plain, has, lacks), (v6.trim(), has6, lacks6)] {
+            if let Some(word) = has.iter().find(|w| !line.contains(**w)) {
+                return Err(format!("step {}: `{word}` missing in: {line}", i + 1));
+            }
+            if let Some(word) = lacks.iter().find(|w| line.contains(**w)) {
+                return Err(format!("step {}: `{word}` still in: {line}", i + 1));
+            }
+        }
+        // One TOS route at most, the declared one.
+        let with_tos: Vec<&str> = v4.lines().filter(|l| l.contains(" tos ")).collect();
+        match (tos, with_tos.as_slice()) {
+            (None, []) => {}
+            (Some(want), [line]) if line.contains(want) => {}
+            _ => return Err(format!("step {}: want {tos:?}, have {with_tos:?}", i + 1)),
+        }
+        // The expiry is the kernel's clock: declared again as 900, the
+        // route keeps the 300 it was installed with. Replaced for its
+        // metrics, it starts again from what is declared then.
+        let left = ip_json(&ns, &["-6", "route", "show", "fd81::/64"])?[0]["expires"].as_u64();
+        let (low, high) = [(250, 300), (250, 300), (550, 600), (0, 0)][i];
+        if !(low..=high).contains(&left.unwrap_or(0)) {
+            return Err(format!("step {}: expires {left:?}, not {low} to {high}", i + 1));
+        }
+        Ok(())
+    })
+    .await?;
+
+    // Through JSON.
+    let text = steps[2].to_json_string().expect("to JSON");
+    for word in [r#""lock":["mtu"]"#, r#""congctl":"cubic""#, r#""tos":32"#, r#""realm":20"#, r#""realm-from":5"#, r#""expires":600"#] {
+        assert!(text.contains(word), "{word} in {text}");
+    }
+    assert_eq!(NetworkConfig::from_json_str(&text).expect("from JSON").routes(), steps[2].routes());
+
+    // What validation refuses, as the kernel would or because it would
+    // never read back.
+    for (dst, f, word) in [
+        ("fd81::/64", (|r| r.tos(0x10)) as fn(RB) -> RB, "tos"),
+        ("fd81::/64", |r| r.realm(1), "realm"),
+        ("10.81.0.0/16", |r| r.expires(60), "expires"),
+        ("10.81.0.0/16", |r| r.tos(0x11), "ECN"),
+        ("fd81::/64", |r| r.expires(0), "expires 0"),
+        ("10.81.0.0/16", |r| r.congctl("a-name-that-is-too-long"), "congctl"),
+    ] {
+        let error = NetworkConfig::new().route(dst, move |r| f(r.dev("d0"))).expect("route").validate();
+        let error = error.expect_err(word).to_string();
+        assert!(error.contains(word), "{word}: {error}");
+    }
+    // Two routes to one destination are two routes when the TOS differs.
+    let twice = |tos: u8| {
+        NetworkConfig::new()
+            .route("10.81.0.0/16", |r| r.dev("d0").tos(0x10))
+            .and_then(|c| c.route("10.81.0.0/16", move |r| r.dev("d0").tos(tos)))
+            .expect("routes")
+            .validate()
+    };
+    assert!(twice(0x20).is_ok());
+    assert!(twice(0x10).expect_err("same TOS").to_string().contains("TOS"));
+    Ok(())
+}
+
 /// Link attributes changed A→B (#516): queue length, alias, group, the
 /// GSO/GRO limits, promiscuous mode, alternative names, and protodown on a
 /// vxlan (dummy and veth refuse it). A third step that declares none

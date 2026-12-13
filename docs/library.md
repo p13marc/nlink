@@ -657,6 +657,29 @@ let json = desired.to_json_string_pretty()?;
 # }
 ```
 
+A declared route carries what `ip route` sets on one: the source, the
+scope, `onlink`, the metrics `mtu`, `advmss`, `window`, `initcwnd`,
+`initrwnd` and `hoplimit`, and since 0.34 the locks on them, the congestion
+control, an IPv4 route's TOS and realms and an IPv6 route's expiry. A
+replace drops what it is not sent, so an attribute left out is one the
+route does not have. The TOS is part of the route's key: a route with one
+is declared next to the route with none.
+
+```rust,no_run
+# fn example() -> Result<(), Box<dyn std::error::Error>> {
+# use nlink::netlink::config::NetworkConfig;
+let desired = NetworkConfig::new()
+    // ip route add 10.1.0.0/16 via 10.0.0.254 realm 10 mtu lock 1400 congctl bbr
+    .route("10.1.0.0/16", |r| r.via("10.0.0.254").realm(10).mtu(1400).lock_mtu().congctl("bbr"))?
+    // The same destination for one TOS, through another gateway.
+    .route("10.1.0.0/16", |r| r.via("10.0.0.253").tos(0x10))?
+    // Installed for ten minutes; the diff compares whether it expires, not when.
+    .route("fd00:1::/64", |r| r.dev("br0").expires(600))?;
+# let _ = desired;
+# Ok(())
+# }
+```
+
 ### Purge — full reconcile (opt-in)
 
 By default `diff`/`apply` only ever *add* state: a kernel resource you

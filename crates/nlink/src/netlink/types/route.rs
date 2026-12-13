@@ -49,6 +49,12 @@ impl RtMsg {
         self
     }
 
+    /// Set the TOS (`rtm_tos`), part of an IPv4 route's key.
+    pub fn with_tos(mut self, tos: u8) -> Self {
+        self.rtm_tos = tos;
+        self
+    }
+
     /// Set the routing table.
     pub fn with_table(mut self, table: u8) -> Self {
         self.rtm_table = table;
