@@ -192,7 +192,7 @@ async fn plan_202_multipath_route_round_trips() -> Result<()> {
 // Plan 200 — facade
 // =============================================================================
 
-/// Plan 200 §2.1 — `nlink::facade::apply::network_in_namespace`
+/// Plan 200 §2.1 — `nlink::facade::apply::network_in`
 /// composes correctly with `NetworkConfig`. Same coverage as
 /// the direct `apply` call but goes through the one-liner.
 #[tokio::test]
@@ -861,7 +861,9 @@ async fn plan_204_c1_verdict_jump_round_trips_through_kernel() -> Result<()> {
 /// aliased to the wrong hook value (PREROUTING instead of the
 /// kernel-5.10+ INGRESS hook value 5). After the family-aware
 /// `Hook::Ingress` → `Hook::InetIngress` split, installing a
-/// chain on the `Inet` family with `Hook::InetIngress` must:
+/// chain on the `Inet` family on its ingress hook (`Hook::InetIngress`
+/// then; `FilterHook::ingress`, numbered by the family, since 0.33)
+/// must:
 /// 1. Be accepted by a kernel 5.10+
 /// 2. NOT collide with any existing Prerouting chain on the
 ///    same family (proves the hook value is genuinely different)

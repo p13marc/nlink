@@ -10,8 +10,8 @@
 //! and `_in(ns)`, for any other. `ns` is anything
 //! [`Into<NetnsTarget>`](crate::netlink::namespace::NetnsTarget): an
 //! `ip netns` name, an open `Netns`, a `NetnsRef`, a path, a
-//! namespace fd (#169, #532). The `_in_namespace(&str)` forms are
-//! deprecated.
+//! namespace fd (#169, #532). The `_in_namespace(&str)` forms were
+//! removed in 0.34.0 (#1015).
 
 use crate::netlink::config::{ApplyOptions, ApplyResult, NetworkConfig};
 use crate::netlink::genl::wireguard::WireguardConfig;
@@ -37,13 +37,6 @@ use crate::{Connection, Result};
 #[nlink_macros::send_futures]
 pub async fn network(cfg: &NetworkConfig) -> Result<ApplyResult> {
     network_in(NetnsRef::Default, cfg).await
-}
-
-/// Apply a network config inside a named namespace.
-#[deprecated(since = "0.32.0", note = "use `network_in(ns, …)`, which takes a name (#532)")]
-#[nlink_macros::send_futures]
-pub async fn network_in_namespace(ns: &str, cfg: &NetworkConfig) -> Result<ApplyResult> {
-    network_in(ns, cfg).await
 }
 
 /// Apply a network config inside any namespace specification
@@ -87,13 +80,6 @@ pub async fn nftables(cfg: &NftablesConfig) -> Result<usize> {
     nftables_in(NetnsRef::Default, cfg).await
 }
 
-/// Apply an nftables config inside a named namespace.
-#[deprecated(since = "0.32.0", note = "use `nftables_in(ns, …)`, which takes a name (#532)")]
-#[nlink_macros::send_futures]
-pub async fn nftables_in_namespace(ns: &str, cfg: &NftablesConfig) -> Result<usize> {
-    nftables_in(ns, cfg).await
-}
-
 /// Apply an nftables config inside any namespace specification
 /// (named, path, or PID — container support, #169).
 #[nlink_macros::send_futures]
@@ -121,16 +107,6 @@ pub async fn wireguard(
     cfg: &WireguardConfig,
 ) -> Result<crate::netlink::genl::wireguard::WireguardApplyResult> {
     wireguard_in(NetnsRef::Default, cfg).await
-}
-
-/// Apply a WireGuard config inside a named namespace.
-#[deprecated(since = "0.32.0", note = "use `wireguard_in(ns, …)`, which takes a name (#532)")]
-#[nlink_macros::send_futures]
-pub async fn wireguard_in_namespace(
-    ns: &str,
-    cfg: &WireguardConfig,
-) -> Result<crate::netlink::genl::wireguard::WireguardApplyResult> {
-    wireguard_in(ns, cfg).await
 }
 
 /// Apply a WireGuard config inside any namespace specification

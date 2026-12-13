@@ -284,13 +284,6 @@ mod tests {
         // ARP numbers its two hooks on its own (#484).
         assert_eq!(Hook::Input.number(Family::Arp), nf_hook::ARP_IN);
         assert_eq!(Hook::Output.number(Family::Arp), nf_hook::ARP_OUT);
-        // The deprecated per-family spellings keep their numbers.
-        #[allow(deprecated)]
-        {
-            assert_eq!(inet(Hook::InetIngress), nf_hook::INET_INGRESS);
-            assert_eq!(netdev(Hook::NetdevIngress), nf_hook::NETDEV_INGRESS);
-            assert_eq!(netdev(Hook::NetdevEgress), nf_hook::NETDEV_EGRESS);
-        }
         // A chain read back names the hook it was given.
         let hooks = [
             Hook::Prerouting,
@@ -341,7 +334,7 @@ mod tests {
         // Standard L3 hooks on Netdev: NOT OK
         assert!(!Hook::Prerouting.is_valid_for_family(Family::Netdev));
         // Neither ingress nor egress on Bridge: the bridge family has no
-        // ingress hook, and `NetdevIngress` there encoded as its
+        // ingress hook, and the old `NetdevIngress` there encoded as its
         // prerouting (#484).
         assert!(!Hook::Egress.is_valid_for_family(Family::Bridge));
         assert!(!Hook::Ingress.is_valid_for_family(Family::Bridge));
@@ -350,13 +343,5 @@ mod tests {
         assert!(Hook::Output.is_valid_for_family(Family::Arp));
         assert!(!Hook::Forward.is_valid_for_family(Family::Arp));
         assert!(!Hook::Prerouting.is_valid_for_family(Family::Arp));
-        // The deprecated spellings stay tied to their family.
-        #[allow(deprecated)]
-        {
-            assert!(Hook::NetdevIngress.is_valid_for_family(Family::Netdev));
-            assert!(!Hook::NetdevIngress.is_valid_for_family(Family::Inet));
-            assert!(Hook::InetIngress.is_valid_for_family(Family::Inet));
-            assert!(!Hook::InetIngress.is_valid_for_family(Family::Ip));
-        }
     }
 }

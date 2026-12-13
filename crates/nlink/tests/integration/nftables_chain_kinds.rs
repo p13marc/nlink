@@ -341,39 +341,3 @@ async fn an_inet_ingress_chain_converges_on_its_devices() -> nlink::Result<()> {
     })
     .await
 }
-
-/// What the deprecated setters write converges too: a hook alone is a
-/// filter chain at priority 0, which the diff now compares as such, and
-/// the old ingress spellings are the family's ingress (#708).
-#[tokio::test]
-#[allow(deprecated)]
-async fn what_the_deprecated_setters_write_converges() -> nlink::Result<()> {
-    nlink::require_root!();
-    nlink::require_modules!("nf_tables", "nft_chain_nat");
-
-    let legacy = |family, chain: fn(_) -> _| {
-        NftablesConfig::new().table("k", family, move |t| t.chain("c", chain))
-    };
-    type Chain = fn(
-        nlink::netlink::nftables::config::DeclaredChainBuilder,
-    ) -> nlink::netlink::nftables::config::DeclaredChainBuilder;
-    let shapes: [(Family, Chain); 5] = [
-        (Family::Inet, |c| c.hook(Hook::Input)),
-        (Family::Inet, |c| {
-            c.hook(Hook::Postrouting)
-                .chain_type(ChainType::Nat)
-                .priority(Priority::SrcNat)
-        }),
-        (Family::Netdev, |c| c.hook(Hook::NetdevIngress).device("lo")),
-        (Family::Inet, |c| {
-            c.device("lo").hook(Hook::InetIngress).policy(Policy::Drop)
-        }),
-        (Family::Netdev, |c| c.hook(Hook::NetdevEgress).device("lo")),
-    ];
-    let cases = shapes
-        .into_iter()
-        .enumerate()
-        .map(|(i, (family, chain))| case(format!("legacy {i}"), vec![legacy(family, chain)]))
-        .collect();
-    assert_converges("nft-kinds-old", cases).await
-}

@@ -191,12 +191,6 @@ impl Stack {
         self.apply_in_with(NetnsRef::Default, opts).await
     }
 
-    /// Plan and apply every set layer in a named namespace.
-    #[deprecated(since = "0.32.0", note = "use `apply_in(ns, …)`, which takes a name (#532)")]
-    pub async fn apply_in_namespace(&self, ns: &str) -> Result<StackReport> {
-        self.apply_in(ns).await
-    }
-
     /// Plan and apply every set layer inside any namespace specification —
     /// named, path-referenced, or a process's namespace by PID (container
     /// support, #169).
@@ -225,40 +219,6 @@ impl Stack {
         let plan = self.plan_in(ns.clone(), opts.plan).await?;
         plan.apply_or_keep(ns, opts.exec).await
     }
-
-    /// Diff every set layer against the host's default namespace.
-    #[deprecated(since = "0.32.0", note = "use `Stack::plan` (#519)")]
-    pub async fn diff(&self) -> Result<StackPlan> {
-        self.plan_in(NetnsRef::Default, PlanOptions::default())
-            .await
-    }
-
-    /// [`Self::plan`] under its pre-0.32 name.
-    #[deprecated(since = "0.32.0", note = "use `Stack::plan` (#519)")]
-    pub async fn diff_with(&self, opts: PlanOptions) -> Result<StackPlan> {
-        self.plan_in(NetnsRef::Default, opts).await
-    }
-
-    /// [`Self::plan_in`] for a named namespace, under its pre-0.32 name.
-    #[deprecated(since = "0.32.0", note = "use `Stack::plan_in` (#519)")]
-    pub async fn diff_in_namespace(&self, ns: &str) -> Result<StackPlan> {
-        self.plan_in(ns, PlanOptions::default())
-            .await
-    }
-
-    /// [`Self::plan_in`] under its pre-0.32 name.
-    #[deprecated(since = "0.32.0", note = "use `Stack::plan_in` (#519)")]
-    pub async fn diff_in<'a>(&self, ns: impl Into<NetnsTarget<'a>>) -> Result<StackPlan> {
-        let ns: NetnsTarget<'a> = ns.into();
-        self.plan_in(ns, PlanOptions::default()).await
-    }
-
-    /// [`Self::plan_in`] under its pre-0.32 name.
-    #[deprecated(since = "0.32.0", note = "use `Stack::plan_in` (#519)")]
-    pub async fn diff_in_with<'a>(&self, ns: impl Into<NetnsTarget<'a>>, opts: PlanOptions) -> Result<StackPlan> {
-        let ns: NetnsTarget<'a> = ns.into();
-        self.plan_in(ns, opts).await
-    }
 }
 
 /// What applying a [`Stack`] will change, layer by layer (#519): from
@@ -285,14 +245,6 @@ pub struct StackPlan {
     #[cfg_attr(feature = "serde", serde(skip))]
     options: PlanOptions,
 }
-
-/// The name [`StackPlan`] had before 0.32, when it was only a diff.
-#[deprecated(since = "0.32.0", note = "renamed `StackPlan` (#519)")]
-pub type StackDiff = StackPlan;
-
-/// The name [`StackReport`] had before 0.32.
-#[deprecated(since = "0.32.0", note = "renamed `StackReport` (#519)")]
-pub type StackApplyReport = StackReport;
 
 #[nlink_macros::send_futures]
 impl StackPlan {

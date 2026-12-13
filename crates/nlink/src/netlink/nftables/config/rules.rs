@@ -259,16 +259,11 @@ impl super::types::NftablesConfig {
     ///   ([`BaseChain::check_family`]): a hook the family has (`arp` has
     ///   input and output, `bridge` and `ip` no ingress), `nat` and `route`
     ///   chains only in ip, ip6 and inet tables, and a `nat` chain's
-    ///   priority above -200;
-    /// - what the deprecated chain setters describe must be a chain: no
-    ///   policy without a hook, an ingress or egress hook with a device, a
-    ///   `route` chain on output, a `nat` chain off forward and ingress. A
-    ///   [`BaseChain`] cannot describe any of these (#708).
+    ///   priority above -200.
     ///
     /// The kernel refuses each of these chains, or — for a hook of another
     /// family — installs something else (#484).
     ///
-    /// [`BaseChain`]: crate::netlink::nftables::BaseChain
     /// [`BaseChain::check_family`]: crate::netlink::nftables::BaseChain::check_family
     ///
     /// [`diff`]: Self::diff
@@ -373,8 +368,9 @@ fn check_interval_lookups(table: &super::types::DeclaredTable) -> Result<()> {
 }
 
 /// The chain checks of [`validate`](super::types::NftablesConfig::validate):
-/// what the deprecated setters describe that no chain is, and what the
-/// table's family does not have ([`BaseChain::family_problem`]).
+/// what the table's family does not have ([`BaseChain::family_problem`]),
+/// and parts that describe no chain at all, which only the chain setters
+/// 0.34 removed could write (#1015).
 ///
 /// [`BaseChain::family_problem`]: crate::netlink::nftables::BaseChain
 fn validate_chain(
@@ -867,72 +863,6 @@ mod tests {
                 .map_err(|e| e.to_string()),
             Ok(())
         );
-    }
-
-    /// The deprecated setters can still describe what no chain is; the
-    /// config holds the reason and `validate()` reports it (#708).
-    #[test]
-    #[allow(deprecated)]
-    fn validate_refuses_what_the_deprecated_setters_describe() {
-        use crate::netlink::nftables::config::{DeclaredChainBuilder, NftablesConfig};
-        use crate::netlink::nftables::{ChainType, Family, Hook, Policy, Priority};
-
-        let check = |family: Family, chain: fn(DeclaredChainBuilder) -> DeclaredChainBuilder| {
-            NftablesConfig::new()
-                .table("t", family, move |t| t.chain("c", chain))
-                .validate()
-                .map_err(|e| e.to_string())
-        };
-        type Chain = fn(DeclaredChainBuilder) -> DeclaredChainBuilder;
-        let refused: [(Family, Chain, &str); 7] = [
-            (Family::Inet, |c| c.policy(Policy::Drop), "a policy needs"),
-            (
-                Family::Netdev,
-                |c| c.hook(Hook::NetdevIngress),
-                "an ingress chain needs a device",
-            ),
-            (
-                Family::Inet,
-                |c| c.hook(Hook::InetIngress),
-                "an ingress chain needs a device",
-            ),
-            (
-                Family::Netdev,
-                |c| c.hook(Hook::Egress),
-                "an egress chain needs a device",
-            ),
-            (
-                Family::Ip,
-                |c| c.hook(Hook::Input).chain_type(ChainType::Route),
-                "hooks output only",
-            ),
-            (
-                Family::Ip,
-                |c| c.hook(Hook::Forward).chain_type(ChainType::Nat),
-                "a nat chain has no forward hook",
-            ),
-            (
-                Family::Ip,
-                |c| c.hook(Hook::Input).device("d0"),
-                "takes no device",
-            ),
-        ];
-        for (family, chain, want) in refused {
-            let err = check(family, chain).expect_err(want);
-            assert!(err.contains(want), "{family:?}: {err}");
-        }
-        // A hook alone is a filter chain at priority 0, as the kernel makes
-        // it; the old spellings of ingress mean the family's own.
-        let accepted: [(Family, Chain); 3] = [
-            (Family::Ip, |c| {
-                c.hook(Hook::Input).priority(Priority::Custom(5))
-            }),
-            (Family::Netdev, |c| c.hook(Hook::NetdevIngress).device("d0")),
-            (Family::Inet, |c| c.device("d0").hook(Hook::InetIngress)),
-        ];
-        for (family, chain) in accepted {
-            assert_eq!(check(family, chain), Ok(()), "{family:?}");
-        }
     }
 
     /// A rule in an undeclared chain, and a match no interface could have,

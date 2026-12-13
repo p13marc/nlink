@@ -167,29 +167,6 @@ impl<P: ProtocolState> ConnectionPool<P> {
 
 #[nlink_macros::send_futures]
 impl<P: ProtocolState + Default + SyncConstructible + 'static> ConnectionPool<P> {
-    /// Convenience: build a pool bound to a named network namespace.
-    /// Equivalent to:
-    ///
-    /// ```no_run
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # use nlink::netlink::pool::ConnectionPoolBuilder;
-    /// # let (ns, size) = ("myns", 4);
-    /// let pool = ConnectionPoolBuilder::<nlink::Route>::new()
-    ///     .namespace(ns)
-    ///     .size(size)
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[deprecated(since = "0.32.0", note = "use `ConnectionPool::new_in(ns, size)` (#532)")]
-    pub async fn for_namespace(
-        ns: impl Into<String>,
-        size: usize,
-    ) -> Result<Self> {
-        Self::new_in(ns.into(), size).await
-    }
-
     /// A pool of `size` connections in a network namespace: an `ip netns`
     /// name, an open [`Netns`](namespace::Netns), a
     /// [`NetnsRef`](namespace::NetnsRef), … (#532). Equivalent to

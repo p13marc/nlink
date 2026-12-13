@@ -2584,7 +2584,6 @@ mod tests {
     /// A policy change is an update; a hook, priority or type change, or a
     /// base chain declared as a regular one, is a recreate (#478).
     #[test]
-    #[allow(deprecated)] // the chain builder's own policy and priority are still read
     fn chain_changes_the_kernel_cannot_update_are_recreates() {
         let chain_change_ = |d: &DeclaredChain, c: &ChainInfo| chain_change(d, c, false);
         use crate::netlink::nftables::{BaseChain, ChainType, FilterHook, Hook, Policy, Priority};
@@ -2616,21 +2615,26 @@ mod tests {
         }
         assert_eq!(chain_change_(&declared(base), &live), ChainChange::None);
         assert_eq!(
-            chain_change_(&declared(|c| base(c).policy(Policy::Drop)), &live),
+            chain_change_(
+                &declared(|c| {
+                    c.base(
+                        BaseChain::filter(FilterHook::Input, Priority::Filter).policy(Policy::Drop),
+                    )
+                }),
+                &live
+            ),
             ChainChange::Update
         );
         assert_eq!(
             chain_change_(
-                &declared(|c| base(c).priority(Priority::Custom(-10))),
+                &declared(|c| c.base(BaseChain::filter(FilterHook::Input, Priority::Custom(-10)))),
                 &live
             ),
             ChainChange::Recreate("priority 0 -> -10".into())
         );
         assert_eq!(
             chain_change_(
-                &declared(
-                    |c| base(c).base(BaseChain::filter(FilterHook::Forward, Priority::Filter))
-                ),
+                &declared(|c| c.base(BaseChain::filter(FilterHook::Forward, Priority::Filter))),
                 &live
             ),
             ChainChange::Recreate("hook 1 -> 2".into())

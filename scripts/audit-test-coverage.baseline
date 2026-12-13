@@ -5,33 +5,19 @@
 # test (`--prune` removes it), and no line is added for new code. The one
 # exception is what only hardware can run: `<file>::<fn>  # reason`.
 
-crates/nlink/src/facade/apply.rs::network_in_namespace
 crates/nlink/src/facade/apply.rs::network_in_with
 crates/nlink/src/facade/apply.rs::nftables_in
-crates/nlink/src/facade/apply.rs::nftables_in_namespace
 crates/nlink/src/facade/apply.rs::wireguard_devices_in
 crates/nlink/src/facade/apply.rs::wireguard_in
-crates/nlink/src/facade/apply.rs::wireguard_in_namespace
-crates/nlink/src/facade/diff.rs::network_in_namespace
 crates/nlink/src/facade/diff.rs::network_in_with
 crates/nlink/src/facade/diff.rs::nftables_in
-crates/nlink/src/facade/diff.rs::nftables_in_namespace
 crates/nlink/src/facade/diff.rs::wireguard_in
-crates/nlink/src/facade/diff.rs::wireguard_in_namespace
-crates/nlink/src/facade/stack.rs::apply_in_namespace
 crates/nlink/src/facade/stack.rs::apply_with
-crates/nlink/src/facade/stack.rs::diff_in
-crates/nlink/src/facade/stack.rs::diff_in_namespace
-crates/nlink/src/facade/stack.rs::diff_in_with
-crates/nlink/src/facade/stack.rs::diff_with
 crates/nlink/src/facade/watch.rs::nftables_changes
 crates/nlink/src/facade/watch.rs::nftables_changes_in
-crates/nlink/src/facade/watch.rs::nftables_changes_in_namespace
 crates/nlink/src/facade/watch.rs::route_changes
-crates/nlink/src/facade/watch.rs::route_changes_in_namespace
 crates/nlink/src/facade/watch.rs::wireguard_changes
 crates/nlink/src/facade/watch.rs::wireguard_changes_in
-crates/nlink/src/facade/watch.rs::wireguard_changes_in_namespace
 crates/nlink/src/lab/bridge.rs::add_port
 crates/nlink/src/lab/mod.rs::with_namespace
 crates/nlink/src/macros/genl_dispatch.rs::dump_typed_stream
@@ -76,8 +62,6 @@ crates/nlink/src/netlink/connection.rs::get_qdisc_by_handle
 crates/nlink/src/netlink/connection.rs::get_qdisc_by_handle_index
 crates/nlink/src/netlink/connection.rs::get_qdiscs_full
 crates/nlink/src/netlink/connection.rs::get_root_qdisc_by_index
-crates/nlink/src/netlink/connection.rs::get_route_v4
-crates/nlink/src/netlink/connection.rs::get_route_v6
 crates/nlink/src/netlink/connection.rs::get_routes_for_table
 crates/nlink/src/netlink/connection.rs::get_rules
 crates/nlink/src/netlink/connection.rs::get_rules_for_family
@@ -107,8 +91,6 @@ crates/nlink/src/netlink/connection.rs::set_link_txqlen
 crates/nlink/src/netlink/connection.rs::set_link_txqlen_by_index
 crates/nlink/src/netlink/connection.rs::sibling_async
 crates/nlink/src/netlink/connection.rs::stream_addresses
-crates/nlink/src/netlink/connection.rs::stream_classes
-crates/nlink/src/netlink/connection.rs::stream_filters
 crates/nlink/src/netlink/connection.rs::stream_neighbors
 crates/nlink/src/netlink/connection.rs::stream_qdiscs
 crates/nlink/src/netlink/connection.rs::stream_routes
@@ -296,8 +278,6 @@ crates/nlink/src/netlink/mdb.rs::get_mdb
 crates/nlink/src/netlink/mdb.rs::get_mdb_by_index
 crates/nlink/src/netlink/mpls.rs::get_mpls_routes
 crates/nlink/src/netlink/mpls.rs::replace_mpls_route
-crates/nlink/src/netlink/namespace/mod.rs::connection_for_path_async
-crates/nlink/src/netlink/namespace/mod.rs::connection_for_pid_async
 crates/nlink/src/netlink/neigh.rs::add_neighbor_v4_by_index
 crates/nlink/src/netlink/neigh.rs::add_neighbor_v6_by_index
 crates/nlink/src/netlink/neigh.rs::add_proxy_arp
@@ -332,7 +312,6 @@ crates/nlink/src/netlink/nftables/connection.rs::flush_ruleset
 crates/nlink/src/netlink/nftables/connection.rs::list_objects
 crates/nlink/src/netlink/nftables/connection.rs::stream_rules
 crates/nlink/src/netlink/pool/inner.rs::build_async
-crates/nlink/src/netlink/pool/inner.rs::for_namespace
 crates/nlink/src/netlink/route_resync.rs::rtnetlink_snapshot
 crates/nlink/src/netlink/sockdiag.rs::destroy_matching
 crates/nlink/src/netlink/sockdiag.rs::destroy_tcp_socket

@@ -180,26 +180,6 @@ impl_parse_params! {
     crate::netlink::action::VlanAction,
 }
 
-// Retired by the kernel in Linux 6.8 (#347). Deprecated, still dispatchable
-// for callers on older kernels — the sealed trait keeps the contract
-// type-checked until the types go.
-#[allow(deprecated)]
-impl sealed::Sealed for crate::netlink::tc::AtmConfig {}
-#[allow(deprecated)]
-impl ParseParams for crate::netlink::tc::AtmConfig {
-    fn parse_params(params: &[&str]) -> Result<Self> {
-        <crate::netlink::tc::AtmConfig>::parse_params(params)
-    }
-}
-#[allow(deprecated)]
-impl sealed::Sealed for crate::netlink::tc::DsmarkConfig {}
-#[allow(deprecated)]
-impl ParseParams for crate::netlink::tc::DsmarkConfig {
-    fn parse_params(params: &[&str]) -> Result<Self> {
-        <crate::netlink::tc::DsmarkConfig>::parse_params(params)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

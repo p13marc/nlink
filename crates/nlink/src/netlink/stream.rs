@@ -615,8 +615,8 @@ impl<P: EventSource> Connection<P> {
     /// **Namespaces (#504).** A socket keeps its network namespace alive,
     /// so a stream would keep a deleted namespace, with its interfaces,
     /// alive and silent for as long as it ran. A stream on a connection
-    /// opened through a namespace *path* — [`namespace::connection_for`],
-    /// [`Connection::new_in_namespace_path`], `LabNamespace::connection` —
+    /// opened through a namespace name or *path* — [`Connection::new_in`]
+    /// with either, `LabNamespace::connection` —
     /// checks once a second that the path still names its namespace. Once
     /// the namespace is deleted it yields
     /// [`ErrorDetail::NamespaceDeleted`](crate::ErrorDetail::NamespaceDeleted) and ends;
@@ -624,8 +624,6 @@ impl<P: EventSource> Connection<P> {
     /// The resync wrappers pass that on and end too. A connection opened
     /// from a file descriptor or a `/proc/<pid>/ns/net` path is not
     /// watched.
-    ///
-    /// [`namespace::connection_for`]: crate::netlink::namespace::connection_for
     ///
     /// # Example
     ///

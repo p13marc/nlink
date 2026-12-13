@@ -205,8 +205,8 @@ pub type ConnectionFuture<P> =
 /// ```
 ///
 /// Namespace-aware code substitutes
-/// [`namespace::connection_for`](crate::netlink::namespace::connection_for)
-/// (or `_async` for GENL families) inside the closure.
+/// [`Connection::new_in`](crate::Connection::new_in) (or `new_in_async`
+/// for GENL families) inside the closure.
 pub type ConnectionFactory<P> =
     Arc<dyn Fn() -> ConnectionFuture<P> + Send + Sync + 'static>;
 

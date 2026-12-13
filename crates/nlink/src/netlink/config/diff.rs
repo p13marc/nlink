@@ -128,10 +128,6 @@ pub struct PlanOptions {
     pub preserve_undeclared_tc: bool,
 }
 
-/// The name [`PlanOptions`] had before 0.32.
-#[deprecated(since = "0.32.0", note = "renamed `PlanOptions`, beside `ExecOptions` (#519)")]
-pub type DiffOptions = PlanOptions;
-
 impl PlanOptions {
     /// Enable/disable purge (full-reconcile removals). See
     /// [`Self::purge`] for the safety scope.
@@ -643,17 +639,8 @@ impl ConfigDiff {
             + self.tc.iter().map(|t| t.len()).sum::<usize>()
     }
 
-    /// Get a human-readable summary of the changes.
-    ///
-    /// Equivalent to `format!("{self}")` — Plan 183 (0.18) made
-    /// the [`std::fmt::Display`] impl share the same renderer.
-    /// Prefer the `Display` form (`diff.to_string()` /
-    /// `format!("{diff}")`) for new code.
-    #[deprecated(
-        since = "0.19.0",
-        note = "use `Display` via `format!(\"{}\")` or `diff.to_string()` instead — Plan 188 §2.6"
-    )]
-    pub fn summary(&self) -> String {
+    /// The human-readable summary `Display` writes, one line per change.
+    fn render(&self) -> String {
         let mut lines = Vec::new();
 
         // Links
@@ -865,16 +852,12 @@ pub(crate) fn fdb_line(e: &DeclaredFdb, replaced: &[(DeclaredFdb, DeclaredFdb)])
     }
 }
 
-/// `Display` shares the renderer with the deprecated
-/// `ConfigDiff::summary` so callers can `println!("{diff}")`
-/// directly. Plan 183 (0.18) added this; Plan 188 §2.6 (0.19)
-/// deprecated `summary()` in favor of this form. The
-/// `#[allow(deprecated)]` is for the internal delegation —
-/// users are not on the deprecated path.
+/// A human-readable summary of the changes, one line per change, so
+/// callers can `println!("{diff}")` directly (Plan 183, 0.18). It
+/// replaced `ConfigDiff::summary`, removed in 0.34 (#1015).
 impl std::fmt::Display for ConfigDiff {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[allow(deprecated)]
-        f.write_str(&self.summary())
+        f.write_str(&self.render())
     }
 }
 
@@ -4200,22 +4183,17 @@ mod tests {
     // ---- Plan 183 — Display for NetworkDiff ----
 
     #[test]
-    fn display_matches_summary() {
-        let diff = ConfigDiff::default();
-        // Plan 188 §2.6 — `summary()` is deprecated; this test
-        // pins the equivalence guarantee for the deprecation
-        // window (removed in 0.20). Plan 205 (0.19) removed the
-        // `links_to_remove` collection along with the purge knob,
-        // so the second assertion now exercises the
-        // `links_to_modify` collection instead.
-        #[allow(deprecated)]
-        {
-            assert_eq!(format!("{diff}"), diff.summary());
-            let mut d = ConfigDiff::default();
-            d.links_to_modify
-                .push(("eth0".to_string(), LinkChanges::default()));
-            assert_eq!(format!("{d}"), d.summary());
-        }
+    fn display_renders_one_line_per_change() {
+        assert_eq!(ConfigDiff::default().to_string(), "No changes needed");
+        let mut d = ConfigDiff::default();
+        d.links_to_modify.push((
+            "eth0".to_string(),
+            LinkChanges {
+                set_mtu: Some(1400),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(d.to_string(), "~ link eth0 (mtu=1400)");
     }
 
     // ---- Plan 205 (re-wired) — purge diff accounting + options ----

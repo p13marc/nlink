@@ -189,7 +189,7 @@ loop {
   kernel also sends `RTM_NEW*` for state changes (e.g., link going
   up is an `RTM_NEWLINK` with the `IFF_UP` bit set, not `RTM_DELLINK`).
   Consumers that care about transitions should track state themselves.
-- Namespaces live in the file descriptor — `namespace::connection_for`
+- Namespaces live in the file descriptor — `Connection::new_in`
   opens an FD that stays valid across the connection's lifetime. When
   you remove the connection from the `StreamMap`, the FD closes
   automatically.

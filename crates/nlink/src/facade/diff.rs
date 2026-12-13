@@ -7,8 +7,8 @@
 //! and `_in(ns)`, for any other. `ns` is anything
 //! [`Into<NetnsTarget>`](crate::netlink::namespace::NetnsTarget): an
 //! `ip netns` name, an open `Netns`, a `NetnsRef`, a path, a
-//! namespace fd (#169, #532). The `_in_namespace(&str)` forms are
-//! deprecated.
+//! namespace fd (#169, #532). The `_in_namespace(&str)` forms were
+//! removed in 0.34.0 (#1015).
 
 use crate::netlink::config::{ConfigDiff, PlanOptions, NetworkConfig};
 use crate::netlink::genl::wireguard::{WireguardConfig, WireguardConfigDiff};
@@ -26,13 +26,6 @@ use crate::{Connection, Result};
 #[nlink_macros::send_futures]
 pub async fn network(cfg: &NetworkConfig) -> Result<ConfigDiff> {
     network_in(NetnsRef::Default, cfg).await
-}
-
-/// Diff a network config against a named namespace.
-#[deprecated(since = "0.32.0", note = "use `network_in(ns, …)`, which takes a name (#532)")]
-#[nlink_macros::send_futures]
-pub async fn network_in_namespace(ns: &str, cfg: &NetworkConfig) -> Result<ConfigDiff> {
-    network_in(ns, cfg).await
 }
 
 /// Diff a network config against any namespace specification
@@ -67,13 +60,6 @@ pub async fn nftables(cfg: &NftablesConfig) -> Result<NftablesDiff> {
     nftables_in(NetnsRef::Default, cfg).await
 }
 
-/// Diff an nftables config against a named namespace.
-#[deprecated(since = "0.32.0", note = "use `nftables_in(ns, …)`, which takes a name (#532)")]
-#[nlink_macros::send_futures]
-pub async fn nftables_in_namespace(ns: &str, cfg: &NftablesConfig) -> Result<NftablesDiff> {
-    nftables_in(ns, cfg).await
-}
-
 /// Diff an nftables config against any namespace specification
 /// (named, path, or PID — container support, #169).
 #[nlink_macros::send_futures]
@@ -92,16 +78,6 @@ pub async fn nftables_in<'a>(ns: impl Into<NetnsTarget<'a>>, cfg: &NftablesConfi
 #[nlink_macros::send_futures]
 pub async fn wireguard(cfg: &WireguardConfig) -> Result<WireguardConfigDiff> {
     wireguard_in(NetnsRef::Default, cfg).await
-}
-
-/// Diff a WireGuard config against a named namespace.
-#[deprecated(since = "0.32.0", note = "use `wireguard_in(ns, …)`, which takes a name (#532)")]
-#[nlink_macros::send_futures]
-pub async fn wireguard_in_namespace(
-    ns: &str,
-    cfg: &WireguardConfig,
-) -> Result<WireguardConfigDiff> {
-    wireguard_in(ns, cfg).await
 }
 
 /// Diff a WireGuard config against any namespace specification

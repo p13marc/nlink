@@ -49,7 +49,7 @@ let conn: Connection<Route> = Connection::new_in(std::path::Path::new("/proc/123
 // Generic connections work too (e.g., for WireGuard in a namespace)
 let genl: Connection<Generic> = Connection::new_in("myns")?;
 
-// GENL protocols need async family resolution — use connection_for_async:
+// GENL protocols need async family resolution — use new_in_async:
 use nlink::netlink::Wireguard;
 let wg: Connection<Wireguard> = Connection::new_in_async("myns").await?;
 // Also works with: Macsec, Mptcp, Ethtool, Nl80211, Devlink

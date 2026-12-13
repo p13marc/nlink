@@ -477,9 +477,10 @@ pub struct DeclaredChain {
     pub(crate) exclusive: bool,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub(crate) comment: Option<String>,
-    /// Why the deprecated setters describe no chain (a policy without a
-    /// hook, a nat chain on forward), which
-    /// [`validate`](NftablesConfig::validate) reports.
+    /// Why the chain's parts describe no chain (a policy without a hook, a
+    /// nat chain on forward), which [`validate`](NftablesConfig::validate)
+    /// reports. Only the chain setters 0.34 removed could write such parts
+    /// (#1015); [`base`](DeclaredChainBuilder::base) cannot.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) invalid: Option<String>,
 }
@@ -586,8 +587,7 @@ impl DeclaredChainBuilder {
 
     /// Make this a base chain (#708). Without it the chain is a regular
     /// one. A changed hook, type, priority or device set recreates the
-    /// chain; a changed policy is applied in place. A deprecated setter
-    /// called after it changes that part of what it set.
+    /// chain; a changed policy is applied in place.
     ///
     /// ```
     /// use nlink::netlink::nftables::config::NftablesConfig;
@@ -609,51 +609,6 @@ impl DeclaredChainBuilder {
         self.chain_type = Some(base.chain_type());
         self.policy = base.default_policy();
         self.devices = base.devices().to_vec();
-        self
-    }
-
-    /// Set the hook (makes this a base chain).
-    #[deprecated(
-        since = "0.33.0",
-        note = "use `base(BaseChain::filter(..))`, `nat` or `route`"
-    )]
-    pub fn hook(mut self, hook: Hook) -> Self {
-        self.hook = Some(hook);
-        self
-    }
-
-    /// Set the chain priority.
-    #[deprecated(since = "0.33.0", note = "a `BaseChain` takes its priority")]
-    pub fn priority(mut self, p: Priority) -> Self {
-        self.priority = Some(p);
-        self
-    }
-
-    /// Set the default policy for the chain (`Accept` or `Drop`).
-    #[deprecated(since = "0.33.0", note = "use `BaseChain::policy`")]
-    pub fn policy(mut self, p: Policy) -> Self {
-        self.policy = Some(p);
-        self
-    }
-
-    /// Set the chain type.
-    #[deprecated(
-        since = "0.33.0",
-        note = "use `base(BaseChain::filter(..))`, `BaseChain::nat` or `BaseChain::route`"
-    )]
-    pub fn chain_type(mut self, ct: ChainType) -> Self {
-        self.chain_type = Some(ct);
-        self
-    }
-
-    /// Bind a base chain to an interface; call it again for several
-    /// (#703).
-    #[deprecated(
-        since = "0.33.0",
-        note = "use `FilterHook::ingress(..)` or `FilterHook::egress(..)`"
-    )]
-    pub fn device(mut self, dev: impl Into<String>) -> Self {
-        self.devices.push(dev.into());
         self
     }
 

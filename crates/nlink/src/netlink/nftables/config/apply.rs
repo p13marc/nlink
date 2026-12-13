@@ -623,28 +623,3 @@ mod generation_tests {
         assert_eq!(next_generation(u32::MAX), 1);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::netlink::nftables::config::NftablesConfig;
-
-    /// #907 review: a chain the deprecated setters describe wrongly is an
-    /// error here too, not a regular chain, even in a diff that did not
-    /// come from `validate()`.
-    #[test]
-    #[allow(deprecated)]
-    fn a_chain_that_is_no_chain_is_not_built() {
-        use crate::netlink::nftables::{ChainType, Hook};
-        let cfg = NftablesConfig::new().table("t", Family::Ip, |t| {
-            t.chain("c", |c| c.hook(Hook::Forward).chain_type(ChainType::Nat))
-        });
-        let chain = &cfg.tables()[0].chains()[0];
-        let err = build_chain("t", Family::Ip, chain).expect_err("nat on forward");
-        assert!(
-            err.to_string()
-                .contains("t/c: a nat chain has no forward hook"),
-            "{err}"
-        );
-    }
-}

@@ -261,7 +261,7 @@ pub use netlink::{
     ValidationErrorInfo,
 };
 // Default named-netns directory (`/var/run/netns`) — where
-// `NamespaceSpec::Named` / `namespace::connection_for` resolve names
+// `NamespaceSpec::Named` / `Connection::new_in(name)` resolve names
 // (#169).
 pub use netlink::namespace::NETNS_RUN_DIR;
 // Plan 187 §2.2 — chain-walk iterator + convenience over the

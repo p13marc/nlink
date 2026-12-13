@@ -167,7 +167,7 @@ impl NamespaceWatcher {
     ///
     /// `ip netns add`, and nlink's own `create`, make the marker first and
     /// mount the namespace on it after, and a mount raises no inotify event.
-    /// `Created` used to fire on the marker, so a `connection_for(name)` in
+    /// `Created` used to fire on the marker, so a `Connection::new_in(name)` in
     /// response raced into `NamespaceNotFound` (#510). Gives up after two
     /// seconds — a marker that never gets a namespace is not one.
     async fn mounted(name: &str) -> bool {

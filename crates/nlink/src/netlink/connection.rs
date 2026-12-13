@@ -1,6 +1,6 @@
 //! High-level netlink connection with request/response handling.
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 use tracing::{instrument, warn};
 
@@ -462,95 +462,6 @@ where
         tracing::Span::current().record("netns", tracing::field::display(&ns));
         ns.connection()
     }
-
-    /// [`new_in_namespace`](Self::new_in_namespace), which takes `AsFd`
-    /// itself now (#532).
-    #[deprecated(since = "0.32.0", note = "use `Connection::new_in(fd.as_fd())` (#532)")]
-    pub fn new_in_namespace_fd(ns_fd: impl std::os::fd::AsFd) -> Result<Self> {
-        Self::new_in(ns_fd.as_fd())
-    }
-
-    /// Create a connection that operates in a specific network namespace.
-    ///
-    /// The namespace is specified by an open file descriptor to a namespace file
-    /// (e.g., `/proc/<pid>/ns/net` or `/var/run/netns/<name>`): a `File`, a
-    /// [`NamespaceFd`](super::namespace::NamespaceFd), a
-    /// [`Netns`](super::namespace::Netns), anything `AsFd`. It only has to
-    /// stay open for the call.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// use std::fs::File;
-    /// use nlink::netlink::{Connection, Route};
-    ///
-    /// let ns_file = File::open("/var/run/netns/myns")?;
-    /// let conn = Connection::<Route>::new_in_namespace(&ns_file)?;
-    ///
-    /// // All operations now occur in the "myns" namespace
-    /// let links = conn.get_links().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[deprecated(since = "0.32.0", note = "use `Connection::new_in(fd.as_fd())` (#532)")]
-    #[instrument(level = "info", skip_all, fields(protocol = std::any::type_name::<P>(), ns_fd))]
-    pub fn new_in_namespace(ns_fd: impl std::os::fd::AsFd) -> Result<Self> {
-        let ns_fd = ns_fd.as_fd();
-        tracing::Span::current().record("ns_fd", std::os::fd::AsRawFd::as_raw_fd(&ns_fd));
-        let socket = NetlinkSocket::new_in_namespace(P::PROTOCOL, ns_fd)?;
-        let dispatcher = Dispatcher::new();
-        socket.install_dispatcher(dispatcher.clone());
-        let socket = std::sync::Arc::new(socket);
-        Ok(Self {
-            socket,
-            dispatcher_mode: false,
-            state: P::default(),
-            timeout: Some(DEFAULT_OPERATION_TIMEOUT),
-            request_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            event_claim: Default::default(),
-            dumps: DumpState::default(),
-            dispatcher,
-        })
-    }
-
-    /// Create a connection that operates in a network namespace specified by path.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// use nlink::netlink::{Connection, Route};
-    ///
-    /// // For a named namespace (created via `ip netns add myns`)
-    /// let conn = Connection::<Route>::new_in(std::path::Path::new("/var/run/netns/myns"))?;
-    ///
-    /// // For a container's namespace
-    /// let conn = Connection::<Route>::new_in(std::path::Path::new("/proc/1234/ns/net"))?;
-    ///
-    /// // Query interfaces in that namespace
-    /// let links = conn.get_links().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[deprecated(since = "0.32.0", note = "use `Connection::new_in(path)` (#532)")]
-    #[instrument(level = "info", skip_all, fields(protocol = std::any::type_name::<P>(), ns_path = %ns_path.as_ref().display()))]
-    pub fn new_in_namespace_path<T: AsRef<Path>>(ns_path: T) -> Result<Self> {
-        let socket = NetlinkSocket::new_in_namespace_path(P::PROTOCOL, ns_path)?;
-        let dispatcher = Dispatcher::new();
-        socket.install_dispatcher(dispatcher.clone());
-        let socket = std::sync::Arc::new(socket);
-        Ok(Self {
-            socket,
-            dispatcher_mode: false,
-            state: P::default(),
-            timeout: Some(DEFAULT_OPERATION_TIMEOUT),
-            request_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            event_claim: Default::default(),
-            dumps: DumpState::default(),
-            dispatcher,
-        })
-    }
 }
 
 // ============================================================================
@@ -836,12 +747,6 @@ impl<P: ProtocolState> Connection<P> {
     /// [`no_timeout`](Self::no_timeout). On a dump it is the per-frame
     /// deadline (#272).
     pub fn operation_timeout(&self) -> Option<Duration> {
-        self.timeout
-    }
-
-    /// The operation timeout.
-    #[deprecated(since = "0.32.0", note = "renamed to `operation_timeout` (#532)")]
-    pub fn get_timeout(&self) -> Option<Duration> {
         self.timeout
     }
 
@@ -1990,35 +1895,6 @@ impl RtnetlinkGroup {
 
 #[nlink_macros::send_futures]
 impl Connection<Route> {
-    /// Create a connection for the specified namespace.
-    ///
-    /// This is a convenience method that creates a Route protocol connection
-    /// for any namespace specification.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// use nlink::netlink::{Connection, Route};
-    /// use nlink::netlink::namespace::NamespaceSpec;
-    ///
-    /// // For a named namespace
-    /// let conn = Connection::<Route>::for_namespace(NamespaceSpec::Named("myns"))?;
-    ///
-    /// // For a container by PID
-    /// let conn = Connection::<Route>::for_namespace(NamespaceSpec::Pid(1234))?;
-    ///
-    /// // For the default namespace
-    /// let conn = Connection::<Route>::for_namespace(NamespaceSpec::Default)?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[deprecated(since = "0.32.0", note = "use `Connection::new_in(spec)` (#532)")]
-    #[instrument(level = "info", skip_all, fields(protocol = "Route"))]
-    pub fn for_namespace(spec: super::namespace::NamespaceSpec<'_>) -> Result<Self> {
-        Self::new_in(spec)
-    }
-
     /// Subscribe to multicast groups for event notifications.
     ///
     /// # Example
@@ -2982,62 +2858,6 @@ impl Connection<Route> {
         self.parse_response(&response)
     }
 
-    /// The route the kernel would use for `destination`: a FIB lookup,
-    /// [`lookup_route`](Self::lookup_route) for one family.
-    ///
-    /// It was documented as "a specific route by destination and prefix
-    /// length", and it never was one (#510): `RTM_GETROUTE` without a dump
-    /// is a lookup of the address. `prefix_len` was sent as the request's
-    /// `dst_len`, which the kernel ignores — or, with strict checking,
-    /// refuses unless it is 32. It is ignored now. `None` when the
-    /// kernel reports no such route (`ENOENT`); an unreachable destination
-    /// is the error [`lookup_route`](Self::lookup_route) describes.
-    #[deprecated(
-        since = "0.31.0",
-        note = "a FIB lookup of the address, not an exact-prefix get; use `lookup_route`"
-    )]
-    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_route_v4"))]
-    pub async fn get_route_v4(
-        &self,
-        destination: std::net::Ipv4Addr,
-        prefix_len: u8,
-    ) -> Result<Option<RouteMessage>> {
-        let _ = prefix_len;
-        match self.lookup_route(destination.into()).await {
-            Ok(route) => Ok(Some(route)),
-            Err(e) if e.is_not_found() => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// The route the kernel would use for `destination`: a FIB lookup,
-    /// [`lookup_route`](Self::lookup_route) for one family.
-    ///
-    /// It was documented as "a specific route by destination and prefix
-    /// length", and it never was one (#510): `RTM_GETROUTE` without a dump
-    /// is a lookup of the address. `prefix_len` was sent as the request's
-    /// `dst_len`, which the kernel ignores — or, with strict checking,
-    /// refuses unless it is 128. It is ignored now. `None` when the
-    /// kernel reports no such route (`ENOENT`); an unreachable destination
-    /// is the error [`lookup_route`](Self::lookup_route) describes.
-    #[deprecated(
-        since = "0.31.0",
-        note = "a FIB lookup of the address, not an exact-prefix get; use `lookup_route`"
-    )]
-    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_route_v6"))]
-    pub async fn get_route_v6(
-        &self,
-        destination: std::net::Ipv6Addr,
-        prefix_len: u8,
-    ) -> Result<Option<RouteMessage>> {
-        let _ = prefix_len;
-        match self.lookup_route(destination.into()).await {
-            Ok(route) => Ok(Some(route)),
-            Err(e) if e.is_not_found() => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
     /// Get all neighbor entries.
     ///
     /// # Example
@@ -3539,21 +3359,6 @@ impl Connection<Route> {
         self.dump_stream::<TcMessage>(NlMsgType::RTM_GETQDISC).await
     }
 
-    /// Was: stream a TC class dump. The kernel's class dump answers for one
-    /// interface (`tc_dump_tclass` looks up `tcm_ifindex`), and this sent
-    /// none, so the stream always ended empty (#778).
-    #[deprecated(
-        since = "0.32.0",
-        note = "always empty: a class dump is per interface; use `stream_classes_by_index` (#778)"
-    )]
-    #[instrument(level = "debug", skip_all, fields(method = "stream_classes"))]
-    pub async fn stream_classes(
-        &self,
-    ) -> Result<crate::netlink::dump_stream::DumpStream<'_, Route, TcMessage>> {
-        self.dump_stream::<TcMessage>(NlMsgType::RTM_GETTCLASS)
-            .await
-    }
-
     /// Stream one interface's TC classes frame by frame (#778): what
     /// [`get_classes_by_index`](Self::get_classes_by_index) returns, without
     /// buffering the dump. See [`Self::stream_qdiscs`].
@@ -3564,21 +3369,6 @@ impl Connection<Route> {
     ) -> Result<crate::netlink::dump_stream::DumpStream<'_, Route, TcMessage>> {
         let header = crate::netlink::types::tc::TcMsg::new().with_ifindex(ifindex as i32);
         self.dump_stream_with_body::<TcMessage>(NlMsgType::RTM_GETTCLASS, header.as_bytes())
-            .await
-    }
-
-    /// Was: stream a TC filter dump. The kernel's filter dump answers for
-    /// one interface and one parent (`tc_dump_tfilter`), and this sent
-    /// neither, so the stream always ended empty (#778).
-    #[deprecated(
-        since = "0.32.0",
-        note = "always empty: a filter dump is per interface and parent; use `stream_filters_by_index` (#778)"
-    )]
-    #[instrument(level = "debug", skip_all, fields(method = "stream_filters"))]
-    pub async fn stream_filters(
-        &self,
-    ) -> Result<crate::netlink::dump_stream::DumpStream<'_, Route, TcMessage>> {
-        self.dump_stream::<TcMessage>(NlMsgType::RTM_GETTFILTER)
             .await
     }
 

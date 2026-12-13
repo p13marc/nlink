@@ -18,9 +18,6 @@ use nlink::{
     },
     output::{OutputFormat, OutputOptions, print_all},
 };
-// Retired by the kernel in Linux 6.8 (#347); still dispatchable for older kernels.
-#[allow(deprecated)]
-use nlink::netlink::tc::{AtmConfig, DsmarkConfig};
 
 #[derive(Args)]
 pub struct QdiscCmd {
@@ -352,9 +349,6 @@ async fn dispatch_qdisc(
         "sfb" => dispatch!(SfbConfig),
         "multiq" => dispatch!(MultiqConfig),
         "hhf" => dispatch!(HhfConfig),
-        // Retired by the kernel in 6.8 (#347); still offered for older kernels.
-        #[allow(deprecated)]
-        "dsmark" => dispatch!(DsmarkConfig),
         "choke" => dispatch!(ChokeConfig),
         "pfifo_fast" => dispatch!(PfifoFastConfig),
         // tc's two gred lines: the setup, and one virtual queue's
@@ -368,10 +362,8 @@ async fn dispatch_qdisc(
             dispatch!(GredVqConfig)
         }
         "gred" => dispatch!(GredConfig),
-        #[allow(deprecated)]
-        "atm" => dispatch!(AtmConfig),
         other => Err(Error::invalid_message(format!(
-            "tc qdisc: unknown kind `{other}` (recognised: htb, netem, cake, tbf, sfq, prio, fq_codel, fq, codel, fq_pie, pfifo, pfifo_head_drop, bfifo, red, pie, hfsc, drr, qfq, ingress, clsact, plug, mqprio, mq, ets, etf, taprio, cbs, skbprio, sfb, multiq, hhf, dsmark, choke, pfifo_fast, gred, atm)"
+            "tc qdisc: unknown kind `{other}` (recognised: htb, netem, cake, tbf, sfq, prio, fq_codel, fq, codel, fq_pie, pfifo, pfifo_head_drop, bfifo, red, pie, hfsc, drr, qfq, ingress, clsact, plug, mqprio, mq, ets, etf, taprio, cbs, skbprio, sfb, multiq, hhf, choke, pfifo_fast, gred)"
         ))),
     }
 }

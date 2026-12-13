@@ -714,36 +714,6 @@ impl MirredAction {
         Self::new_with_ifindex(mirred::TCA_INGRESS_MIRROR, ifindex)
     }
 
-    /// An egress redirect.
-    #[deprecated(
-        since = "0.32.0",
-        note = "use `redirect_to_egress`: the name says the direction (#515)"
-    )]
-    pub fn redirect_by_index(ifindex: u32) -> Self {
-        Self::redirect_to_egress(ifindex)
-    }
-
-    /// An egress mirror.
-    #[deprecated(since = "0.32.0", note = "use `mirror_to_egress` (#515)")]
-    pub fn mirror_by_index(ifindex: u32) -> Self {
-        Self::mirror_to_egress(ifindex)
-    }
-
-    /// An ingress redirect.
-    #[deprecated(
-        since = "0.32.0",
-        note = "use `redirect_to_ingress`, and for an IFB `redirect_to_egress` (#515, #458)"
-    )]
-    pub fn ingress_redirect_by_index(ifindex: u32) -> Self {
-        Self::redirect_to_ingress(ifindex)
-    }
-
-    /// An ingress mirror.
-    #[deprecated(since = "0.32.0", note = "use `mirror_to_ingress` (#515)")]
-    pub fn ingress_mirror_by_index(ifindex: u32) -> Self {
-        Self::mirror_to_ingress(ifindex)
-    }
-
     /// Set the action result after mirred.
     pub fn action(mut self, action: i32) -> Self {
         self.action = action;
