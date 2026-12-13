@@ -81,14 +81,65 @@ up_to_date() {
     git merge-base --is-ancestor "origin/$BASE" HEAD
 }
 
+# How many jobs a pull request runs: those of every workflow a pull_request
+# triggers. Empty when the workflows cannot be read (no PyYAML, say), and
+# then the fallback below is off.
+pr_jobs() {
+    python3 - <<'EOF' 2>/dev/null || true
+import glob, yaml
+n = 0
+for path in glob.glob(".forgejo/workflows/*.y*ml"):
+    with open(path) as f:
+        doc = yaml.safe_load(f) or {}
+    # YAML 1.1 reads a bare `on` key as the boolean true.
+    on = doc.get("on", doc.get(True)) or {}
+    events = on if isinstance(on, (list, dict)) else [on]
+    if "pull_request" in events or "pull_request_target" in events:
+        n += len(doc.get("jobs") or {})
+print(n)
+EOF
+}
+
+# The jobs of commit $1 as `fj actions tasks` lists them: "<state> <job>",
+# the newest task of each job of each run (a rerun lists a newer one).
+head_tasks() {
+    local sha=${1:0:10} page
+    for page in 1 2 3 4 5; do
+        fj actions tasks -p "$page" 2>/dev/null | clean || true
+    done | awk -v sha="($sha)" '$2 == sha && !seen[$1 FS $4]++ { print $3, $4 }'
+}
+
+# CI on commit $1 from its tasks, for when `fj pr status` cannot be read:
+# 0 green, 1 red, 2 not known yet. Known only once every job the
+# workflows declare has a task and every task has finished.
+ci_from_tasks() {
+    local want tasks
+    want=$(pr_jobs)
+    [[ "$want" =~ ^[1-9][0-9]*$ ]] || return 2
+    tasks=$(head_tasks "$1")
+    (( $(grep -c . <<<"$tasks") >= want )) || return 2
+    grep -qvE '^(success|skipped|failure|cancelled) ' <<<"$tasks" && return 2
+    echo "$tasks" | sort -k2 | sed 's/^/  (task) /'
+    grep -qvE '^(success|skipped) ' <<<"$tasks" && return 1
+    return 0
+}
+
 wait_for_ci() {
-    # `fj pr status` cannot parse a job that is still queued ("unknown
-    # variant"); that is not a failure, so ask again.
+    # `fj pr status` cannot parse a check with an empty state ("unknown
+    # variant"): one still queued, and for some twenty minutes after a run
+    # has finished as well. That is not a failure. Ask again, and read the
+    # head's jobs from `fj actions tasks` meanwhile.
     # A head pushed a moment ago has no jobs yet; that is not green either.
-    local out tries=0
+    local out tries=0 rc
     while :; do
         out=$(fj pr status "$REPO#$PR" --wait 2>&1 | clean) || true
         if grep -q 'unknown variant' <<<"$out" || ! grep -qE '^- ' <<<"$out"; then
+            rc=0
+            ci_from_tasks "$1" || rc=$?
+            if (( rc != 2 )); then
+                echo "land-pr: fj pr status cannot be read; the head's jobs, from fj actions tasks:"
+                return "$rc"
+            fi
             tries=$((tries + 1))
             if (( tries > 40 )); then
                 echo "$out" | tail -n 5
@@ -132,7 +183,7 @@ while :; do
     head=$(git rev-parse HEAD)
 
     say "waiting for CI on ${head:0:10}"
-    if ! wait_for_ci; then
+    if ! wait_for_ci "$head"; then
         echo "land-pr: CI is not green. If review-bot's triage says infra, tell the owner; do not merge." >&2
         echo "  the triage:  fj pr view '$REPO#$PR' comments" >&2
         echo "  the review:  fj pr review '$REPO#$PR' list --all   (fix its findings in the same push)" >&2
