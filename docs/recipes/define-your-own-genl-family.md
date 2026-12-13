@@ -153,20 +153,63 @@ change that flows through.
 the macro emits/parses. Accepts a literal (`#[genl_attr(1u16)]`)
 or a typed-enum variant (`#[genl_attr(TaskstatsCmdAttr::Pid)]`).
 
-Supported field types as of 0.16:
+Supported field types:
 
-- `u8` / `u16` / `u32` / `u64`
+- `u8` / `u16` / `u32` / `u64`, `i32` / `i64`
 - `String`
 - `Vec<u8>`
 - `Option<T>` for any of the above — omitted on `None`,
   present-when-`Some` on emit; `Some(parsed)` if the kernel
   returns it on parse.
 
-Unsupported types (`i32`, nested attribute groups via
-`#[derive(NetlinkAttrs)]`, `IpAddr`, `bool`) produce a
-compile-time error pointing at the offending field. Nested
-groups via `#[derive(NetlinkAttrs)]` are tracked as a Plan 154
-follow-up.
+A hint after the attribute says what else a field is:
+
+| Hint | Field | Meaning |
+|---|---|---|
+| `repr = "u32"` | `Option<E>`, `Vec<E>` | a `#[derive(GenlEnum)]` value, or one attribute per element |
+| `bitflags = "u32"` | a bitflags type | written as `.bits()`, read with `from_bits_retain` |
+| `nested` | `Option<T>`, `Vec<T>` | a `#[derive(NetlinkAttrs)]` group in a nest, or one nest per element |
+| `sint` | `i32`, `i64` | the kernel's variable-length signed integer |
+| `be` | `u16`, `u32`, `u64`, or a `repr` / `bitflags` field of 16 or 32 bits | network byte order (0.34) |
+| `required` | any field that is not an `Option` or a `Vec` of elements | an absent attribute is an error (0.34) |
+
+Other types (`IpAddr`, `bool`) produce a compile-time error
+pointing at the offending field.
+
+#### Byte order and required attributes
+
+Netlink attributes are native-endian unless the kernel says otherwise,
+and most of netfilter and several tunnel families do: ports, keys and
+marks in network byte order. `be` declares one. `required` turns "the
+kernel did not send it" from a default value into an error that names
+the struct and the field; such a field needs no default, so an enum or
+a nested group can be declared bare, without `Option`.
+
+```rust
+use nlink::macros::{GenlMessage, NetlinkAttrs};
+
+#[derive(NetlinkAttrs, Debug)]
+pub struct Endpoint {
+    #[genl_attr(1u16, be)]
+    pub port: u16,
+}
+
+#[derive(GenlMessage, Debug)]
+#[genl_message(cmd = 1u8)]
+pub struct TunnelReply {
+    #[genl_attr(1u16, required)]
+    pub ifindex: u32,
+    #[genl_attr(2u16, be)]
+    pub key: u32,
+    #[genl_attr(3u16, nested, required)]
+    pub endpoint: Endpoint,
+}
+
+// A reply with no attributes at all: `key` would read as 0, but
+// `ifindex` is required.
+let err = TunnelReply::from_bytes(&[]).unwrap_err();
+assert!(err.to_string().contains("the required attribute `ifindex` is missing"));
+```
 
 ### 4. Reply body
 
@@ -184,12 +227,13 @@ pub struct TaskstatsReply {
 }
 ```
 
-Reply structs need `Default`. The macro-emitted `from_bytes`
-starts with `Self::default()` and overwrites fields for
-attributes it recognizes — missing attributes leave the field
-at its `Default` value. This means schema drift in the kernel
-doesn't fail-closed: missing fields read as defaults, never as
-parse errors. That matches every other nlink parser's behavior.
+The macro-emitted `from_bytes` starts every field at its default
+(zero, empty, `None`) and overwrites those whose attributes it
+recognizes — a missing attribute leaves the field at that value.
+This means schema drift in the kernel doesn't fail-closed: missing
+fields read as defaults, never as parse errors, unless the field is
+marked `required` (above). That matches every other nlink parser's
+behavior.
 
 ### 5. Drive it
 

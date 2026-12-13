@@ -222,6 +222,17 @@ pub fn derive_genl_enum(input: TokenStream) -> TokenStream {
 /// Unsupported types (`IpAddr`, `bool`) produce a compile-time error
 /// that points at the field.
 ///
+/// # Byte order and required attributes (0.34)
+///
+/// - `#[genl_attr(EXPR, be)]` — the attribute is in network byte order.
+///   For `u16` / `u32` / `u64` (and an `Option` of one), and for a
+///   `repr` / `bitflags` field of 16 or 32 bits.
+/// - `#[genl_attr(EXPR, required)]` — `from_bytes` returns an error that
+///   names the struct and the field when the attribute is absent. The
+///   field needs no default, so a `GenlEnum` (`repr`) or a nested group
+///   (`nested`) can be declared bare, without `Option`. Not for an
+///   `Option` or a repeated (`Vec`) field.
+///
 /// # `from_bytes` semantics
 ///
 /// Missing attributes produce default values (zero for ints,

@@ -1,0 +1,5 @@
+error: #[genl_attr(..., required)] is for a field that must be present: declare it without `Option`, or drop `required`. A repeated (`Vec`) field cannot be required
+ --> tests/ui/fail/10_genl_attr_required_option.rs:7:13
+  |
+7 |     pub id: Option<u32>,
+  |             ^^^^^^^^^^^

@@ -193,8 +193,8 @@ pub mod __rt {
     //
     // All emit the attribute in native byte order. For
     // big-endian attributes (rare — mostly netfilter / nftables)
-    // the user explicitly opts in via `#[genl_attr_be(...)]`
-    // (Phase 3b syntax), which routes through `_be` variants.
+    // the user explicitly opts in via `#[genl_attr(..., be)]`
+    // (0.34, #996), which routes through the `_be` variants.
 
     pub fn emit_u8_attr(b: &mut MessageBuilder, attr_type: u16, v: u8) {
         b.append_attr_u8(attr_type, v);
@@ -1439,6 +1439,165 @@ mod tests {
         assert!(s.contains("my_family"));
         assert!(s.contains("version"));
         assert!(s.contains("family_id"));
+    }
+
+    // ---- `be` and `required` (#996) -----------------------------
+
+    /// One attribute, header and payload written by hand in the byte
+    /// order the test names, padded to four bytes.
+    fn raw_attr(ty: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+        out.extend_from_slice(&ty.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+
+    /// The body a derived message writes.
+    fn body_of<M: GenlMessage>(message: &M) -> Vec<u8> {
+        let mut builder = MessageBuilder::new(0, 0);
+        let start = builder.len();
+        message.to_bytes(&mut builder).expect("emit");
+        builder.as_bytes()[start..].to_vec()
+    }
+
+    #[derive(GenlMessageDerive, Debug, Clone, PartialEq, Eq)]
+    #[genl_message(cmd = 20u8)]
+    struct DerivedBigEndian {
+        #[genl_attr(1u16, be)]
+        port: u16,
+        #[genl_attr(2u16, be)]
+        mark: u32,
+        #[genl_attr(3u16, be)]
+        packets: u64,
+        #[genl_attr(4u16, be)]
+        timeout: Option<u32>,
+        #[genl_attr(5u16, repr = "u32", be)]
+        mode: Option<TestMode>,
+        #[genl_attr(6u16, bitflags = "u32", be)]
+        caps: TestCapabilities,
+        #[genl_attr(7u16, repr = "u32", be)]
+        modes: Vec<TestMode>,
+        // Beside them, one that stays native.
+        #[genl_attr(8u16)]
+        native: u32,
+    }
+
+    /// #996: a `be` field goes out and is read in network byte order.
+    /// The expected bytes are written here by hand, not by the helpers
+    /// the derive calls.
+    #[test]
+    fn a_be_field_is_in_network_byte_order_on_the_wire() {
+        let message = DerivedBigEndian {
+            port: 0x1234,
+            mark: 0x0102_0304,
+            packets: 0x0102_0304_0506_0708,
+            timeout: Some(30),
+            mode: Some(TestMode::Automatic),
+            caps: TestCapabilities::WRITE | TestCapabilities::EXECUTE,
+            modes: vec![TestMode::Manual, TestMode::Automatic],
+            native: 0x0A0B_0C0D,
+        };
+        let wire = [
+            raw_attr(1, &[0x12, 0x34]),
+            raw_attr(2, &[1, 2, 3, 4]),
+            raw_attr(3, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            raw_attr(4, &[0, 0, 0, 30]),
+            raw_attr(5, &[0, 0, 0, 2]),
+            raw_attr(6, &[0, 0, 0, 6]),
+            raw_attr(7, &[0, 0, 0, 1]),
+            raw_attr(7, &[0, 0, 0, 2]),
+            raw_attr(8, &0x0A0B_0C0Du32.to_ne_bytes()),
+        ]
+        .concat();
+        assert_eq!(body_of(&message), wire, "what the derive writes");
+        assert_eq!(DerivedBigEndian::from_bytes(&wire).expect("parse"), message, "what it reads");
+
+        // An absent optional stays absent, and is not written.
+        let without = DerivedBigEndian { timeout: None, mode: None, modes: vec![], ..message };
+        let body = body_of(&without);
+        assert!(!body.windows(4).any(|w| w == [0, 0, 0, 30]), "{body:?}");
+        assert_eq!(DerivedBigEndian::from_bytes(&body).expect("parse"), without);
+    }
+
+    /// A nested group's fields can be big-endian too: the derive is the
+    /// same one.
+    #[derive(NetlinkAttrsDerive, Debug, Clone, PartialEq, Eq)]
+    struct DerivedBeBlock {
+        #[genl_attr(1u16, be)]
+        port: u16,
+    }
+
+    #[derive(GenlMessageDerive, Debug, Clone, PartialEq, Eq)]
+    #[genl_message(cmd = 21u8)]
+    struct DerivedRequired {
+        #[genl_attr(1u16, required)]
+        id: u32,
+        #[genl_attr(2u16, required)]
+        name: String,
+        // Bare, where an enum or a nest otherwise has to be an `Option`.
+        #[genl_attr(3u16, repr = "u32", required)]
+        mode: TestMode,
+        #[genl_attr(4u16, nested, required)]
+        block: DerivedBeBlock,
+        #[genl_attr(5u16, be, required)]
+        port: u16,
+        #[genl_attr(6u16, sint, required)]
+        offset: i64,
+        #[genl_attr(7u16)]
+        optional: Option<u32>,
+    }
+
+    /// #996: a `required` attribute that is absent is an error naming the
+    /// struct and the field; present, the field reads as any other.
+    #[test]
+    fn a_required_field_that_is_absent_is_an_error() {
+        let message = DerivedRequired {
+            id: 7,
+            name: "eth0".to_string(),
+            mode: TestMode::Manual,
+            block: DerivedBeBlock { port: 4789 },
+            port: 53,
+            offset: -5_000_000_000,
+            optional: None,
+        };
+        let body = body_of(&message);
+        assert_eq!(DerivedRequired::from_bytes(&body).expect("parse"), message);
+        // The nest is on the wire with its flag, the port inside it
+        // big-endian.
+        let nest = raw_attr(4 | 0x8000, &raw_attr(1, &4789u16.to_be_bytes()));
+        assert!(body.windows(nest.len()).any(|w| w == nest), "{body:?}");
+
+        // Each attribute removed in turn: the error names it.
+        let attrs: Vec<(u16, &str)> =
+            vec![(1, "id"), (2, "name"), (3, "mode"), (4, "block"), (5, "port"), (6, "offset")];
+        for (ty, field) in attrs {
+            let without: Vec<u8> = __rt::attr_iter(&body)
+                .filter(|(t, _)| t & !0x8000 != ty)
+                .flat_map(|(t, payload)| raw_attr(t, payload))
+                .collect();
+            let error = DerivedRequired::from_bytes(&without).expect_err(field);
+            let text = error.to_string();
+            assert!(
+                text.contains("DerivedRequired") && text.contains(&format!("`{field}`")),
+                "without attribute {ty}: {text}"
+            );
+        }
+        // Nothing at all: the first required field is the one reported.
+        let error = DerivedRequired::from_bytes(&[]).expect_err("empty");
+        assert!(error.to_string().contains("`id`"), "{error}");
+
+        // A value the enum does not know is an error of its own, not
+        // "missing".
+        let unknown: Vec<u8> = __rt::attr_iter(&body)
+            .flat_map(|(t, payload)| match t {
+                3 => raw_attr(3, &99u32.to_ne_bytes()),
+                _ => raw_attr(t, payload),
+            })
+            .collect();
+        let error = DerivedRequired::from_bytes(&unknown).expect_err("unknown mode");
+        assert!(!error.to_string().contains("missing"), "{error}");
     }
 
     // Second family declaration to verify the macro is reusable

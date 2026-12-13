@@ -28,10 +28,19 @@
 //! and assigns each known attribute. **Missing attributes
 //! produce default values** (zero for ints, empty for
 //! strings/bytes, `None` for `Option<T>`). This is the
-//! pragmatic 0.16 stance — "required-attribute enforcement"
-//! is a follow-up that needs a per-field `#[genl_attr(required)]`
-//! marker. Document the assumption in the derived struct's
-//! rustdoc if the kernel never returns the field as missing.
+//! default. A field marked `#[genl_attr(EXPR, required)]` is the
+//! exception (0.34, #996): `from_bytes` returns an error naming
+//! the struct and the field when the attribute is absent. Such a
+//! field needs no default, so a `GenlEnum` or a nested group can
+//! be declared bare, without `Option`.
+//!
+//! # Byte order
+//!
+//! Attributes are native-endian unless the field says
+//! `#[genl_attr(EXPR, be)]` (0.34, #996): a `u16`, `u32` or `u64`,
+//! or a `repr` / `bitflags` field of 16 or 32 bits, then goes out
+//! and is read in network byte order (`NLA_F_NET_BYTEORDER`
+//! attributes: most of netfilter, several tunnel families).
 //!
 //! Unknown attribute types are silently skipped — forward
 //! compatibility with newer kernels that emit attrs older
@@ -81,7 +90,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let emit_calls = field_specs.iter().map(FieldSpec::emit_call);
     let field_defaults = field_specs.iter().map(FieldSpec::field_default);
     let parse_arms = field_specs.iter().map(FieldSpec::parse_arm);
-    let field_idents = field_specs.iter().map(|s| &s.ident);
+    let field_inits = field_specs.iter().map(|s| s.field_init(struct_ident));
 
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
@@ -115,7 +124,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                     }
                 }
                 ::core::result::Result::Ok(Self {
-                    #(#field_idents,)*
+                    #(#field_inits,)*
                 })
             }
         }
@@ -257,6 +266,13 @@ struct GenlAttrArgs {
     /// case to the low 32 bits. Mutually exclusive with `repr` /
     /// `bitflags` / `nested`.
     sint: bool,
+    /// The `be` keyword (#996): the attribute is in network byte order.
+    /// For `u16` / `u32` / `u64` and for `repr` / `bitflags` fields of
+    /// 16 or 32 bits; not with `nested` or `sint`.
+    be: bool,
+    /// The `required` keyword (#996): `from_bytes` fails when the
+    /// attribute is absent. Not on an `Option` or a repeated field.
+    required: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +289,8 @@ impl Parse for GenlAttrArgs {
         let mut width: Option<(ReprWidth, WidthKind)> = None;
         let mut nested = false;
         let mut sint = false;
+        let mut be: Option<Ident> = None;
+        let mut required = false;
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
             if input.is_empty() {
@@ -322,6 +340,18 @@ impl Parse for GenlAttrArgs {
                     }
                     sint = true;
                 }
+                "be" => {
+                    if be.is_some() {
+                        return Err(syn::Error::new(ident.span(), "#[genl_attr] has `be` twice"));
+                    }
+                    be = Some(ident);
+                }
+                "required" => {
+                    if required {
+                        return Err(syn::Error::new(ident.span(), "#[genl_attr] has `required` twice"));
+                    }
+                    required = true;
+                }
                 other => {
                     return Err(syn::Error::new(
                         ident.span(),
@@ -329,15 +359,26 @@ impl Parse for GenlAttrArgs {
                             "unknown #[genl_attr] key `{other}`; expected \
                              `repr = \"u8\"|\"u16\"|\"u32\"` (GenlEnum-typed), \
                              `bitflags = \"u8\"|\"u16\"|\"u32\"` (bitflags newtype), \
-                             `nested` (NetlinkAttrs-typed nested group), or \
+                             `nested` (NetlinkAttrs-typed nested group), \
                              `sint` (variable-length signed integer per kernel's \
-                             `nla_put_sint`; Plan 226)"
+                             `nla_put_sint`; Plan 226), `be` (network byte order) or \
+                             `required` (an absent attribute is an error)"
                         ),
                     ))
                 }
             }
         }
-        Ok(Self { attr_expr, width, nested, sint })
+        if let Some(be) = &be
+            && (nested || sint)
+        {
+            return Err(syn::Error::new(
+                be.span(),
+                "#[genl_attr(..., be)] is for an integer attribute: it cannot be \
+                 combined with `nested` (a nest has no byte order) or `sint` \
+                 (the kernel's variable-length integers are native-endian)",
+            ));
+        }
+        Ok(Self { attr_expr, width, nested, sint, be: be.is_some(), required })
     }
 }
 
@@ -404,10 +445,14 @@ impl WireKind {
         }
     }
 
-    /// The `__rt::parse_*_attr` function for this kind.
-    fn parse_fn(&self) -> TokenStream2 {
+    /// The `__rt::parse_*_attr` function for this kind; with `be`, the
+    /// one that reads network byte order (#996).
+    fn parse_fn(&self, be: bool) -> TokenStream2 {
         match self {
             Self::U8 => quote! { ::nlink::macros::__rt::parse_u8_attr },
+            Self::U16 if be => quote! { ::nlink::macros::__rt::parse_u16_be_attr },
+            Self::U32 if be => quote! { ::nlink::macros::__rt::parse_u32_be_attr },
+            Self::U64 if be => quote! { ::nlink::macros::__rt::parse_u64_be_attr },
             Self::U16 => quote! { ::nlink::macros::__rt::parse_u16_attr },
             Self::U32 => quote! { ::nlink::macros::__rt::parse_u32_attr },
             Self::U64 => quote! { ::nlink::macros::__rt::parse_u64_attr },
@@ -421,11 +466,7 @@ impl WireKind {
                 // Use the repr's underlying parse helper. The
                 // outer parse_arm handles the TryFrom / from_bits
                 // conversion.
-                let ident = repr.ident();
-                let fn_ident = proc_macro2::Ident::new(
-                    &format!("parse_{ident}_attr"),
-                    proc_macro2::Span::call_site(),
-                );
+                let fn_ident = rt_fn("parse", &repr.ident(), be);
                 quote! { ::nlink::macros::__rt::#fn_ident }
             }
             Self::Nested { .. } => {
@@ -438,7 +479,7 @@ impl WireKind {
                 // As for Nested: parse_arm calls `T::read_attrs`.
                 quote! { compile_error!("internal: RepeatedNested in parse_fn") }
             }
-            Self::Optional(inner) => inner.parse_fn(),
+            Self::Optional(inner) => inner.parse_fn(be),
         }
     }
 
@@ -450,8 +491,15 @@ impl WireKind {
         builder: &TokenStream2,
         attr_expr: &Expr,
         value_expr: &TokenStream2,
+        be: bool,
     ) -> TokenStream2 {
         match self {
+            Self::U16 | Self::U32 | Self::U64 if be => {
+                let fn_ident = rt_fn("emit", &self.type_token(), be);
+                quote! {
+                    ::nlink::macros::__rt::#fn_ident(#builder, (#attr_expr) as u16, #value_expr);
+                }
+            }
             Self::U8 => quote! {
                 ::nlink::macros::__rt::emit_u8_attr(#builder, (#attr_expr) as u16, #value_expr);
             },
@@ -481,10 +529,7 @@ impl WireKind {
                 // GenlEnum derive ships `From<MyEnum> for Repr`
                 // so `Repr::from(value)` converts losslessly.
                 let ident = repr.ident();
-                let fn_ident = proc_macro2::Ident::new(
-                    &format!("emit_{ident}_attr"),
-                    proc_macro2::Span::call_site(),
-                );
+                let fn_ident = rt_fn("emit", &ident, be);
                 quote! {
                     ::nlink::macros::__rt::#fn_ident(
                         #builder,
@@ -507,11 +552,7 @@ impl WireKind {
             Self::Bitflags { repr, .. } => {
                 // Write field.bits() directly — bitflags' `.bits()`
                 // returns the underlying repr type.
-                let repr_ident = repr.ident();
-                let fn_ident = proc_macro2::Ident::new(
-                    &format!("emit_{repr_ident}_attr"),
-                    proc_macro2::Span::call_site(),
-                );
+                let fn_ident = rt_fn("emit", &repr.ident(), be);
                 quote! {
                     ::nlink::macros::__rt::#fn_ident(
                         #builder,
@@ -547,6 +588,14 @@ impl WireKind {
     }
 }
 
+/// `__rt::{emit,parse}_<width>[_be]_attr`, for a width given as its type
+/// token (`u16`).
+fn rt_fn(what: &str, width: &dyn quote::ToTokens, be: bool) -> Ident {
+    let width = width.to_token_stream().to_string();
+    let order = if be { "_be" } else { "" };
+    Ident::new(&format!("{what}_{width}{order}_attr"), Span::call_site())
+}
+
 pub(crate) struct FieldSpec {
     pub(crate) ident: Ident,
     pub(crate) attr_expr: Expr,
@@ -555,6 +604,10 @@ pub(crate) struct FieldSpec {
     /// Forces parse/emit through the variable-length sint helpers.
     /// Only valid on `i32` / `Option<i32>` / `i64` / `Option<i64>`.
     sint: bool,
+    /// `#[genl_attr(..., be)]`: network byte order (#996).
+    be: bool,
+    /// `#[genl_attr(..., required)]`: absent is an error (#996).
+    required: bool,
 }
 
 impl FieldSpec {
@@ -672,7 +725,7 @@ impl FieldSpec {
                 } else {
                     quote! { *v }
                 };
-                let inner_emit = inner.emit_call_inner(&builder, attr, &value_expr);
+                let inner_emit = inner.emit_call_inner(&builder, attr, &value_expr, self.be);
                 quote! {
                     if let ::core::option::Option::Some(v) = self.#ident.as_ref() {
                         #inner_emit
@@ -683,10 +736,7 @@ impl FieldSpec {
                 // Emit one attribute per Vec element. `*v` copies the
                 // (Copy) enum value; From<MyEnum> for Repr converts.
                 let ident_repr = repr.ident();
-                let fn_ident = proc_macro2::Ident::new(
-                    &format!("emit_{ident_repr}_attr"),
-                    proc_macro2::Span::call_site(),
-                );
+                let fn_ident = rt_fn("emit", &ident_repr, self.be);
                 quote! {
                     for __v in self.#ident.iter() {
                         ::nlink::macros::__rt::#fn_ident(
@@ -713,7 +763,7 @@ impl FieldSpec {
                 } else {
                     quote! { self.#ident }
                 };
-                other.emit_call_inner(&builder, attr, &value_expr)
+                other.emit_call_inner(&builder, attr, &value_expr, self.be)
             }
         }
     }
@@ -721,17 +771,80 @@ impl FieldSpec {
     pub(crate) fn field_default(&self) -> TokenStream2 {
         let ident = &self.ident;
         let ty = self.kind.type_token();
+        if self.required {
+            // No default: absent stays `None` until `field_init` asks.
+            return quote! {
+                let mut #ident: ::core::option::Option<#ty> = ::core::option::Option::None;
+            };
+        }
         let default = self.kind.default_expr();
         quote! { let mut #ident: #ty = #default; }
     }
 
+    /// The field in the struct the parse returns: the local of the same
+    /// name, or for a `required` field its value, or an error that names
+    /// the struct and the field (#996).
+    pub(crate) fn field_init(&self, struct_ident: &Ident) -> TokenStream2 {
+        let ident = &self.ident;
+        if !self.required {
+            return quote! { #ident };
+        }
+        let what = format!("{struct_ident}: the required attribute `{ident}` is missing");
+        quote! {
+            #ident: #ident.ok_or_else(|| ::nlink::Error::invalid_message(#what))?
+        }
+    }
+
+    /// The parse arm of a `required` field: the local is an `Option`, and
+    /// a value that does not parse is an error, never "absent" (#996).
+    fn required_parse_arm(&self) -> TokenStream2 {
+        let ident = &self.ident;
+        let attr = &self.attr_expr;
+        let parse_fn = self.kind.parse_fn(self.be);
+        let some = |value: TokenStream2| quote! { #ident = ::core::option::Option::Some(#value); };
+        match &self.kind {
+            WireKind::I32 if self.sint => {
+                let set = some(quote! { ::nlink::macros::__rt::parse_sint_attr_as_i32(__attr_payload)? });
+                quote! { __ty if __ty == (#attr) as u16 => { #set } }
+            }
+            WireKind::I64 if self.sint => {
+                let set = some(quote! { ::nlink::macros::__rt::parse_sint_attr_as_i64(__attr_payload)? });
+                quote! { __ty if __ty == (#attr) as u16 => { #set } }
+            }
+            WireKind::Enum { type_path, .. } => {
+                let set = some(quote! {
+                    <#type_path as ::core::convert::TryFrom<_>>::try_from(#parse_fn(__attr_payload)?)
+                        .map_err(|e| ::nlink::Error::invalid_message(::std::format!("{e}")))?
+                });
+                quote! { __ty if __ty == (#attr) as u16 => { #set } }
+            }
+            WireKind::Bitflags { type_path, .. } => {
+                let set = some(quote! { #type_path::from_bits_retain(#parse_fn(__attr_payload)?) });
+                quote! { __ty if __ty == (#attr) as u16 => { #set } }
+            }
+            WireKind::Nested { type_path } => {
+                let set = some(quote! {
+                    <#type_path as ::nlink::macros::NetlinkAttrs>::read_attrs(__attr_payload)?
+                });
+                quote! { __ty if (__ty & !0x8000u16) == (#attr) as u16 => { #set } }
+            }
+            _ => {
+                let set = some(quote! { #parse_fn(__attr_payload)? });
+                quote! { __ty if __ty == (#attr) as u16 => { #set } }
+            }
+        }
+    }
+
     pub(crate) fn parse_arm(&self) -> TokenStream2 {
+        if self.required {
+            return self.required_parse_arm();
+        }
         if let Some(sint) = self.sint_parse_arm() {
             return sint;
         }
         let ident = &self.ident;
         let attr = &self.attr_expr;
-        let parse_fn = self.kind.parse_fn();
+        let parse_fn = self.kind.parse_fn(self.be);
         match &self.kind {
             WireKind::Optional(inner) => match inner.as_ref() {
                 WireKind::Enum { type_path, .. } => quote! {
@@ -835,9 +948,50 @@ pub(crate) fn parse_field(field: &Field) -> syn::Result<FieldSpec> {
         width,
         nested,
         sint,
+        be,
+        required,
     } = ml.parse_args()?;
 
-    let kind = classify_type(&field.ty, width, nested)?;
+    // A required field has no default to need, so an enum or a nested
+    // group may be declared bare.
+    let kind = classify_type_inner(&field.ty, width, nested, required)?;
+
+    if required
+        && matches!(
+            &kind,
+            WireKind::Optional(_) | WireKind::RepeatedEnum { .. } | WireKind::RepeatedNested { .. }
+        )
+    {
+        return Err(syn::Error::new_spanned(
+            &field.ty,
+            "#[genl_attr(..., required)] is for a field that must be present: \
+             declare it without `Option`, or drop `required`. A repeated \
+             (`Vec`) field cannot be required",
+        ));
+    }
+
+    if be {
+        let scalar = match &kind {
+            WireKind::Optional(inner) => inner.as_ref(),
+            other => other,
+        };
+        let ok = match scalar {
+            WireKind::U16 | WireKind::U32 | WireKind::U64 => true,
+            WireKind::Enum { repr, .. }
+            | WireKind::RepeatedEnum { repr, .. }
+            | WireKind::Bitflags { repr, .. } => !matches!(repr, ReprWidth::U8),
+            _ => false,
+        };
+        if !ok {
+            return Err(syn::Error::new_spanned(
+                &field.ty,
+                "#[genl_attr(..., be)] requires a `u16`, `u32` or `u64` field \
+                 (or an `Option` of one), or a `repr` / `bitflags` field of 16 \
+                 or 32 bits: one byte, a string, bytes and signed integers have \
+                 no big-endian form here",
+            ));
+        }
+    }
 
     // Plan 226 — `sint` only makes sense on signed-integer fields.
     if sint {
@@ -860,17 +1014,13 @@ pub(crate) fn parse_field(field: &Field) -> syn::Result<FieldSpec> {
         attr_expr,
         kind,
         sint,
+        be,
+        required,
     })
 }
 
-fn classify_type(
-    ty: &Type,
-    width_hint: Option<(ReprWidth, WidthKind)>,
-    nested: bool,
-) -> syn::Result<WireKind> {
-    classify_type_inner(ty, width_hint, nested, /* inside_option = */ false)
-}
-
+/// `inside_option`: the type needs no default of its own — it is inside
+/// an `Option`, or the field is `required`.
 fn classify_type_inner(
     ty: &Type,
     width_hint: Option<(ReprWidth, WidthKind)>,

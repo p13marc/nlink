@@ -1,0 +1,11 @@
+error: #[genl_attr(..., be)] is for an integer attribute: it cannot be combined with `nested` (a nest has no byte order) or `sint` (the kernel's variable-length integers are native-endian)
+ --> tests/ui/fail/11_genl_attr_be_nested.rs:5:23
+  |
+5 |     #[genl_attr(1u16, be, sint)]
+  |                       ^^
+
+error: #[genl_attr(..., be)] is for an integer attribute: it cannot be combined with `nested` (a nest has no byte order) or `sint` (the kernel's variable-length integers are native-endian)
+  --> tests/ui/fail/11_genl_attr_be_nested.rs:12:31
+   |
+12 |     #[genl_attr(1u16, nested, be)]
+   |                               ^^
