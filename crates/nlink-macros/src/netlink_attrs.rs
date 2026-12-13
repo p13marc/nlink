@@ -90,7 +90,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let emit_calls = field_specs.iter().map(FieldSpec::emit_call);
     let field_defaults = field_specs.iter().map(FieldSpec::field_default);
     let parse_arms = field_specs.iter().map(FieldSpec::parse_arm);
-    let field_idents = field_specs.iter().map(|s| &s.ident);
+    let field_inits = field_specs.iter().map(|s| s.field_init(struct_ident));
 
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
@@ -119,7 +119,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                     }
                 }
                 ::core::result::Result::Ok(Self {
-                    #(#field_idents,)*
+                    #(#field_inits,)*
                 })
             }
         }

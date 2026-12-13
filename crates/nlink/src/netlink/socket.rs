@@ -89,6 +89,12 @@ pub struct NetlinkSocket {
     pid: u32,
     /// Protocol this socket uses.
     protocol: Protocol,
+    /// The multicast groups this socket has joined, in the order it
+    /// joined them, and how many times the set was changed (#997):
+    /// `Connection::unsubscribe_all` leaves what is listed, and a pool
+    /// tells from the count that a borrower touched the subscriptions.
+    memberships: std::sync::Mutex<Vec<u32>>,
+    membership_changes: std::sync::atomic::AtomicU64,
     /// Plan 234 (0.21.0) — optional Dispatcher hook. When the recv
     /// path detects ENOBUFS, it calls `dispatcher.emit_enobufs()`
     /// to fan `ResyncMarker::ResyncStart` out to every active
@@ -321,11 +327,11 @@ impl NetlinkSocket {
     }
 
     /// Wrap a raw bound socket into the async `NetlinkSocket`. Must run on a
-    /// thread with a tokio runtime context (`AsyncFd::new` registers with the
+    /// thread with a tokio runtime context (`AsyncFd::register` registers with the
     /// reactor); the socket's netns membership is already fixed, so this half
     /// is namespace-insensitive.
     pub(crate) fn from_raw_socket(socket: Socket, pid: u32, protocol: Protocol) -> Result<Self> {
-        // `AsyncFd::new` panics outside a tokio runtime, which `Connection::
+        // `AsyncFd::register` panics outside a tokio runtime, which `Connection::
         // new()` and `connection_for()` reached while promising a `Result`
         // (#510).
         if tokio::runtime::Handle::try_current().is_err() {
@@ -333,15 +339,21 @@ impl NetlinkSocket {
                 "nlink: a netlink socket needs a tokio runtime; create it inside one",
             )));
         }
-        // tokio 1.53.3 deprecates `AsyncFd::new` for the `unsafe`
-        // `AsyncFd::register` (RUSTSEC-2026-0386): safe code could give it a
-        // type whose `as_raw_fd` names a descriptor it does not own. This
-        // call is sound: `Socket` owns its descriptor, and the `AsyncFd`
-        // owns the `Socket` until both drop. `register` is not in tokio
-        // before 1.51.6, so calling it raises the crate's tokio requirement:
-        // that waits for a minor release (#923).
-        #[allow(deprecated)]
-        let fd = AsyncFd::new(socket)?;
+        // `AsyncFd::new` is deprecated (RUSTSEC-2026-0386): safe code could
+        // give it a type whose `as_raw_fd` names a descriptor it does not
+        // own. `register` is in tokio from 1.53.3, which is the crate's
+        // requirement since 0.34 (#923).
+        //
+        // SAFETY: `Socket` owns its descriptor and returns the same one
+        // from every `as_raw_fd`, and the `AsyncFd` owns the `Socket`
+        // until both drop: nothing takes it out again (`into_inner` is
+        // never called), so the descriptor stays open and names the same
+        // file description for as long as it is registered.
+        let fd = unsafe { AsyncFd::register(socket) }.map_err(|e| {
+            // The error carries the socket back; dropping it closes it.
+            let (_socket, cause) = e.into_parts();
+            Error::from(cause)
+        })?;
 
         Ok(Self {
             fd,
@@ -350,6 +362,8 @@ impl NetlinkSocket {
             batch_carry: Default::default(),
             pid,
             protocol,
+            memberships: Default::default(),
+            membership_changes: Default::default(),
             dispatcher: std::sync::OnceLock::new(),
             namespace_marker: None,
             netns: None,
@@ -834,12 +848,44 @@ impl NetlinkSocket {
     /// subscribe-through-`ConnectionPool` and concurrent
     /// subscribe-from-different-tasks, both legitimate uses.
     pub fn add_membership(&self, group: u32) -> Result<()> {
-        Self::set_membership_sockopt(self.as_raw_fd(), libc::NETLINK_ADD_MEMBERSHIP, group)
+        Self::set_membership_sockopt(self.as_raw_fd(), libc::NETLINK_ADD_MEMBERSHIP, group)?;
+        let mut joined = self.memberships.lock().unwrap_or_else(|p| p.into_inner());
+        if !joined.contains(&group) {
+            joined.push(group);
+        }
+        self.membership_changes
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// Unsubscribe from multicast groups. See [`Self::add_membership`].
+    /// Leaving a group the socket is not in is not an error, as for the
+    /// kernel.
     pub fn drop_membership(&self, group: u32) -> Result<()> {
-        Self::set_membership_sockopt(self.as_raw_fd(), libc::NETLINK_DROP_MEMBERSHIP, group)
+        Self::set_membership_sockopt(self.as_raw_fd(), libc::NETLINK_DROP_MEMBERSHIP, group)?;
+        self.memberships
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|g| *g != group);
+        self.membership_changes
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// The multicast groups this socket has joined and not left, by
+    /// number, in the order it joined them (#997).
+    pub fn memberships(&self) -> Vec<u32> {
+        self.memberships
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// How many times this socket joined or left a group. A pool compares
+    /// it across a borrow (#997).
+    pub(crate) fn membership_changes(&self) -> u64 {
+        self.membership_changes
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Internal helper: `setsockopt(SOL_NETLINK, optname, group)`.
@@ -1089,6 +1135,40 @@ impl NetlinkSocket {
     /// [`ErrorDetail::FrameTruncated`](crate::ErrorDetail::FrameTruncated).
     pub fn try_recv_msg(&self) -> Result<Option<Vec<u8>>> {
         Ok(self.try_recv_inner()?.map(|(data, _)| data))
+    }
+
+    /// [`recv_msg_from`](Self::recv_msg_from) with what the datagram's
+    /// control messages say: the dispatcher's driver reads through this,
+    /// so an event keeps its group and namespace id on the way to its
+    /// stream (#995).
+    pub(crate) async fn recv_msg_meta(&self) -> Result<(Vec<u8>, bool, RecvMeta)> {
+        std::future::poll_fn(|cx| self.poll_recv_full(cx))
+            .await
+            .map_err(|e| self.stamp(e))
+    }
+
+    /// [`try_recv_inner`](Self::try_recv_inner) with the datagram's
+    /// control messages (#995).
+    pub(crate) fn try_recv_meta(&self) -> Result<Option<(Vec<u8>, bool, RecvMeta)>> {
+        #[cfg(feature = "replay")]
+        if let Some(replay) = self.replaying() {
+            return Ok(replay.try_recv().map(|(data, multicast)| (data, multicast, RecvMeta::default())));
+        }
+        let got = match recv_whole_meta(self.fd.get_ref(), libc::MSG_DONTWAIT, RECV_MAX_CAPACITY) {
+            Ok((got, meta)) => got.into_result().map(|(data, multicast)| (data, multicast, meta)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) => {
+                // As in try_recv_inner: the subscribers need the resync
+                // marker when the overflow shows on a drain.
+                if e.raw_os_error() == Some(libc::ENOBUFS) {
+                    self.fan_out_enobufs();
+                }
+                Err(e.into())
+            }
+        };
+        let (data, multicast, meta) = got.map_err(|e| self.stamp(e))?;
+        self.received(&data, multicast);
+        Ok(Some((data, multicast, meta)))
     }
 
     /// [`try_recv_msg`](Self::try_recv_msg) with the multicast tag, as in

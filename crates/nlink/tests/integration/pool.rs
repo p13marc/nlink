@@ -9,10 +9,27 @@
 
 use std::{sync::Arc, time::Duration};
 
+use nlink::netlink::events::NetworkEvent;
 use nlink::netlink::link::DummyLink;
-use nlink::{ConnectionPool, ConnectionPoolBuilder, Route};
+use nlink::{ConnectionPool, ConnectionPoolBuilder, Route, RtnetlinkGroup};
+use tokio_stream::StreamExt;
 
 use crate::common::TestNamespace;
+use crate::common::events::expect_event_without;
+
+/// Use up sequence numbers on a pooled connection's socket, so it can be
+/// told from a new one: a socket numbers its requests from 1, and the
+/// kernel hands a new socket the port id of the one just closed.
+fn mark(conn: &nlink::Connection<Route>) {
+    for _ in 0..1000 {
+        conn.socket().next_seq();
+    }
+}
+
+/// Whether `conn` is a socket [`mark`]ed earlier, not a new one.
+fn marked(conn: &nlink::Connection<Route>) -> bool {
+    conn.socket().next_seq() > 1000
+}
 
 #[tokio::test]
 async fn pool_parallel_fanout_across_threads() -> nlink::Result<()> {
@@ -230,5 +247,140 @@ async fn pool_for_namespace_isolates_per_netns() -> nlink::Result<()> {
         !names_b.iter().any(|n| n == "uniq_a"),
         "pool B must NOT see ns A's link"
     );
+    Ok(())
+}
+
+/// #997: a pooled connection its borrower subscribed is not handed to the
+/// next borrower. It went back as it was, so the next one read the
+/// previous one's notifications from a socket it never subscribed. The
+/// pool closes it and builds another when one is asked for.
+#[tokio::test]
+async fn a_pooled_connection_that_was_subscribed_is_not_handed_out_again() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy");
+
+    let ns = TestNamespace::new("pool-dirty-sub")?;
+    let pool = ConnectionPoolBuilder::<Route>::new()
+        .namespace(ns.name())
+        .size(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .build()
+        .await?;
+
+    // A borrow that leaves the connection as it found it returns it.
+    let clean = pool.acquire().await?;
+    mark(&clean);
+    let _ = clean.get_links().await?;
+    drop(clean);
+    let again = pool.acquire().await?;
+    assert!(marked(&again), "a clean connection is reused");
+
+    // This one subscribes.
+    again.subscribe(&[RtnetlinkGroup::Link])?;
+    assert_eq!(again.subscribed_groups(), [1], "RTNLGRP_LINK");
+    drop(again);
+
+    // The only connection of the pool was closed: this acquire builds
+    // its replacement, well inside the timeout.
+    let next = tokio::time::timeout(Duration::from_secs(2), pool.acquire())
+        .await
+        .expect("the pool builds the replacement on demand")?;
+    assert!(next.subscribed_groups().is_empty(), "handed out subscribed: {:?}", next.subscribed_groups());
+    assert!(!marked(&next), "another socket, not the subscribed one");
+
+    // And it hears nothing it did not ask for: the link made here is
+    // not on its event stream; the address it subscribes to next is.
+    let maker = ns.connection()?;
+    maker.add_link(DummyLink::new("p0")).await?;
+    next.subscribe(&[RtnetlinkGroup::Ipv4Addr])?;
+    let mut events = next.events().await;
+    maker
+        .add_address(nlink::netlink::addr::Ipv4Address::new("p0", std::net::Ipv4Addr::new(10, 96, 0, 1), 24))
+        .await?;
+    expect_event_without(
+        &mut events,
+        Duration::from_secs(5),
+        "p0's address",
+        |e: &NetworkEvent| matches!(e, NetworkEvent::NewAddress(_)),
+        |e: &NetworkEvent| matches!(e, NetworkEvent::NewLink(_)),
+    )
+    .await?;
+    drop(events);
+    // It subscribed in turn, so it is replaced too; a borrower that
+    // subscribes and unsubscribes also had notifications queued.
+    drop(next);
+    let third = pool.acquire().await?;
+    third.subscribe(&[RtnetlinkGroup::Link])?;
+    third.unsubscribe_all()?;
+    mark(&third);
+    drop(third);
+    let fourth = pool.acquire().await?;
+    assert!(!marked(&fourth), "subscribed, then unsubscribed: still replaced");
+    Ok(())
+}
+
+/// #997: a pooled connection with a dump its borrower did not read to
+/// the end is not handed out with it (#937), and a pool that closed a
+/// connection keeps its size: a waiter is woken when one is closed, and
+/// every slot can still be borrowed at once.
+#[tokio::test]
+async fn a_pooled_connection_with_a_dump_in_flight_is_replaced() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy");
+
+    let ns = TestNamespace::new("pool-dirty-dump")?;
+    // More links than one datagram of a dump holds.
+    ns.exec(
+        "sh",
+        &["-c", "i=0; while [ $i -lt 300 ]; do echo \"link add dm$i type dummy\"; i=$((i+1)); done | ip -batch -"],
+    )?;
+    let pool = Arc::new(
+        ConnectionPoolBuilder::<Route>::new()
+            .namespace(ns.name())
+            .size(2)
+            .acquire_timeout(Duration::from_secs(5))
+            .build()
+            .await?,
+    );
+
+    let a = pool.acquire().await?;
+    let b = pool.acquire().await?;
+    mark(&a);
+    mark(&b);
+    {
+        let mut links = a.stream_links().await?;
+        assert!(matches!(links.next().await, Some(Ok(_))), "the stream yields a link");
+        // Dropped here with most of the dump unread.
+    }
+
+    // Both slots are out. This waits for one, and is woken by the drop
+    // of the dirtied connection, which puts nothing back in the pool.
+    let waiter = {
+        let pool = Arc::clone(&pool);
+        tokio::spawn(async move {
+            let conn = pool.acquire().await?;
+            let old = marked(&conn);
+            let links = conn.get_links().await?.len();
+            Ok::<_, nlink::Error>((old, links))
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(a);
+    let (old, links) = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("the waiter is woken when the dirtied connection is closed")
+        .expect("no panic")?;
+    assert!(!old, "a new connection, not the one with the dump");
+    assert!(links >= 300, "and its dump is whole ({links})");
+
+    // The pool still has two slots.
+    drop(b);
+    let one = pool.acquire().await?;
+    let two = tokio::time::timeout(Duration::from_secs(2), pool.acquire())
+        .await
+        .expect("the second slot is there")?;
+    assert!(one.get_links().await?.len() >= 300 && two.get_links().await?.len() >= 300);
+    // One of them is `b`, returned clean; the other the replacement.
+    assert!(marked(&one) != marked(&two), "b went back to the pool as it was");
     Ok(())
 }

@@ -25,7 +25,7 @@ pub(super) type FactoryFuture<P> =
 /// reconstruct a replacement connection. Erases the
 /// `SyncConstructible` / `AsyncConstructible` split so the
 /// `PoolInner` carries one trait object for either case.
-pub(super) trait Factory<P: ProtocolState>: Send + Sync + 'static {
+pub(super) trait Factory<P: ProtocolState>: Send + Sync {
     fn build(&self) -> FactoryFuture<P>;
 }
 
@@ -45,6 +45,37 @@ pub(super) struct PoolInner<P: ProtocolState> {
     /// effective capacity decayed with each invalidate, eventually
     /// blocking every `acquire()` indefinitely.
     pub(super) factory: Arc<dyn Factory<P>>,
+    /// Connections the pool owes itself: closed because their borrower
+    /// dirtied them (#997), and not built again yet. `acquire` builds one
+    /// when nothing is idle; `owed` wakes an `acquire` that is waiting.
+    pub(super) owes: std::sync::atomic::AtomicUsize,
+    pub(super) owed: tokio::sync::Notify,
+}
+
+impl<P: ProtocolState> PoolInner<P> {
+    /// A connection was closed instead of returned.
+    pub(super) fn owe_one(&self) {
+        self.owes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.owed.notify_one();
+    }
+
+    /// Take over the building of one owed connection, if any is owed.
+    fn take_owed(&self) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        self.owes
+            .fetch_update(AcqRel, Acquire, |owed| owed.checked_sub(1))
+            .is_ok()
+    }
+}
+
+/// One connection `acquire` took over the building of: owed again when
+/// dropped.
+struct Debt<'a, P: ProtocolState>(&'a PoolInner<P>);
+
+impl<P: ProtocolState> Drop for Debt<'_, P> {
+    fn drop(&mut self) {
+        self.0.owe_one();
+    }
 }
 
 /// A bounded async pool of [`Connection<P>`] instances.
@@ -76,10 +107,37 @@ impl<P: ProtocolState> ConnectionPool<P> {
     pub async fn acquire(&self) -> Result<PooledConnection<'_, P>> {
         let recv_fut = async {
             let mut rx = self.inner.receiver.lock().await;
-            rx.recv().await
+            loop {
+                // An idle connection first.
+                match rx.try_recv() {
+                    Ok(conn) => return Some(Ok(conn)),
+                    Err(mpsc::error::TryRecvError::Disconnected) => return None,
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+                // None idle: build one the pool owes itself, in place of
+                // one a borrower dirtied (#997). A failure is this
+                // caller's answer (the namespace is gone, say), and the
+                // connection stays owed.
+                if self.inner.take_owed() {
+                    // Owed again unless the build ends well: on its error,
+                    // and when this future is dropped mid-build (the
+                    // acquire timeout, a `select!`), which would shrink
+                    // the pool for good.
+                    let debt = Debt(&self.inner);
+                    let built = self.inner.factory.build().await;
+                    if built.is_ok() {
+                        std::mem::forget(debt);
+                    }
+                    return Some(built);
+                }
+                tokio::select! {
+                    conn = rx.recv() => return conn.map(Ok),
+                    _ = self.inner.owed.notified() => {}
+                }
+            }
         };
         match tokio::time::timeout(self.inner.acquire_timeout, recv_fut).await {
-            Ok(Some(conn)) => Ok(PooledConnection::new(self, conn)),
+            Ok(Some(conn)) => Ok(PooledConnection::new(self, conn?)),
             Ok(None) => Err(Error::pool_closed()),
             Err(_) => Err(Error::from(crate::netlink::ErrorDetail::PoolExhausted {
                 size: self.inner.size,
@@ -276,6 +334,8 @@ where
                 size: self.size,
                 acquire_timeout: self.acquire_timeout,
                 factory,
+                owes: Default::default(),
+                owed: Default::default(),
             }),
         })
     }
@@ -343,6 +403,8 @@ where
                 size: self.size,
                 acquire_timeout: self.acquire_timeout,
                 factory,
+                owes: Default::default(),
+                owed: Default::default(),
             }),
         })
     }
@@ -409,5 +471,42 @@ mod tests {
         );
         let b = ConnectionPoolBuilder::<Route>::new().namespace(namespace::NetnsRef::Default);
         assert!(b.namespace.is_none(), "the default namespace needs nothing opened");
+    }
+
+    /// A replacement build that is cancelled is still owed: the debt was
+    /// taken before the build and given back only on its error, so an
+    /// acquire that timed out mid-build shrank the pool by one for good.
+    #[tokio::test]
+    async fn a_cancelled_replacement_build_is_still_owed() {
+        struct Never;
+        impl Factory<Route> for Never {
+            fn build(&self) -> FactoryFuture<Route> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let (tx, rx) = mpsc::channel(1);
+        let pool = ConnectionPool {
+            inner: Arc::new(PoolInner {
+                available: tx,
+                receiver: Mutex::new(rx),
+                namespace: None,
+                size: 1,
+                acquire_timeout: Duration::from_millis(20),
+                factory: Arc::new(Never),
+                owes: 1.into(),
+                owed: Default::default(),
+            }),
+        };
+        let owed = || pool.inner.owes.load(std::sync::atomic::Ordering::Acquire);
+
+        // The timeout drops the build.
+        assert!(pool.acquire().await.is_err());
+        assert_eq!(owed(), 1, "the connection is owed again");
+        // So does a caller that stops waiting.
+        tokio::select! {
+            _ = pool.acquire() => panic!("the build never ends"),
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+        assert_eq!(owed(), 1);
     }
 }

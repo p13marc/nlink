@@ -1169,6 +1169,55 @@ impl<P: ProtocolState> Connection<P> {
         }
     }
 
+    /// Leave every multicast group this connection has joined, whatever
+    /// joined it: `subscribe`, `subscribe_all`, a protocol's own
+    /// `subscribe_*`, or the constructor of a protocol that is born
+    /// subscribed (uevents, the connector) (#997).
+    ///
+    /// The kernel stops queueing notifications at once; what it queued
+    /// before is still read by an event stream on the connection.
+    ///
+    /// ```no_run
+    /// # fn example() -> nlink::Result<()> {
+    /// use nlink::{Connection, Route};
+    ///
+    /// let conn = Connection::<Route>::new()?;
+    /// conn.subscribe_all()?;
+    /// conn.unsubscribe_all()?;
+    /// assert!(conn.subscribed_groups().is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn unsubscribe_all(&self) -> Result<()> {
+        for group in self.socket.memberships() {
+            self.socket.drop_membership(group)?;
+        }
+        Ok(())
+    }
+
+    /// The multicast groups this connection has joined and not left, by
+    /// their kernel number (`RTNLGRP_LINK` is 1), in the order it joined
+    /// them (#997).
+    pub fn subscribed_groups(&self) -> Vec<u32> {
+        self.socket.memberships()
+    }
+
+    /// Whether a pool should replace this connection instead of handing
+    /// it to the next borrower (#997): `changes` is the socket's
+    /// membership count when it was borrowed. A borrower that joined or
+    /// left a group leaves notifications queued, or a subscription the
+    /// next one did not ask for; a dump that was not read to its end is
+    /// still running in the kernel (#937).
+    pub(crate) fn dirtied_since(&self, changes: u64) -> Option<&'static str> {
+        if self.socket.membership_changes() != changes {
+            Some("its multicast subscriptions were changed")
+        } else if self.dumps.open_seq().is_some() {
+            Some("a dump was left unfinished")
+        } else {
+            None
+        }
+    }
+
     /// Plan 234 — access this Connection's dispatcher.
     ///
     /// The dispatcher routes ENOBUFS into
@@ -1916,6 +1965,37 @@ impl Connection<Route> {
     pub fn subscribe(&self, groups: &[RtnetlinkGroup]) -> Result<()> {
         for group in groups {
             self.socket.add_membership(group.to_group())?;
+        }
+        Ok(())
+    }
+
+    /// Leave multicast groups joined with [`subscribe`](Self::subscribe)
+    /// or [`subscribe_all`](Self::subscribe_all) (#997). A group the
+    /// connection is not in is ignored.
+    ///
+    /// The kernel stops queueing the groups' notifications at once. What
+    /// it queued before is still read: an event stream on the connection
+    /// yields those, then goes quiet.
+    /// [`unsubscribe_all`](Self::unsubscribe_all) leaves every group.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// use nlink::netlink::{Connection, Route, RtnetlinkGroup};
+    ///
+    /// let conn = Connection::<Route>::new()?;
+    /// conn.subscribe(&[RtnetlinkGroup::Link, RtnetlinkGroup::Tc])?;
+    /// conn.unsubscribe(&[RtnetlinkGroup::Tc])?;
+    /// // Link is left: RTNLGRP_LINK, the kernel's group 1.
+    /// assert_eq!(conn.subscribed_groups(), [1]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[instrument(level = "info", skip(self), fields(groups = ?groups))]
+    pub fn unsubscribe(&self, groups: &[RtnetlinkGroup]) -> Result<()> {
+        for group in groups {
+            self.socket.drop_membership(group.to_group())?;
         }
         Ok(())
     }

@@ -351,10 +351,10 @@ impl Default for TunTapBuilder {
 
 /// A TUN/TAP device.
 pub struct TunTap {
-    file: File,
-    name: String,
-    mode: Mode,
-    persistent: bool,
+    pub(super) file: File,
+    pub(super) name: String,
+    pub(super) mode: Mode,
+    pub(super) persistent: bool,
 }
 
 impl TunTap {

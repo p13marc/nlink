@@ -1,0 +1,5 @@
+error: #[genl_attr(..., be)] requires a `u16`, `u32` or `u64` field (or an `Option` of one), or a `repr` / `bitflags` field of 16 or 32 bits: one byte, a string, bytes and signed integers have no big-endian form here
+ --> tests/ui/fail/09_genl_attr_be_on_a_string.rs:7:15
+  |
+7 |     pub name: String,
+  |               ^^^^^^

@@ -127,11 +127,11 @@ the workflow. For local validation as a non-root user, the
 # As CI runs it: cargo-nextest, one process per test, four at a time.
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
   cargo nextest run -p nlink --test integration --profile ci \
-  --features lab,sockdiag,namespace_watcher,process,serde,replay
+  --features lab,sockdiag,namespace_watcher,process,serde,replay,tuntap
 
 # Without nextest: one process, so one thread.
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
-  cargo test -p nlink --test integration --features lab,sockdiag,namespace_watcher,process,serde,replay \
+  cargo test -p nlink --test integration --features lab,sockdiag,namespace_watcher,process,serde,replay,tuntap \
   -- --test-threads=1
 ```
 
@@ -302,7 +302,7 @@ unsafe pointer casts in `types/`.
 | Feature | Purpose |
 |---|---|
 | `sockdiag` | Socket diagnostics (`NETLINK_SOCK_DIAG`) |
-| `tuntap` | TUN/TAP device management |
+| `tuntap` | TUN/TAP device management; `TunTap::into_async()` gives an `AsyncTunTap` (`recv`/`send`, `AsyncRead`/`AsyncWrite`; 0.34, #999). In the integration lane's features. |
 | `output` | JSON/text output formatting helpers |
 | `namespace_watcher` | Inotify-based netns watching |
 | `lab` | `nlink::lab` namespace + integration-test harness |

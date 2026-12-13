@@ -7,7 +7,8 @@
 # The lane is a rootless container (CLAUDE.md, "Integration tests"):
 #   host root    the kernel checks init_user_ns: the /etc overlay and /sys
 #                remount of a spawned process, a TC police rate table, a
-#                WireGuard device, loading BPF
+#                WireGuard device, loading BPF; and a test that opens
+#                /dev/net/tun, which the container may not have
 #   module ovpn  needs Linux 6.16
 # A local run as host root covers the first group. Nothing in CI does:
 # every line here is a test this lane does not run.
@@ -41,6 +42,7 @@ tc::a_declared_bpf_action_is_compared_by_its_program	host root
 tc::a_pinned_bpf_program_attaches_as_filter_and_action	host root
 tc::flow_hash_lines_install_as_tcs	host root
 tc::police_conform_exceed_reads_as_tc_reads_it	host root
+tuntap::an_async_tun_carries_packets_both_ways	host root
 wireguard_echo::a_large_peer_set_reaches_the_kernel_whole	host root
 wireguard_echo::a_prefix_on_two_peers_is_refused	host root
 wireguard_echo::a_sub_second_keepalive_is_one_second	host root
