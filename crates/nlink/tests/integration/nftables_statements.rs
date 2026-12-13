@@ -1826,6 +1826,88 @@ async fn numgen_and_hash_read_and_write_as_nft_does() -> nlink::Result<()> {
     Ok(())
 }
 
+/// #917: a jhash hashes every byte of its fields, as nft has the kernel
+/// hash them. `NFTA_HASH_LEN` is in bytes: nft sends 16 for `jhash ip6
+/// saddr`, a lone field's own length (2 for `tcp dport`), and a
+/// concatenation's fields each padded to 4 bytes. nlink sent 4 per field,
+/// so an IPv6 source hashed 4 of its 16 bytes and every source in a /32
+/// shared a bucket. nft installs each line in one chain, nlink in another,
+/// and the two chains' hash expressions must be the same, length and
+/// registers included; then nft's rules lift to typed statements, which
+/// they could not while nlink loaded the fields elsewhere.
+#[tokio::test]
+async fn jhash_hashes_every_byte_of_its_fields_as_nft_does() -> nlink::Result<()> {
+    use nlink::netlink::nftables::{Generated, PacketField};
+    nlink::require_root!();
+    nlink::require_modules!("nf_tables", "nft_hash");
+
+    let ns = TestNamespace::new("nft-jhash")?;
+    let cases = [
+        ("meta mark set jhash ip6 saddr mod 4", vec![PacketField::Ip6Saddr]),
+        ("meta mark set jhash tcp dport mod 4", vec![PacketField::TcpDport]),
+        ("meta mark set jhash ip saddr mod 4", vec![PacketField::Ip4Saddr]),
+        (
+            "meta mark set jhash ip saddr . tcp dport mod 4",
+            vec![PacketField::Ip4Saddr, PacketField::TcpDport],
+        ),
+        (
+            "meta mark set jhash ip6 saddr . tcp dport mod 4",
+            vec![PacketField::Ip6Saddr, PacketField::TcpDport],
+        ),
+    ];
+    let mut script = String::from("table inet t {\n chain a { type filter hook output priority 0;\n");
+    for (line, _) in &cases {
+        script.push_str(&format!("  {line}\n"));
+    }
+    script.push_str(" }\n chain b { type filter hook output priority 0; }\n}\n");
+    let file = std::env::temp_dir().join(format!("nlink-jhash-{}.nft", std::process::id()));
+    std::fs::write(&file, &script).map_err(nlink::Error::from)?;
+    let installed = ns.exec("nft", &["-f", file.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&file);
+    installed?;
+
+    let nft = ns.connection_for::<Nftables>()?;
+    for (_, fields) in &cases {
+        let rule = Rule::new("t", "b")
+            .family(Family::Inet)
+            .generate(Generated::Jhash { fields: fields.clone(), modulus: 4, seed: None, offset: 0 })
+            .set_meta_from(MetaKey::Mark);
+        nft.add_rule(rule).await?;
+    }
+    let rules = nft.list_rules("t", Family::Inet).await?;
+    let hashes = |chain: &str| -> Vec<RuleExpr> {
+        rules
+            .iter()
+            .filter(|r| r.chain == chain)
+            .flat_map(|r| r.expressions())
+            .filter(|e| matches!(e, RuleExpr::Hash { .. }))
+            .collect()
+    };
+    let lens = |chain: &str| -> Vec<u32> {
+        hashes(chain)
+            .iter()
+            .map(|e| match e {
+                RuleExpr::Hash { len, .. } => *len,
+                _ => unreachable!(),
+            })
+            .collect()
+    };
+    assert_eq!(lens("a"), [16, 2, 4, 8, 20], "nft's lengths, as #917 has them");
+    assert_eq!(lens("b"), lens("a"), "nlink's chain b, nft's chain a");
+    // The rest of each expression too, registers included: nft loads the
+    // fields from `NFT_REG_2`, after the hash's own register.
+    assert_eq!(hashes("b"), hashes("a"), "the whole hash expression");
+    // nft's rules lift to typed statements: lowering one again gives nft's
+    // bytes, the length included.
+    let raw = rules
+        .iter()
+        .filter(|r| r.chain == "a")
+        .filter(|r| r.spec().items().iter().any(|i| matches!(i, nlink::netlink::nftables::Item::Expr(_))))
+        .count();
+    assert_eq!(raw, 0, "every jhash nft writes lifts typed");
+    Ok(())
+}
+
 /// #703: a `numgen inc mod 2` mark alternates, and a `jhash … mod 1 offset
 /// 7` mark is 7 for every packet: counters on each mark see it.
 #[tokio::test]

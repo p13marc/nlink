@@ -891,48 +891,86 @@ async fn a_ct_timeout_too_long_for_the_kernels_jiffies_is_refused() -> nlink::Re
     Ok(())
 }
 
-/// A state that leaves the declaration keeps the value it had (#921). The
-/// kernel reads back every state, the ones it filled in from the namespace
-/// too, so the diff cannot tell a state that was declared before from one
-/// that never was, and a recreate would put every connection holding the
-/// object back on the namespace's timeouts. The same declaration on a new
-/// table gets the namespace's timeout.
+/// A state that leaves the declaration goes back to the namespace's
+/// timeout (#921). The kernel reads back every state, the ones it filled in
+/// from the namespace too, so only the states nlink recorded creating the
+/// object tell the diff that one left; it recreates the object, and the
+/// rule that holds it, which a timeout object needs, having no update.
+/// A→B→A, each step converging: `replied` is 300, then what the same
+/// declaration gets on a fresh table, then 300 again.
 #[tokio::test]
-async fn a_ct_timeout_state_that_leaves_the_declaration_keeps_its_value() -> nlink::Result<()> {
+async fn a_ct_timeout_state_that_leaves_the_declaration_returns_to_the_namespaces() -> nlink::Result<()> {
     require_root!();
     nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack");
 
     let ns = TestNamespace::new("nft-cttimeout-left")?;
-    let conn = ns.connection_for::<Nftables>()?;
-    let policy = |states: &[(UdpTimeout, u32)]| {
+    let policy = |table: &str, states: &[(UdpTimeout, u32)]| {
         let timeout = CtTimeoutObject::udp(states.iter().copied());
-        NftablesConfig::new().table("t", Family::Ip, move |t| {
+        NftablesConfig::new().table(table, Family::Ip, move |t| {
             t.object("udp", ObjectConfig::CtTimeout(timeout))
+                .chain("pre", |c| c.base(BaseChain::filter(FilterHook::Prerouting, Priority::Filter)))
+                .rule("pre", |r| r.match_l4proto(17).set_ct_timeout("udp"))
         })
     };
-    let replied = async || -> nlink::Result<Option<u32>> {
-        Ok(match object(&conn, "udp").await? {
-            ObjectState::CtTimeout(timeout) => {
+    let replied = async |conn: &Connection<Nftables>, table: &str| -> nlink::Result<Option<u32>> {
+        let objects = conn.list_objects_in(table, Family::Ip).await?;
+        Ok(match objects.into_iter().find(|o| o.name == "udp").map(|o| o.state) {
+            Some(ObjectState::CtTimeout(timeout)) => {
                 timeout.timeouts.get(&(UdpTimeout::Replied as u16)).copied()
             }
             other => panic!("not a ct timeout: {other:?}"),
         })
     };
 
-    let both = policy(&[(UdpTimeout::Unreplied, 60), (UdpTimeout::Replied, 300)]);
-    both.diff(&conn).await?.apply(&conn).await?;
-    assert_eq!(replied().await?, Some(300));
+    // What the one-state declaration gets on a table of its own: the
+    // namespace's, 120 s (180 s before Linux 5.0).
+    let conn = ns.connection_for::<Nftables>()?;
+    let fresh = policy("fresh", &[(UdpTimeout::Unreplied, 60)]);
+    fresh.diff(&conn).await?.apply(&conn).await?;
+    let namespaces = replied(&conn, "fresh").await?.expect("the kernel fills in replied");
+    assert_ne!(namespaces, 300);
+    conn.del_table("fresh", Family::Ip).await?;
 
-    let one = policy(&[(UdpTimeout::Unreplied, 60)]);
+    let both = policy("t", &[(UdpTimeout::Unreplied, 60), (UdpTimeout::Replied, 300)]);
+    let one = policy("t", &[(UdpTimeout::Unreplied, 60)]);
+    let expected = [300, namespaces, 300];
+    assert_transition(&ns, &[both.clone(), one, both], false, async |i, conn| {
+        let got = replied(conn, "t").await.map_err(|e| e.to_string())?;
+        if got == Some(expected[i]) {
+            Ok(())
+        } else {
+            Err(format!("replied is {got:?}, not {}", expected[i]))
+        }
+    })
+    .await
+}
+
+/// A ct timeout nlink did not create carries no record of its states, so
+/// the diff compares it as it always has: the declared states only (#921).
+/// A state nft set and the declaration leaves out is not a change.
+#[tokio::test]
+async fn a_ct_timeout_nft_made_compares_by_its_declared_states() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack");
+
+    let ns = TestNamespace::new("nft-cttimeout-nft")?;
+    let script = "table ip t {
+ ct timeout udp-policy { protocol udp; policy = { unreplied: 60, replied: 300 }; }
+}
+";
+    let file = std::env::temp_dir().join(format!("nlink-cttimeout-nft-{}.nft", std::process::id()));
+    std::fs::write(&file, script).map_err(nlink::Error::from)?;
+    let installed = ns.exec("nft", &["-f", file.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&file);
+    installed?;
+
+    let conn = ns.connection_for::<Nftables>()?;
+    let one = NftablesConfig::new().table("t", Family::Ip, |t| {
+        let timeout = CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]);
+        t.object("udp-policy", ObjectConfig::CtTimeout(timeout))
+    });
     let diff = one.diff(&conn).await?;
-    assert!(diff.is_empty(), "a state that left is not a change: {diff}");
-    assert_eq!(replied().await?, Some(300), "and keeps its value");
-
-    conn.del_table("t", Family::Ip).await?;
-    one.diff(&conn).await?.apply(&conn).await?;
-    // The namespace's: 120 s, or 180 s before Linux 5.0.
-    let fresh = replied().await?;
-    assert!(fresh.is_some_and(|secs| secs != 300), "on a new table: {fresh:?}");
+    assert!(diff.is_empty(), "no record, no change: {diff}");
     Ok(())
 }
 

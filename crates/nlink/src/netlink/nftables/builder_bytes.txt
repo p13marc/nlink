@@ -526,14 +526,14 @@ numgen_random inet: c02835627a4c81ab c02835627a4c81ab ct mark set numgen random 
 numgen_random ip: c02835627a4c81ab c02835627a4c81ab ct mark set numgen random mod 10 offset 3
 numgen_random ip6: c02835627a4c81ab c02835627a4c81ab ct mark set numgen random mod 10 offset 3
 numgen_random bridge: c02835627a4c81ab c02835627a4c81ab ct mark set numgen random mod 10 offset 3
-jhash_mark inet: 734cf880caa62c36 734cf880caa62c36 meta mark set jhash ip saddr . tcp dport mod 4 seed 0x1
-jhash_mark ip: 0697d4c3bca71896 0697d4c3bca71896 meta mark set jhash ip saddr . tcp dport mod 4 seed 0x1
-jhash_mark ip6: 734cf880caa62c36 734cf880caa62c36 meta mark set jhash ip saddr . tcp dport mod 4 seed 0x1
-jhash_mark bridge: 22bc9685c5b96d8d 22bc9685c5b96d8d meta mark set jhash ip saddr . tcp dport mod 4 seed 0x1
-jhash_v6 inet: 977de4d3dcd8c1ad 977de4d3dcd8c1ad meta priority set jhash ip6 saddr mod 3 offset 7
-jhash_v6 ip: 977de4d3dcd8c1ad 977de4d3dcd8c1ad meta priority set jhash ip6 saddr mod 3 offset 7
-jhash_v6 ip6: 24607bf5bfd09cc5 24607bf5bfd09cc5 meta priority set jhash ip6 saddr mod 3 offset 7
-jhash_v6 bridge: b9480c5d0189263f b9480c5d0189263f meta priority set jhash ip6 saddr mod 3 offset 7
+jhash_mark inet: da5d82bf108a4df2 da5d82bf108a4df2 meta mark set jhash ip saddr . tcp dport mod 4 seed 0x1
+jhash_mark ip: 667e618bac721f52 667e618bac721f52 meta mark set jhash ip saddr . tcp dport mod 4 seed 0x1
+jhash_mark ip6: da5d82bf108a4df2 da5d82bf108a4df2 meta mark set jhash ip saddr . tcp dport mod 4 seed 0x1
+jhash_mark bridge: f4b3555b1a5e2179 f4b3555b1a5e2179 meta mark set jhash ip saddr . tcp dport mod 4 seed 0x1
+jhash_v6 inet: 61dcd4740f8f37d1 61dcd4740f8f37d1 meta priority set jhash ip6 saddr mod 3 offset 7
+jhash_v6 ip: 61dcd4740f8f37d1 61dcd4740f8f37d1 meta priority set jhash ip6 saddr mod 3 offset 7
+jhash_v6 ip6: a5374dcae81c1249 a5374dcae81c1249 meta priority set jhash ip6 saddr mod 3 offset 7
+jhash_v6 bridge: ad0723ee9ccae7ab ad0723ee9ccae7ab meta priority set jhash ip6 saddr mod 3 offset 7
 symhash_ct inet: 5723bc65c290c301 5723bc65c290c301 ct mark set symhash mod 2 offset 100
 symhash_ct ip: 5723bc65c290c301 5723bc65c290c301 ct mark set symhash mod 2 offset 100
 symhash_ct ip6: 5723bc65c290c301 5723bc65c290c301 ct mark set symhash mod 2 offset 100

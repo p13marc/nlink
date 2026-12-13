@@ -90,7 +90,7 @@ jobs:
       - uses: https://github.com/dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: https://github.com/Swatinem/rust-cache@v2.9.2
+      - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           cache-targets: false
       - run: cargo clippy --workspace --all-targets --all-features -- --deny warnings
@@ -111,7 +111,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/dtolnay/rust-toolchain@stable
-      - uses: https://github.com/Swatinem/rust-cache@v2.9.2
+      - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           cache-targets: false
       - run: cargo build --workspace --all-targets
@@ -124,7 +124,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/dtolnay/rust-toolchain@stable
-      - uses: https://github.com/Swatinem/rust-cache@v2.9.2
+      - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: all-features
           cache-targets: false
@@ -153,7 +153,7 @@ jobs:
       - uses: https://github.com/dtolnay/rust-toolchain@master
         with:
           toolchain: "1.88"
-      - uses: https://github.com/Swatinem/rust-cache@v2.9.2
+      - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: msrv
           cache-targets: false
@@ -170,7 +170,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/dtolnay/rust-toolchain@stable
-      - uses: https://github.com/Swatinem/rust-cache@v2.9.2
+      - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           cache-targets: false
       - run: cargo doc -p nlink --no-deps --all-features
@@ -224,7 +224,7 @@ jobs:
       # as a job of its own it was 40 s of setup for a second's work. A
       # prebuilt binary, run directly: `cargo install` compiled it on every
       # run, and `cargo machete` needs cargo on the PATH.
-      - uses: https://github.com/taiki-e/install-action@v2.87.7
+      - uses: https://github.com/taiki-e/install-action@v2.90.16
         with:
           tool: cargo-machete
       - run: cargo-machete
@@ -239,7 +239,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/dtolnay/rust-toolchain@stable
       # the docker cargo-deny action cannot see deny.toml -> install directly
-      - uses: https://github.com/taiki-e/install-action@v2.87.7
+      - uses: https://github.com/taiki-e/install-action@v2.90.16
         with:
           tool: cargo-deny
       - run: cargo deny check
@@ -255,7 +255,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/obi1kenobi/cargo-semver-checks-action@v2.9
+      - uses: https://github.com/obi1kenobi/cargo-semver-checks-action@v2.10
         with:
           package: nlink
 
@@ -275,7 +275,7 @@ jobs:
         with:
           toolchain: "1.98"
           targets: s390x-unknown-linux-gnu
-      - uses: https://github.com/Swatinem/rust-cache@v2.9.2
+      - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: s390x
           cache-targets: false

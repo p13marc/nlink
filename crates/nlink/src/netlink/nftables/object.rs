@@ -246,10 +246,11 @@ impl CtHelperObject {
 /// The states left out take the namespace's timeouts
 /// (`net.netfilter.nf_conntrack_*_timeout*`) when the object is created, and
 /// the kernel reads back every state: the declarative diff only compares the
-/// declared ones. So a state that leaves a declaration keeps the value it
-/// had: the diff cannot tell it from one the namespace filled in (#921).
-/// Declare it with the namespace's value, or declare the object under
-/// another name, to change it.
+/// declared ones. nlink records the declared states in the object's userdata
+/// when it creates one, so a state that leaves a declaration recreates the
+/// object, and the state goes back to the namespace's timeout (#921). An
+/// object nlink did not create, or created before 0.34, has no record: a
+/// state that leaves its declaration keeps the value it had.
 ///
 /// The kernel cannot change the object in place, so a changed policy
 /// recreates it. Deleting the object, as a recreate does, puts every
@@ -1003,6 +1004,10 @@ pub struct ObjectInfo {
     /// Created by nlink's declarative apply: it carries nlink's ownership
     /// tag (#527).
     pub managed: bool,
+    /// A ct timeout's states as nlink created it with them, recorded in its
+    /// userdata (#921); `None` for one nlink did not create, or created
+    /// before it recorded them.
+    pub(crate) declared_states: Option<Vec<u16>>,
 }
 
 impl ObjectInfo {
@@ -1331,11 +1336,13 @@ pub(crate) fn parse_object(data: &[u8], family: Family) -> Option<ObjectInfo> {
     let mut use_count = 0;
     let mut comment = None;
     let mut managed = false;
+    let mut declared_states = None;
     for (attr, value) in AttrIter::new(data) {
         match attr & 0x7FFF {
             NFTA_OBJ_USERDATA => {
                 comment = super::userdata::comment_of(value, super::userdata::NFTNL_UDATA_COMMENT);
                 managed = super::userdata::is_owned(value);
+                declared_states = super::userdata::ct_timeout_states(value);
             }
             NFTA_OBJ_TABLE => table = get::string(value).ok().map(str::to_string),
             NFTA_OBJ_NAME => name = get::string(value).ok().map(str::to_string),
@@ -1360,6 +1367,7 @@ pub(crate) fn parse_object(data: &[u8], family: Family) -> Option<ObjectInfo> {
         state,
         comment,
         managed,
+        declared_states,
     })
 }
 

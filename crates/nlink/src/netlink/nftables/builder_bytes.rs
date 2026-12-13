@@ -363,6 +363,10 @@ fn cases() -> Vec<(&'static str, Rule)> {
             })
             .set_ct_from(CtKey::Mark),
         ),
+        // Both jhash lines were recorded again on purpose for #917: a jhash
+        // hashed 4 bytes per field (4 of an IPv6 source's 16) and loaded its
+        // fields from `NFT_REG_1`. It sends nft's length and loads them from
+        // `NFT_REG_2`, as nft does.
         (
             "jhash_mark",
             r().generate(Generated::Jhash {
@@ -787,6 +791,39 @@ fn every_builder_rule_lifts_to_what_it_sent() {
 
 /// A rule cut short anywhere, or bytes that are no rule at all, lift
 /// without a panic, to items that lower (#708).
+/// A hash over a jhash's fields, from where nft loads them, lifts to a
+/// `jhash` only with the length nft sends for those fields; any other
+/// length is read back as it is (review of #1059). Lowering it as a jhash
+/// would send other bytes.
+#[test]
+fn a_hash_of_another_length_stays_raw() {
+    use super::spec::Item;
+    let lift = |exprs: &[Expr]| {
+        let bytes = super::config::expression_bytes(exprs);
+        super::spec_lift::lift(&super::expr::parse_expressions(&bytes), Some(&bytes), Family::Inet)
+    };
+    let raw = |items: &[Item]| items.iter().any(|i| matches!(i, Item::Expr(_)));
+    let fields = vec![PacketField::Ip6Saddr, PacketField::TcpDport];
+    let rule = Rule::new("t", "c")
+        .generate(Generated::Jhash {
+            fields,
+            modulus: 4,
+            seed: None,
+            offset: 0,
+        })
+        .set_meta_from(MetaKey::Mark);
+    let mut exprs = lowered(&rule).unwrap();
+    assert!(!raw(&lift(&exprs)), "nft's length, 20, lifts typed");
+    for len in [4, 8, 16, 24] {
+        for e in &mut exprs {
+            if let Expr::Hash { len: l, .. } = e {
+                *l = len;
+            }
+        }
+        assert!(raw(&lift(&exprs)), "a length of {len} stays raw");
+    }
+}
+
 #[test]
 fn a_broken_rule_lifts_without_a_panic() {
     let lift = |bytes: &[u8], family| {

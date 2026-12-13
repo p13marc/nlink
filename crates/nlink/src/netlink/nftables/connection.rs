@@ -2975,7 +2975,24 @@ fn append_object(builder: &mut MessageBuilder, object: &Object) -> Result<()> {
         object.family,
     );
     super::object::append_object_data(builder, &object.config, object.family);
-    append_userdata(builder, NFTA_OBJ_USERDATA, NFTNL_UDATA_COMMENT, object.comment.as_deref(), object.owned)
+    // A ct timeout records the states it was given: the kernel reads back
+    // every state, so the diff could not tell that one left (#921).
+    let extra = match &object.config {
+        super::object::ObjectConfig::CtTimeout(timeout) => {
+            super::userdata::encode_ct_timeout_states(timeout.timeouts.keys().copied())
+        }
+        _ => Vec::new(),
+    };
+    let userdata = super::userdata::encode_object_userdata(
+        NFTNL_UDATA_COMMENT,
+        object.comment.as_deref(),
+        object.owned,
+        &extra,
+    )?;
+    if let Some(userdata) = userdata {
+        builder.append_attr(NFTA_OBJ_USERDATA, &userdata);
+    }
+    Ok(())
 }
 
 /// A chain's, set's or object's userdata: its comment, of libnftnl TLV
@@ -2987,7 +3004,7 @@ fn append_userdata(
     comment: Option<&str>,
     owned: bool,
 ) -> Result<()> {
-    if let Some(userdata) = super::userdata::encode_object_userdata(kind, comment, owned)? {
+    if let Some(userdata) = super::userdata::encode_object_userdata(kind, comment, owned, &[])? {
         builder.append_attr(attr, &userdata);
     }
     Ok(())
