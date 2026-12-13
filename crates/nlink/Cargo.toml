@@ -32,7 +32,9 @@ lab = ["dep:tracing-subscriber"]
 # netlink frames per syscall. ≥1.5x wall-clock speedup on
 # dump-heavy workloads (BGP route tables, conntrack tables, nft
 # rulesets). Opt-in for one release while soak runs; default-on
-# planned for 0.17. See Plan 158.
+# planned for 0.17. See Plan 158. Each slot holds a whole datagram (up to
+# 1 MiB, #945), so a batched receive in flight holds 32 MiB of address
+# space; at most two idle batches are kept, shared by every thread.
 syscall_batch = []
 # Serialize derives on public diff + result + report types
 # for JSON-shape ABI stability. See Plan 189.

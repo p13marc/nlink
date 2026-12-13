@@ -1526,34 +1526,69 @@ impl AsFd for NetlinkSocket {
 #[cfg(feature = "syscall_batch")]
 pub const NL_BATCH_SIZE: usize = 32;
 
-/// Per-slot recv buffer size. Sized to exceed any realistic
-/// single netlink frame; MSG_TRUNC is a hard error rather than
-/// silent truncation.
+/// Per-slot recv buffer size: the cap every other receive path reads up
+/// to ([`RECV_MAX_CAPACITY`]). A datagram `recvmmsg` cuts to its slot is
+/// already consumed, and nothing can peek past the first one, so a slot
+/// smaller than the largest datagram loses one queued behind smaller ones
+/// (#945). The slots are allocated unzeroed, and a batch of them is
+/// 32 MiB of address space per batched receive in flight
+/// (a receive takes a buffer from a shared pool, which keeps at most two
+/// idle). With glibc's allocator only the pages the kernel writes become
+/// resident; another allocator may hand back pages already in memory.
 #[cfg(feature = "syscall_batch")]
-pub const NL_BUF_SIZE: usize = 32 * 1024;
+pub const NL_BUF_SIZE: usize = RECV_MAX_CAPACITY;
 
 #[cfg(feature = "syscall_batch")]
 struct BatchBufs {
-    /// Owned per-slot recv storage. Allocated once; pointers
-    /// reused across calls.
+    /// Per-slot storage: each `Vec` is empty, with `slot` bytes of capacity
+    /// that only the kernel writes.
     storage: Vec<Vec<u8>>,
-    /// iovec entries pointing into `storage`. Set up at
-    /// construction; the pointers stay valid because `storage`
-    /// is never resized.
-    ///
-    /// Held here even though we don't read the field directly —
-    /// `msgs[i].msg_hdr.msg_iov` is a raw `*mut iovec` into this
-    /// `Vec`, and dropping `iovecs` would dangle those pointers.
-    /// Keeping ownership in the same struct guarantees the
-    /// lifetime extends across `recvmmsg` calls.
-    #[allow(dead_code)]
-    iovecs: Vec<libc::iovec>,
-    /// Per-slot sender address; `msg_hdr.msg_name` points into it, and
-    /// `nl_groups` marks a multicast copy (#465). Held for the same
-    /// lifetime reason as `iovecs`.
-    names: Vec<libc::sockaddr_nl>,
-    /// mmsghdr array; msg_hdr.msg_iov points into `iovecs`.
-    msgs: Vec<libc::mmsghdr>,
+    /// Each slot's size.
+    slot: usize,
+}
+
+/// Batch buffers not in use, shared by every thread. A batched receive
+/// takes one and puts it back, so the memory scales with the receives in
+/// flight at once, not with every thread that ever received: in thread
+/// locals, a 64-worker runtime would have kept 2 GiB of address space.
+#[cfg(feature = "syscall_batch")]
+static IDLE_BATCH_BUFS: BatchPool = BatchPool::new();
+
+/// How many idle batch buffers are kept; more are freed when put back.
+#[cfg(feature = "syscall_batch")]
+const IDLE_BATCH_BUFS_KEPT: usize = 2;
+
+/// A list of idle batch buffers.
+#[cfg(feature = "syscall_batch")]
+struct BatchPool(std::sync::Mutex<Vec<BatchBufs>>);
+
+#[cfg(feature = "syscall_batch")]
+impl BatchPool {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+
+    /// An idle batch buffer, or a new one.
+    fn take(&self) -> BatchBufs {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop()
+            .unwrap_or_else(BatchBufs::new)
+    }
+
+    /// Back to the idle list, or freed if it is full.
+    fn put_back(&self, bufs: BatchBufs) {
+        let mut idle = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if idle.len() < IDLE_BATCH_BUFS_KEPT {
+            idle.push(bufs);
+        }
+    }
+
+    #[cfg(test)]
+    fn idle(&self) -> usize {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
 }
 
 /// What one batched receive read (#945).
@@ -1590,51 +1625,26 @@ fn batch_truncated(received: usize) -> Error {
 #[cfg(feature = "syscall_batch")]
 impl BatchBufs {
     fn new() -> Self {
-        let mut storage: Vec<Vec<u8>> =
-            (0..NL_BATCH_SIZE).map(|_| vec![0u8; NL_BUF_SIZE]).collect();
-        let mut iovecs: Vec<libc::iovec> = storage
-            .iter_mut()
-            .map(|buf| libc::iovec {
-                iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-                iov_len: buf.len(),
-            })
-            .collect();
-        let mut msgs: Vec<libc::mmsghdr> = (0..NL_BATCH_SIZE)
-            .map(|_| unsafe { std::mem::zeroed() })
-            .collect();
-        // SAFETY: sockaddr_nl is plain old data; all-zero is a valid value.
-        let mut names: Vec<libc::sockaddr_nl> = (0..NL_BATCH_SIZE)
-            .map(|_| unsafe { std::mem::zeroed() })
-            .collect();
-        for (i, msg) in msgs.iter_mut().enumerate() {
-            msg.msg_hdr.msg_iov = &mut iovecs[i] as *mut _;
-            msg.msg_hdr.msg_iovlen = 1;
-            msg.msg_hdr.msg_name = &mut names[i] as *mut libc::sockaddr_nl as *mut libc::c_void;
-            msg.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-            msg.msg_hdr.msg_control = std::ptr::null_mut();
-            msg.msg_hdr.msg_controllen = 0;
-            msg.msg_hdr.msg_flags = 0;
-            msg.msg_len = 0;
-        }
+        Self::with_slot(NL_BUF_SIZE)
+    }
+
+    fn with_slot(slot: usize) -> Self {
+        // Not zeroed: nothing reads past what the kernel wrote, so there is
+        // no reason to ask the allocator for zeroed pages.
         BatchBufs {
-            storage,
-            iovecs,
-            names,
-            msgs,
+            storage: (0..NL_BATCH_SIZE).map(|_| Vec::with_capacity(slot)).collect(),
+            slot,
         }
     }
 
-    /// Reset per-call mutable fields on the first `n` slots. The
-    /// iov_base / iov_len / msg_iov bindings stay valid.
-    fn prepare(&mut self, n: usize) {
-        for i in 0..n {
-            self.msgs[i].msg_len = 0;
-            self.msgs[i].msg_hdr.msg_flags = 0;
-            // The kernel writes the address length back; reset it.
-            self.msgs[i].msg_hdr.msg_namelen =
-                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-            self.names[i].nl_groups = 0;
-        }
+    /// The first `len` bytes of slot `i`, as the last `recvmmsg` wrote
+    /// them.
+    fn received(&self, i: usize, len: usize) -> Vec<u8> {
+        assert!(len <= self.slot, "a slot holds {} bytes, not {len}", self.slot);
+        // SAFETY: the slot's buffer has `slot` bytes of capacity, and the
+        // kernel wrote its first `len` (`msg_len`, checked against the slot
+        // above and against `MSG_TRUNC` by the caller).
+        unsafe { std::slice::from_raw_parts(self.storage[i].as_ptr(), len) }.to_vec()
     }
 }
 
@@ -1695,16 +1705,16 @@ impl NetlinkSocket {
     ///
     /// On `EAGAIN`/`EWOULDBLOCK` returns `Ok(0)` after the
     /// `AsyncFd` re-arms — caller can poll again or back off.
-    /// Other syscall errors propagate. `MSG_TRUNC` on any slot is
-    /// promoted to `Error::invalid_message` ("frame exceeded
-    /// `NL_BUF_SIZE`") — the 32 KiB per-slot buffer exceeds every
-    /// realistic netlink frame, so this signals a kernel ABI
-    /// violation worth screaming about rather than silently
-    /// dropping bytes.
+    /// Other syscall errors propagate.
     ///
-    /// The per-socket buffer pool is lazily allocated on first
-    /// call (`NL_BATCH_SIZE * NL_BUF_SIZE = 1 MiB`) and reused
-    /// across subsequent calls.
+    /// Each slot has room for a datagram of 1 MiB, the cap of every receive
+    /// path, wherever it is in the batch (#945); one past that is dropped
+    /// and reported as [`ErrorDetail::FrameTruncated`](crate::ErrorDetail::FrameTruncated)
+    /// after the datagrams read before it. The buffers take
+    /// 32 MiB of address space per batched receive in flight
+    /// (a receive takes a buffer from a shared pool, which keeps at most two
+    /// idle). With glibc's allocator only the pages the kernel writes become
+    /// resident; another allocator may hand back pages already in memory.
     ///
     /// # Cancellation safety
     ///
@@ -1799,116 +1809,95 @@ impl NetlinkSocket {
     }
 
     fn recv_batch_inner(socket: &Socket, max: usize) -> std::io::Result<BatchRead> {
+        let mut bufs = IDLE_BATCH_BUFS.take();
+        let read = Self::recv_batch_into(socket, max, &mut bufs);
+        IDLE_BATCH_BUFS.put_back(bufs);
+        read
+    }
+
+    /// One `recvmmsg` into `bufs`. Every slot has room for the largest
+    /// datagram any receive path reads, so nothing needs to be known about
+    /// a datagram before it is read (#945).
+    fn recv_batch_into(socket: &Socket, max: usize, bufs: &mut BatchBufs) -> std::io::Result<BatchRead> {
         let fd = socket.as_raw_fd();
-        // The next datagram's length, before anything is consumed. One
-        // larger than a slot is read alone and whole, as every other
-        // receive path reads it; `recvmmsg` would cut it to the slot and
-        // the rest would be gone (#945).
-        let next = past_dump_race(|| {
-            // SAFETY: a zero-length peek writes nothing; with `MSG_TRUNC`
-            // it returns the datagram's real length.
+        let max = max.min(NL_BATCH_SIZE);
+        // The headers live on this stack frame for the one call: an iovec
+        // per slot into its storage, a sender address per slot, and the
+        // mmsghdr array that points at both.
+        let mut iovecs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; NL_BATCH_SIZE];
+        // SAFETY: sockaddr_nl and mmsghdr are plain old data; all-zero is a
+        // valid value of each (null pointers, zero lengths).
+        let mut names: [libc::sockaddr_nl; NL_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+        let mut msgs: [libc::mmsghdr; NL_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+        for i in 0..max {
+            iovecs[i] = libc::iovec {
+                iov_base: bufs.storage[i].as_mut_ptr() as *mut libc::c_void,
+                iov_len: bufs.slot,
+            };
+            msgs[i].msg_hdr.msg_iov = &mut iovecs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+            msgs[i].msg_hdr.msg_name = &mut names[i] as *mut libc::sockaddr_nl as *mut libc::c_void;
+            msgs[i].msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        }
+
+        // SAFETY: `recvmmsg` requires the mmsghdr array to be valid for
+        // reads and writes for `max` entries. Each entry's iovec and name
+        // point into arrays on this frame, and each iovec into a slot's
+        // storage with `slot` bytes of capacity; all outlive the call.
+        // MSG_DONTWAIT skips blocking; timeout = NULL because the kernel
+        // `timeout` arg has been buggy since 2010 (see `man recvmmsg(2)`
+        // BUGS) — tokio::time::timeout is the right tool.
+        let n = past_dump_race(|| {
             let n = unsafe {
-                libc::recv(
+                libc::recvmmsg(
                     fd,
+                    msgs.as_mut_ptr(),
+                    max as libc::c_uint,
+                    // `MSG_TRUNC`: a slot's `msg_len` is the datagram's
+                    // real length, also when it was cut.
+                    libc::MSG_DONTWAIT | libc::MSG_TRUNC,
                     std::ptr::null_mut(),
-                    0,
-                    libc::MSG_PEEK | libc::MSG_TRUNC | libc::MSG_DONTWAIT,
                 )
             };
             if n < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            Ok(n as usize)
+            Ok(n)
         })?;
-        if next > NL_BUF_SIZE {
-            return Ok(match recv_whole(socket, libc::MSG_DONTWAIT)? {
-                RecvWhole::Frame(data, false) => BatchRead {
-                    frames: vec![data],
-                    ..Default::default()
-                },
-                // A notification: not part of what a batched receive reads.
-                RecvWhole::Frame(_, true) => BatchRead::default(),
-                RecvWhole::TooLarge(received) => BatchRead {
-                    truncated: Some(received),
-                    ..Default::default()
-                },
-            });
-        }
 
-        // Per-call buffer pool — lazily initialized in TLS to keep
-        // recv_batch &self (no Mutex contention). The cost is one
-        // BatchBufs per thread that ever calls recv_batch on any
-        // socket; for the per-connection single-flight pattern
-        // that's exactly one.
-        thread_local! {
-            static BUFS: std::cell::RefCell<Option<BatchBufs>> =
-                const { std::cell::RefCell::new(None) };
-        }
-
-        BUFS.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let bufs = borrow.get_or_insert_with(BatchBufs::new);
-            bufs.prepare(max);
-
-            // SAFETY: `recvmmsg` requires the mmsghdr array to be
-            // valid for reads and writes for `max` entries; we own
-            // it via the thread-local BatchBufs and the iovec
-            // pointers reference owned storage that outlives this
-            // call (storage is never resized after BatchBufs::new).
-            // MSG_DONTWAIT skips blocking; timeout = NULL because
-            // the kernel `timeout` arg has been buggy since 2010
-            // (see `man recvmmsg(2)` BUGS) — tokio::time::timeout
-            // is the right tool.
-            let n = past_dump_race(|| {
-                let n = unsafe {
-                    libc::recvmmsg(
-                        fd,
-                        bufs.msgs.as_mut_ptr(),
-                        max as libc::c_uint,
-                        // `MSG_TRUNC`: a slot's `msg_len` is the datagram's
-                        // real length, also when it was cut.
-                        libc::MSG_DONTWAIT | libc::MSG_TRUNC,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if n < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(n)
-            })?;
-
-            let mut read = BatchRead {
-                frames: Vec::with_capacity(n as usize),
-                ..Default::default()
-            };
-            for i in 0..n as usize {
-                let len = bufs.msgs[i].msg_len as usize;
-                let flags = bufs.msgs[i].msg_hdr.msg_flags;
-                // Batched receives serve dumps, which are request/reply: a
-                // multicast copy here is a notification, not part of the
-                // dump, and is dropped (#465).
-                if bufs.names[i].nl_groups != 0 {
-                    continue;
-                }
-                if flags & libc::MSG_TRUNC != 0 || len > NL_BUF_SIZE {
-                    // Behind the first, whose length was checked: this one
-                    // is consumed and cut. What was read before it and
-                    // after it is kept, and it is reported in its place.
-                    // (Only the first such: a second is rarer than rare,
-                    // and the error already says a datagram was lost.)
-                    if read.truncated.is_none() {
-                        read.truncated = Some(len);
-                    }
-                    continue;
-                }
-                let frame = bufs.storage[i][..len].to_vec();
-                match read.truncated {
-                    None => read.frames.push(frame),
-                    Some(_) => read.after.push(frame),
-                }
+        let mut read = BatchRead {
+            frames: Vec::with_capacity(n as usize),
+            ..Default::default()
+        };
+        for i in 0..n as usize {
+            let len = msgs[i].msg_len as usize;
+            let flags = msgs[i].msg_hdr.msg_flags;
+            // Batched receives serve dumps, which are request/reply: a
+            // multicast copy here is a notification, not part of the
+            // dump, and is dropped (#465).
+            if names[i].nl_groups != 0 {
+                continue;
             }
-            Ok(read)
-        })
+            if flags & libc::MSG_TRUNC != 0 || len > bufs.slot {
+                // Past the cap: consumed and cut. What was read before it
+                // and after it is kept, and it is reported in its place.
+                // (Only the first such: a second is rarer than rare, and
+                // the error already says a datagram was lost.)
+                if read.truncated.is_none() {
+                    read.truncated = Some(len);
+                }
+                continue;
+            }
+            let frame = bufs.received(i, len);
+            match read.truncated {
+                None => read.frames.push(frame),
+                Some(_) => read.after.push(frame),
+            }
+        }
+        Ok(read)
     }
 
     /// Send up to `msgs.len()` netlink request frames in one
@@ -2191,38 +2180,25 @@ mod batch_tests {
     use super::*;
 
     #[test]
-    fn batch_bufs_initialization_wires_iovecs() {
+    fn batch_bufs_hold_the_largest_datagram_per_slot() {
         let bufs = BatchBufs::new();
+        assert_eq!(NL_BUF_SIZE, RECV_MAX_CAPACITY, "a slot holds what every receive path reads");
         assert_eq!(bufs.storage.len(), NL_BATCH_SIZE);
-        assert_eq!(bufs.iovecs.len(), NL_BATCH_SIZE);
-        assert_eq!(bufs.msgs.len(), NL_BATCH_SIZE);
-        for i in 0..NL_BATCH_SIZE {
-            assert_eq!(bufs.storage[i].len(), NL_BUF_SIZE);
-            assert_eq!(bufs.iovecs[i].iov_len, NL_BUF_SIZE);
-            assert_eq!(
-                bufs.iovecs[i].iov_base as *const u8,
-                bufs.storage[i].as_ptr()
-            );
-            // msg_iov should point at the i-th iovec.
-            assert_eq!(
-                bufs.msgs[i].msg_hdr.msg_iov as *const libc::iovec,
-                &bufs.iovecs[i] as *const libc::iovec
-            );
-            assert_eq!(bufs.msgs[i].msg_hdr.msg_iovlen, 1);
-        }
+        assert!(bufs.storage.iter().all(|s| s.is_empty() && s.capacity() >= NL_BUF_SIZE));
     }
 
+    /// Buffers are shared, not kept per thread: one put back can be taken
+    /// again, and at most `IDLE_BATCH_BUFS_KEPT` wait idle.
     #[test]
-    fn batch_bufs_prepare_resets_mutable_fields() {
-        let mut bufs = BatchBufs::new();
-        // Pretend a previous recvmmsg populated these.
-        bufs.msgs[0].msg_len = 1234;
-        bufs.msgs[0].msg_hdr.msg_flags = libc::MSG_TRUNC;
-        bufs.msgs[5].msg_len = 567;
-        bufs.prepare(8);
-        assert_eq!(bufs.msgs[0].msg_len, 0);
-        assert_eq!(bufs.msgs[0].msg_hdr.msg_flags, 0);
-        assert_eq!(bufs.msgs[5].msg_len, 0);
+    fn batch_bufs_are_reused_and_the_idle_list_is_bounded() {
+        let pool = BatchPool::new();
+        pool.put_back(BatchBufs::with_slot(4096));
+        assert_eq!(pool.take().slot, 4096, "the buffer put back is the one taken");
+        assert_eq!(pool.idle(), 0);
+        for _ in 0..IDLE_BATCH_BUFS_KEPT + 3 {
+            pool.put_back(BatchBufs::with_slot(4096));
+        }
+        assert_eq!(pool.idle(), IDLE_BATCH_BUFS_KEPT, "the rest are freed");
     }
 }
 
@@ -2275,45 +2251,51 @@ mod recv_msg_truncate_tests {
         (rx, bound().0, SocketAddr::new(pid, 0))
     }
 
-    /// #945: a batched receive returns a datagram larger than one of its
-    /// 32 KiB slots whole when it is the next one, and when it comes
-    /// behind others it returns those first. It used to fail on the large
-    /// one and lose the ones read with it.
+    /// #945: a batched receive returns a datagram over 32 KiB whole, first
+    /// in the batch or behind others. Behind others it used to be cut to a
+    /// 32 KiB slot and lost, reported as `FrameTruncated`: a datagram
+    /// `recvmmsg` cuts is already consumed.
     #[cfg(feature = "syscall_batch")]
     #[tokio::test]
-    async fn a_batched_receive_keeps_what_it_read_around_a_large_datagram() {
+    async fn a_datagram_over_32_kib_arrives_whole_wherever_it_is_in_a_batch() {
         let (rx, tx, to) = usersock_pair();
-        let big: Vec<u8> = (0..NL_BUF_SIZE + 8192).map(|i| i as u8).collect();
+        let big = |n: usize| -> Vec<u8> { (0..n).map(|i| (i % 251) as u8).collect() };
         let small = vec![0xcd; 64];
-
-        // The large one first: it arrives whole, and the next after it.
-        tx.send_to(&big, &to, 0).expect("send big");
-        tx.send_to(&small, &to, 0).expect("send small");
+        let sent = vec![big(40 * 1024), small.clone(), big(48 * 1024), small.clone(), big(36 * 1024)];
+        for datagram in &sent {
+            tx.send_to(datagram, &to, 0).expect("send");
+        }
         let mut out = Vec::new();
-        while out.len() < 2 {
+        while out.len() < sent.len() {
             rx.recv_batch(&mut out, NL_BATCH_SIZE).await.expect("recv_batch");
         }
-        assert!(out[0] == big, "the large datagram: got {} bytes", out[0].len());
-        assert_eq!(out[1], small);
+        let lens = |v: &[Vec<u8>]| v.iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(lens(&out), lens(&sent));
+        assert!(out == sent, "every datagram whole and in order");
+    }
 
-        // Behind another: the one before it is not lost with it.
-        tx.send_to(&small, &to, 0).expect("send small");
-        tx.send_to(&big, &to, 0).expect("send big");
-        tx.send_to(&small, &to, 0).expect("send small");
+    /// A datagram past its slot (here a 32 KiB one, standing in for the
+    /// 1 MiB cap a test cannot send past) is reported where it was: the
+    /// datagrams before it first, then the error, then those behind it.
+    #[cfg(feature = "syscall_batch")]
+    #[tokio::test]
+    async fn a_datagram_past_its_slot_is_reported_in_its_place() {
+        let (rx, tx, to) = usersock_pair();
+        let first = vec![0xab; 64];
+        let last = vec![0xcd; 64];
+        tx.send_to(&first, &to, 0).expect("send");
+        tx.send_to(&vec![1u8; 40 * 1024], &to, 0).expect("send");
+        tx.send_to(&last, &to, 0).expect("send");
+        let mut bufs = BatchBufs::with_slot(32 * 1024);
+        let read = NetlinkSocket::recv_batch_into(rx.fd.get_ref(), NL_BATCH_SIZE, &mut bufs).expect("recvmmsg");
+        assert_eq!(read.truncated, Some(40 * 1024));
+        assert_eq!(rx.batch_read(read).expect("the one before it"), vec![first]);
         let mut out = Vec::new();
-        let mut lost = None;
-        while out.len() < 2 {
-            match rx.recv_batch(&mut out, NL_BATCH_SIZE).await {
-                Ok(_) => {}
-                Err(e) => {
-                    assert!(lost.is_none(), "one datagram is reported, once: {e}");
-                    assert_eq!(out.len(), 1, "the datagram before it was returned first: {e}");
-                    assert!(e.is_truncated(), "{e}");
-                    lost = Some(e);
-                }
-            }
-        }
-        assert_eq!(out, vec![small.clone(), small.clone()]);
+        let err = rx.recv_batch(&mut out, NL_BATCH_SIZE).await.expect_err("then the lost one");
+        assert!(err.is_truncated(), "{err}");
+        assert!(out.is_empty());
+        rx.recv_batch(&mut out, NL_BATCH_SIZE).await.expect("then the one behind it");
+        assert_eq!(out, vec![last]);
     }
 
     /// #505: a datagram larger than the initial receive buffer was consumed
