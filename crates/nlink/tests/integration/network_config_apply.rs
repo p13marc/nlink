@@ -2512,6 +2512,60 @@ async fn an_erspans_output_key_is_compared() -> Result<()> {
 /// declared class sends them, and the comparison looked at rate, ceil,
 /// bursts and priority only: a class whose quantum or overhead drifted
 /// matched its declaration and was never put right.
+/// #1046: an HTB class tc wrote matches nlink's declaration of the same
+/// line when its burst is not a whole number of ticks. The kernel keeps
+/// the ticks it is sent; tc 6.15 rounds them up and nlink cut them down,
+/// so 64k at 10mbit was 819200 from tc and 819199 from nlink, 65536 and
+/// 65535 bytes read back, and the declaration never converged on tc's
+/// class. tc before 6.15 cuts the time to whole microseconds (819187), so
+/// the test needs 6.15 or later.
+#[tokio::test]
+async fn an_htb_burst_tc_writes_matches_its_declaration() -> Result<()> {
+    use nlink::netlink::tc::HtbClassConfig;
+    use nlink::TcHandle;
+    nlink::require_root!();
+    nlink::require_modules!("dummy", "sch_htb");
+
+    with_timeout(async {
+        let ns = TestNamespace::new("htb-burst-ticks")?;
+        let version = ns.exec("tc", &["-V"])?;
+        let rounds_up = version
+            .split("iproute2-")
+            .nth(1)
+            .and_then(|v| {
+                let mut parts = v.split('.').map(|n| n.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>());
+                Some((parts.next()?.ok()?, parts.next()?.ok()?))
+            })
+            .is_some_and(|v| v >= (6, 15));
+        if !rounds_up {
+            eprintln!("Skipping test: tc before 6.15 rounds a burst's ticks differently");
+            return Ok(());
+        }
+        let conn = conn_in_ns(&ns)?;
+        let h = |m: u16, n: u16| TcHandle::new(m, n);
+        for line in ["rate 10mbit burst 64k cburst 64k", "rate 100mbit burst 32k cburst 48k", "rate 3mbit burst 10000 cburst 20000"] {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let class = HtbClassConfig::parse_params(&words)?;
+            let cfg = || {
+                let class = class.clone();
+                NetworkConfig::new()
+                    .link("d0", |l| l.dummy().up())
+                    .qdisc("d0", |q| q.htb().default_class(0x10))
+                    .tc("d0", move |t| t.class(h(1, 0), h(1, 0x10), class))
+            };
+            let applied = cfg().apply(&conn).await?;
+            assert!(applied.is_success(), "{line}: {applied:?}");
+            let mut args = vec!["class", "change", "dev", "d0", "parent", "1:", "classid", "1:10", "htb"];
+            args.extend(&words);
+            ns.exec("tc", &args)?;
+            let diff = cfg().diff(&conn).await?;
+            assert!(diff.is_empty(), "htb {line}: tc's class differs from nlink's declaration: {diff:?}");
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn an_htb_classs_quantum_and_overhead_are_compared() -> Result<()> {
     use nlink::netlink::tc::HtbClassConfig;

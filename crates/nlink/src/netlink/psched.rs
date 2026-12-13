@@ -151,12 +151,21 @@ impl Psched {
     /// iproute2's `tc_calc_xmittime()`. This is the conversion the kernel
     /// expects for `tc_tbf_qopt.buffer`, `tc_htb_opt.buffer` and
     /// `tc_police.burst`. A zero rate yields 0 rather than dividing by zero.
+    ///
+    /// Rounded up, as iproute2 has since 6.15 ("tc: Fix rounding in
+    /// tc_calc_xmittime and tc_calc_xmitsize"): a time long enough for
+    /// the size. Cut down, 64 KiB at 10 mbit, 819199.99… ticks in floating
+    /// point, was 819199 where tc's is 819200, so a police or HTB burst tc
+    /// installed never matched nlink's declaration of the same line
+    /// (#1046). iproute2 before 6.15 cut the time to whole microseconds
+    /// first, and its ticks can be up to one microsecond's worth lower.
     pub fn calc_xmittime(&self, rate_bytes_per_sec: u64, size_bytes: u32) -> u32 {
         if rate_bytes_per_sec == 0 {
             return 0;
         }
+        // tc's order of operations, so the floating point agrees with it.
         let secs = f64::from(size_bytes) / (rate_bytes_per_sec as f64);
-        self.time2tick(TIME_UNITS_PER_SEC * secs)
+        saturate_u32((TIME_UNITS_PER_SEC * secs * self.tick_in_usec).ceil())
     }
 
     /// Bytes transmitted at `rate_bytes_per_sec` in `ticks`.
@@ -385,14 +394,22 @@ pub(crate) fn tbf_bucket_declared(rate_bytes_per_sec: u64, dumped: u32, framing:
 /// keeps the tick count sent in `qopt.mtu`, and the dump is that count's
 /// bytes, rounded down: the same shrinking round trip as a bucket's, in
 /// iproute2's arithmetic and not the kernel's.
+///
+/// The byte count nearest the dump that reads as it is taken, on either
+/// side: ticks are rounded up from bytes (#1046), so the count sent is
+/// usually at or below the dump, and floating point can put a count that
+/// is exactly a whole number of ticks one tick above.
 pub(crate) fn tbf_mtu_declared(rate_bytes_per_sec: u64, dumped: u32) -> u32 {
     if rate_bytes_per_sec == 0 {
         return dumped;
     }
-    (dumped..=dumped.saturating_add(tick_window(rate_bytes_per_sec)))
-        .find(|b| {
-            tc_calc_xmitsize(rate_bytes_per_sec, tc_calc_xmittime(rate_bytes_per_sec, *b)) == dumped
-        })
+    let reads_as_dumped = |b: u32| {
+        tc_calc_xmitsize(rate_bytes_per_sec, tc_calc_xmittime(rate_bytes_per_sec, b)) == dumped
+    };
+    (0..=tick_window(rate_bytes_per_sec))
+        .flat_map(|d| [dumped.checked_sub(d), dumped.checked_add(d)])
+        .flatten()
+        .find(|b| reads_as_dumped(*b))
         .unwrap_or(dumped)
 }
 
@@ -470,6 +487,22 @@ mod tests {
         let p = modern();
         assert_eq!(p.calc_xmittime(125_000, 32_768), 4_096_000);
         assert_eq!(262_144_000u32 >> 6, 4_096_000);
+    }
+
+    /// #1046: iproute2 6.15's arithmetic, `ceil(1e6 * size / rate *
+    /// tick_in_usec)`. 64 KiB at 10 mbit is 52428.8 us, 819200 ticks;
+    /// computed in floating point it is 819199.99…, which nlink cut to
+    /// 819199 (tc's police and HTB read 819200, seen through a declared
+    /// police against tc's). A time that is not whole ticks rounds up.
+    #[test]
+    fn calc_xmittime_rounds_up_as_tc_does() {
+        let p = modern();
+        assert_eq!(p.calc_xmittime(1_250_000, 65_536), 819_200);
+        assert_eq!(p.calc_xmitsize(1_250_000, 819_200), 65_536);
+        // 1 byte at 1 mbit is 8 us, 125 ticks; 1 byte at 3 mbit is
+        // 2.67 us, 41.67 ticks, so 42.
+        assert_eq!(p.calc_xmittime(125_000, 1), 125);
+        assert_eq!(p.calc_xmittime(375_000, 1), 42);
     }
 
     #[test]

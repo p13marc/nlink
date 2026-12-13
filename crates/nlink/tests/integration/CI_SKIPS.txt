@@ -28,6 +28,7 @@ namespace_spawn::test_spawn_with_etc_hosts	host root
 namespace_spawn::test_spawn_with_etc_sys_remount	host root
 netns::a_process_in_a_vrf_routes_through_its_table	host root
 netns::a_process_starts_in_its_cgroup	host root
+network_config_apply::an_htb_burst_tc_writes_matches_its_declaration	tc before 6.15 rounds a burst's ticks differently
 ovpn::ovpn_config_apply_creates_peer_visible_in_dump	module ovpn
 ovpn::ovpn_config_apply_removes_stale_peer	module ovpn
 ovpn::ovpn_config_apply_with_key_drives_full_lifecycle	module ovpn
