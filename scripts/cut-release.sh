@@ -9,7 +9,8 @@
 #      fragments or a non-empty [Unreleased]), the
 #      migration guide for a minor release, README in sync, and the tests CI
 #      skips for want of host root, run here as host root
-#      (scripts/host-root-tests.sh, #1022).
+#      (scripts/host-root-tests.sh, #1022), and the tests on simulated
+#      hardware, in a VM (scripts/sim-lane.sh, #977, #979, #1061).
 #   2. Release branch `release/X.Y.Z` with one commit `X.Y.Z`: the changelog.d/
 #      fragments folded into CHANGELOG [Unreleased] (scripts/changelog.py), then
 #      [Unreleased] promoted to [X.Y.Z] - date (a fresh empty [Unreleased]
@@ -206,6 +207,20 @@ preflight() {
         step "Host-root tests (CI_SKIPS.txt, as host root)"
         scripts/host-root-tests.sh \
             || fail "scripts/host-root-tests.sh: a test CI never runs failed, skipped or could not run as host root"
+    fi
+
+    # The tests that need simulated hardware: mac80211_hwsim and netdevsim
+    # are in neither the runner's kernel nor a cloud kernel, so the cut runs
+    # them in a VM (scripts/sim-lane.sh, #977, #979, #1061). It needs
+    # podman; the first run builds the VM's kernel, about six minutes.
+    if [[ -x scripts/sim-lane.sh ]]; then
+        step "Simulated-hardware tests (scripts/sim-lane.sh, in a VM)"
+        if command -v podman >/dev/null; then
+            scripts/sim-lane.sh \
+                || fail "scripts/sim-lane.sh: a test on simulated hardware failed or could not run"
+        else
+            fail "scripts/sim-lane.sh needs podman, to run the tests on simulated hardware"
+        fi
     fi
 
     echo "Pre-flight: cutting $VERSION (previous release ${prev:-none})."
