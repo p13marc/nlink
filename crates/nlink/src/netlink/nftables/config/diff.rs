@@ -1014,6 +1014,7 @@ fn keep_what_staying_rules_use(
     diff: &mut NftablesDiff,
     declared: &DeclaredTable,
     current_rules: &[RuleInfo],
+    snapshot: &super::RulesetSnapshot,
 ) {
     let (table, family) = (declared.name(), declared.family());
     let here = |t: &str, f: Family| t == table && f == family;
@@ -1214,16 +1215,64 @@ fn keep_what_staying_rules_use(
             }
         }
     }
-    // A recreated chain a staying rule jumps to: the rules nlink wrote
-    // were moved out of its way, so this one is somebody else's (#985).
+    // Whether a map the config does not manage jumps or goes to `chain`:
+    // the snapshot read the elements of every such verdict map (#989).
+    let jumps = |set: &str, chain: &str| {
+        snapshot
+            .elements
+            .get(&(family, table.to_string(), set.to_string()))
+            .is_some_and(|elements| elements.iter().any(|e| element_jumps_to(e, chain)))
+    };
+    let unmanaged: Vec<&SetInfo> = snapshot
+        .sets
+        .iter()
+        .filter(|s| here(&s.table, s.family))
+        .filter(|s| {
+            s.flags.contains(SetFlags::ANONYMOUS)
+                || !declared.sets().iter().any(|d| d.name() == s.name)
+        })
+        .collect();
+    // A recreated chain a staying rule jumps to, itself or through its
+    // anonymous map (#989): the rules nlink wrote were moved out of its
+    // way, so this one is somebody else's (#985).
     for r in diff
         .chains_to_recreate
         .iter()
         .filter(|r| here(&r.table, r.family))
     {
+        let chain = r.chain.name();
         let rules = users(&staying, &|rule| {
-            rule.chain != r.chain.name() && references_chain(rule, r.chain.name())
+            rule.chain != chain
+                && (references_chain(rule, chain)
+                    || unmanaged.iter().any(|s| {
+                        s.flags.contains(SetFlags::ANONYMOUS)
+                            && references_set(rule, &s.name)
+                            && jumps(&s.name, chain)
+                    }))
         });
+        // And a named map the apply leaves in place, jumping to it: one
+        // nobody declared in a shared table, or one a staying rule keeps.
+        let maps: Vec<String> = unmanaged
+            .iter()
+            .filter(|s| !s.flags.contains(SetFlags::ANONYMOUS) && jumps(&s.name, chain))
+            .filter(|s| {
+                !diff
+                    .sets_to_delete
+                    .iter()
+                    .any(|(t, f, n)| here(t, *f) && *n == s.name)
+            })
+            .map(|s| s.name.clone())
+            .collect();
+        if !maps.is_empty() {
+            bound.push(Blocked::HeldByMap {
+                item: NftItem::Chain {
+                    table: r.table.clone(),
+                    family: r.family,
+                    name: chain.to_string(),
+                },
+                maps,
+            });
+        }
         if !rules.is_empty() {
             bound.push(Blocked::Bound {
                 item: NftItem::Chain {
@@ -1255,6 +1304,15 @@ fn keep_what_staying_rules_use(
         }
     }
     diff.blocked.extend(bound);
+}
+
+/// Does a map's element jump or go to `chain`?
+fn element_jumps_to(element: &SetElement, chain: &str) -> bool {
+    use super::super::types::SetElementData;
+    matches!(
+        element.data(),
+        Some(SetElementData::Verdict(Verdict::JumpTo(c) | Verdict::GotoTo(c))) if c.as_str() == chain
+    )
 }
 
 /// Does `rule` offload to the flowtable `name`?
@@ -2496,7 +2554,7 @@ impl NftablesConfig {
             // is EBUSY, failing every apply (#459). Repeated until nothing
             // changes, because a kept chain keeps its rules, which can use
             // more.
-            keep_what_staying_rules_use(&mut diff, declared, &current_rules);
+            keep_what_staying_rules_use(&mut diff, declared, &current_rules, snapshot);
 
             // The rules of a chain this diff deletes go explicitly, in the
             // apply's first phase. DELCHAIN would take them too, but only at

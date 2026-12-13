@@ -308,6 +308,20 @@ impl NftablesConfig {
                         .insert((family, name.to_string(), set.name().to_string()), elements);
                 }
             }
+            // A verdict map the config does not manage, a rule's anonymous
+            // one included, holds the chains its elements jump to: the
+            // diff refuses to recreate one rather than send a delete the
+            // kernel refuses (#989).
+            for set in &sets {
+                let managed = !set.flags.contains(SetFlags::ANONYMOUS)
+                    && declared.sets().iter().any(|d| d.name() == set.name);
+                if set.data_type == Some(super::super::SetDataType::Verdict) && !managed {
+                    let elements = conn.list_set_elements(name, &set.name, family).await?;
+                    snapshot
+                        .elements
+                        .insert((family, name.to_string(), set.name.clone()), elements);
+                }
+            }
             snapshot.sets.extend(sets);
             snapshot.rules.extend(conn.list_rules(name, family).await?);
         }
