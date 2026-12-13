@@ -33,7 +33,9 @@ authors = ["Marc Pardo <p13marc@gmail.com>"]
 # Async runtime
 # What the library uses, and no more: the binaries add rt-multi-thread
 # for #[tokio::main], and a consumer gets only what it asks for (#532).
-tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
+# 1.53.3 is the first release with `AsyncFd::register` outside the 1.51 LTS
+# line (#923, RUSTSEC-2026-0386).
+tokio = { version = "1.53.3", features = ["rt", "net", "sync", "time", "macros"] }
 
 # X25519 for WireGuard key pairs (`wireguard-keys` feature)
 x25519-dalek = { version = "3", features = ["static_secrets"] }
