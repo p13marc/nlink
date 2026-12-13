@@ -40,22 +40,33 @@
 //! # }
 //! ```
 //!
-//! # No async support
+//! # Async I/O
 //!
-//! There is none, and there is no `tuntap-async` feature any more.
-//! It was declared in `Cargo.toml`, documented in `lib.rs`, included in
-//! `full`, and gated **zero** lines: no `#[cfg(feature = "tuntap-async")]`
-//! anywhere in the crate and no `create_async` symbol. The example here
-//! demonstrated `create_async().await` and `tun.read(&mut buf).await`
-//! against a crate name (`rip_tuntap`) that does not exist. A user who
-//! enabled the feature got no async API and no way to tell whether they
-//! had mistyped it (#276).
+//! [`TunTap`] reads and writes with blocking `read_packet` /
+//! `write_packet`. [`TunTap::into_async`] turns it into an
+//! [`AsyncTunTap`], whose `recv` and `send` wait on the tokio runtime
+//! instead (0.34, #999):
 //!
-//! [`TunTap`] exposes blocking `read_packet` / `write_packet`. Wrap the
-//! fd in `tokio::io::unix::AsyncFd` if you need readiness-driven I/O.
+//! ```no_run
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! use nlink::tuntap::{Mode, TunTap};
+//!
+//! let tun = TunTap::builder().name("tun0").mode(Mode::Tun).no_pi(true).create()?.into_async()?;
+//! let mut buf = [0u8; 1500];
+//! let len = tun.recv(&mut buf).await?;
+//! tun.send(&buf[..len]).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! It is part of the `tuntap` feature. The `tuntap-async` feature that
+//! 0.25 and earlier declared gated nothing and was removed (#276).
 
+mod asyncio;
 mod device;
 mod error;
+
+pub use asyncio::AsyncTunTap;
 
 // `list_devices` is the feature's only enumeration API and
 // `TunTapInfo` its return type; neither was re-exported, so both

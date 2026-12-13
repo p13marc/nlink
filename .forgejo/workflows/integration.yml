@@ -145,7 +145,7 @@ jobs:
           tool: nextest@0.9.143
       - name: Build with lab feature
         shell: bash
-        run: cargo build -p nlink --features lab,sockdiag,namespace_watcher,process,serde,replay --tests
+        run: cargo build -p nlink --features lab,sockdiag,namespace_watcher,process,serde,replay,tuntap --tests
       # This step gates. It carried `continue-on-error: true` from its
       # first run until #350, nominally waiting on #293/#294 — both long
       # fixed — and the flag did exactly what it says: this step's result
@@ -199,7 +199,7 @@ jobs:
         # Doctests are not run here (nextest has none): test-all-features
         # compiles them, under every feature, for every change that reaches
         # this job.
-        run: cargo nextest run -p nlink --profile ci --features lab,sockdiag,namespace_watcher,process,serde,replay
+        run: cargo nextest run -p nlink --profile ci --features lab,sockdiag,namespace_watcher,process,serde,replay,tuntap
       # A skipped test reports `ok`. The strict lists above fail the skips
       # this lane must never have; this holds every other one to
       # tests/integration/CI_SKIPS.txt: a test that skips and is not listed

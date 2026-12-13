@@ -360,6 +360,11 @@ mod genl_netdev;
 #[path = "integration/replay.rs"]
 mod replay;
 
+// Async I/O on a TUN device (#999).
+#[cfg(feature = "tuntap")]
+#[path = "integration/tuntap.rs"]
+mod tuntap;
+
 // The helpers in `common/` checked against themselves, including where
 // each must fail: a helper that cannot fail turns every test built on it
 // into a pass.

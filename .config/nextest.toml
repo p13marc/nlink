@@ -3,7 +3,7 @@
 #
 #   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
 #     cargo nextest run -p nlink --profile ci \
-#     --features lab,sockdiag,namespace_watcher,process,serde,replay
+#     --features lab,sockdiag,namespace_watcher,process,serde,replay,tuntap
 #
 # nextest runs each test in its own process. That is what lets the suite run
 # in parallel: under `cargo test` the tests are threads of one process, and
