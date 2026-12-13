@@ -57,7 +57,11 @@ use std::{
 
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
-use super::{message::MessageIter, resync::ResyncMarker, socket::NetlinkSocket};
+use super::{
+    message::MessageIter,
+    resync::ResyncMarker,
+    socket::{NetlinkSocket, RecvMeta},
+};
 use crate::Error;
 
 /// Default broadcast channel capacity for multicast subscriptions.
@@ -349,7 +353,11 @@ impl Dispatcher {
     /// - unicast with seq 0, which no request has → the event listeners
     ///   (#943);
     /// - otherwise (unknown / late / post-cancel seq) → drop.
-    pub(crate) fn route_buffer(&self, buf: Arc<Vec<u8>>, multicast: bool) {
+    ///
+    /// `meta` is what the datagram's control messages said. It goes with
+    /// the frame to the event listeners: the group a notification was sent
+    /// to and the namespace it came from are in no header (#995).
+    pub(crate) fn route_frame(&self, buf: Arc<Vec<u8>>, multicast: bool, meta: RecvMeta) {
         let Some((header, _)) = MessageIter::new(&buf).flatten().next() else {
             // Unparseable frame — drop (Plan 193 rule 3 spirit).
             return;
@@ -360,7 +368,7 @@ impl Dispatcher {
             // `DispatcherEvent` broadcast (resync/ENOBUFS consumers) and
             // the raw-frame `event_listeners` (the `events()` streams).
             self.fan_out_all(buf.clone());
-            self.fan_out_events(buf);
+            self.fan_out_events(buf, meta);
             return;
         }
         let pending = self.inner.pending.lock().unwrap_or_else(|p| p.into_inner());
@@ -375,10 +383,17 @@ impl Dispatcher {
             // rather than subscribed to, an NFLOG group's packets for one,
             // and it belongs to the event stream (#943).
             drop(pending);
-            self.fan_out_events(buf);
+            self.fan_out_events(buf, meta);
         } else {
             tracing::trace!(seq, "dispatcher: dropping frame for unregistered seq");
         }
+    }
+
+    /// [`route_frame`](Self::route_frame) for a datagram with no control
+    /// messages.
+    #[cfg(test)]
+    pub(crate) fn route_buffer(&self, buf: Arc<Vec<u8>>, multicast: bool) {
+        self.route_frame(buf, multicast, RecvMeta::default());
     }
 
     /// Fan a `seq == 0` multicast frame out to every subscriber on
@@ -443,14 +458,14 @@ impl Dispatcher {
 
     /// Forward a multicast frame to every registered event listener.
     /// Senders whose receiver was dropped are pruned opportunistically.
-    fn fan_out_events(&self, frame: Arc<Vec<u8>>) {
+    fn fan_out_events(&self, frame: Arc<Vec<u8>>, meta: RecvMeta) {
         let mut listeners = self
             .inner
             .event_listeners
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         listeners.retain(|_, listener| {
-            match listener.tx.try_send(EventFrame::Data(frame.clone())) {
+            match listener.tx.try_send(EventFrame::Data(frame.clone(), meta)) {
                 Ok(()) => true,
                 // A listener that cannot keep up loses frames, and is told.
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -576,8 +591,8 @@ impl Dispatcher {
                 .unwrap_or_else(|p| p.into_inner()),
         );
         loop {
-            match socket.try_recv_inner() {
-                Ok(Some((buf, multicast))) => self.route_buffer(Arc::new(buf), multicast),
+            match socket.try_recv_meta() {
+                Ok(Some((buf, multicast, meta))) => self.route_frame(Arc::new(buf), multicast, meta),
                 Ok(None) => break,
                 Err(e) => self.on_recv_error(e)?,
             }
@@ -794,8 +809,8 @@ impl EventGuard {
 /// One item of an event listener's channel.
 #[derive(Debug)]
 pub(crate) enum EventFrame {
-    /// A multicast datagram.
-    Data(Arc<Vec<u8>>),
+    /// A multicast datagram, and what its control messages said (#995).
+    Data(Arc<Vec<u8>>, RecvMeta),
     /// Frames were lost; wakes a listener that was idle when it happened.
     Overrun,
 }
@@ -852,8 +867,8 @@ async fn run_driver(socket: Arc<NetlinkSocket>, dispatcher: Dispatcher) {
                     break;
                 }
             }
-            res = socket.recv_msg_from() => match res {
-                Ok((buf, multicast)) => dispatcher.route_buffer(Arc::new(buf), multicast),
+            res = socket.recv_msg_meta() => match res {
+                Ok((buf, multicast, meta)) => dispatcher.route_frame(Arc::new(buf), multicast, meta),
                 Err(e) => {
                     if dispatcher.on_recv_error(e).is_break() {
                         break;
@@ -919,7 +934,7 @@ mod tests {
         assert!(events.rx.try_recv().is_err(), "a late reply is not an event");
         d.route_buffer(frame(0), false);
         assert!(
-            matches!(events.rx.try_recv(), Ok(EventFrame::Data(_))),
+            matches!(events.rx.try_recv(), Ok(EventFrame::Data(..))),
             "a unicast frame with seq 0 is delivered"
         );
     }
@@ -1288,7 +1303,7 @@ mod tests {
         // Multicast frame (seq == 0) is fanned to event listeners.
         d.route_buffer(synth_frame(0), true);
         let frame = guard.rx.recv().await.expect("event listener got the frame");
-        assert!(matches!(frame, EventFrame::Data(buf) if !buf.is_empty()));
+        assert!(matches!(frame, EventFrame::Data(buf, _) if !buf.is_empty()));
     }
 
     /// A listener that falls a channel behind is told, and what it had
@@ -1307,7 +1322,7 @@ mod tests {
         );
         assert!(!guard.take_overrun(), "reported once");
         d.route_buffer(synth_frame(0), true);
-        assert!(matches!(guard.rx.try_recv(), Ok(EventFrame::Data(_))));
+        assert!(matches!(guard.rx.try_recv(), Ok(EventFrame::Data(..))));
     }
 
     /// A kernel ENOBUFS reaches `events()` listeners, waking an idle one

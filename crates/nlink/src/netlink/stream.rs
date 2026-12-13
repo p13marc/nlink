@@ -163,7 +163,7 @@ type MetaEvent<P> = (EventMeta, <P as EventSource>::Event);
 /// [listens to every namespace](crate::Connection::listen_all_nsid) —
 /// the id of the namespace it happened in. A stream in dispatcher mode
 /// ([`Connection::with_dispatcher`](crate::Connection::with_dispatcher))
-/// has neither.
+/// has both too (0.34, #995).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -387,8 +387,8 @@ fn poll_event_backend_unstamped<P: EventSource>(
                     ))));
                 }
                 match guard.rx.poll_recv(cx) {
-                    Poll::Ready(Some(super::dispatcher::EventFrame::Data(frame))) => {
-                        ((*frame).clone(), Default::default())
+                    Poll::Ready(Some(super::dispatcher::EventFrame::Data(frame, meta))) => {
+                        ((*frame).clone(), meta)
                     }
                     // The wake-up for an overrun: the flag says the rest.
                     Poll::Ready(Some(super::dispatcher::EventFrame::Overrun)) => continue,

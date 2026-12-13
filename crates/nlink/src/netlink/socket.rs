@@ -1097,6 +1097,40 @@ impl NetlinkSocket {
         Ok(self.try_recv_inner()?.map(|(data, _)| data))
     }
 
+    /// [`recv_msg_from`](Self::recv_msg_from) with what the datagram's
+    /// control messages say: the dispatcher's driver reads through this,
+    /// so an event keeps its group and namespace id on the way to its
+    /// stream (#995).
+    pub(crate) async fn recv_msg_meta(&self) -> Result<(Vec<u8>, bool, RecvMeta)> {
+        std::future::poll_fn(|cx| self.poll_recv_full(cx))
+            .await
+            .map_err(|e| self.stamp(e))
+    }
+
+    /// [`try_recv_inner`](Self::try_recv_inner) with the datagram's
+    /// control messages (#995).
+    pub(crate) fn try_recv_meta(&self) -> Result<Option<(Vec<u8>, bool, RecvMeta)>> {
+        #[cfg(feature = "replay")]
+        if let Some(replay) = self.replaying() {
+            return Ok(replay.try_recv().map(|(data, multicast)| (data, multicast, RecvMeta::default())));
+        }
+        let got = match recv_whole_meta(self.fd.get_ref(), libc::MSG_DONTWAIT, RECV_MAX_CAPACITY) {
+            Ok((got, meta)) => got.into_result().map(|(data, multicast)| (data, multicast, meta)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) => {
+                // As in try_recv_inner: the subscribers need the resync
+                // marker when the overflow shows on a drain.
+                if e.raw_os_error() == Some(libc::ENOBUFS) {
+                    self.fan_out_enobufs();
+                }
+                Err(e.into())
+            }
+        };
+        let (data, multicast, meta) = got.map_err(|e| self.stamp(e))?;
+        self.received(&data, multicast);
+        Ok(Some((data, multicast, meta)))
+    }
+
     /// [`try_recv_msg`](Self::try_recv_msg) with the multicast tag, as in
     /// [`recv_msg_from`](Self::recv_msg_from).
     pub(crate) fn try_recv_inner(&self) -> Result<Option<(Vec<u8>, bool)>> {

@@ -839,6 +839,8 @@ async fn a_multi_namespace_watch_follows_namespaces_until_they_go() -> Result<()
 /// #523: the control messages of a notification say which group it was
 /// sent to and, on a connection listening to every namespace, which
 /// namespace it happened in — by the id the listener's namespace gave it.
+/// #995: in dispatcher mode too, where the driver reads the socket and
+/// every event used to arrive with neither.
 #[tokio::test]
 async fn an_event_says_which_group_and_namespace_it_came_from() -> Result<()> {
     use nlink::netlink::EventMeta;
@@ -848,38 +850,101 @@ async fn an_event_says_which_group_and_namespace_it_came_from() -> Result<()> {
     nlink::require_host_root!();
     nlink::require_module!("dummy");
 
-    let a = TestNamespace::new("meta-nsid-a")?;
-    let b = TestNamespace::new("meta-nsid-b")?;
-    let watch = a.connection()?;
-    let b_fd = std::fs::File::open(format!("/var/run/netns/{}", b.name()))?;
-    watch.set_nsid(&b_fd, 42).await?;
-    watch.listen_all_nsid(true)?;
+    for dispatcher in [false, true] {
+        let a = TestNamespace::new("meta-nsid-a")?;
+        let b = TestNamespace::new("meta-nsid-b")?;
+        let watch = match dispatcher {
+            false => a.connection()?,
+            true => a.connection()?.with_dispatcher(),
+        };
+        let b_fd = std::fs::File::open(format!("/var/run/netns/{}", b.name()))?;
+        watch.set_nsid(&b_fd, 42).await?;
+        watch.listen_all_nsid(true)?;
+        watch.subscribe(&[RtnetlinkGroup::Link, RtnetlinkGroup::Ipv4Addr])?;
+        let mut events = watch.events().await.with_meta();
+
+        a.connection()?.add_link(DummyLink::new("in-a")).await?;
+        let (meta, _) = expect_event(&mut events, WITHIN, "a's own link", |(_, e): &(EventMeta, NetworkEvent)| {
+            matches!(e, NetworkEvent::NewLink(l) if l.name() == Some("in-a"))
+        })
+        .await?;
+        assert_eq!(
+            (meta.group, meta.nsid),
+            (Some(1), None),
+            "RTNLGRP_LINK, here (dispatcher: {dispatcher}): {meta:?}"
+        );
+
+        let conn_b = b.connection()?;
+        conn_b.add_link(DummyLink::new("in-b")).await?;
+        let (meta, _) = expect_event(&mut events, WITHIN, "b's link, seen from a", |(_, e): &(EventMeta, NetworkEvent)| {
+            matches!(e, NetworkEvent::NewLink(l) if l.name() == Some("in-b"))
+        })
+        .await?;
+        assert_eq!((meta.group, meta.nsid), (Some(1), Some(42)), "dispatcher: {dispatcher}: {meta:?}");
+
+        conn_b
+            .add_address(Ipv4Address::new("in-b", Ipv4Addr::new(10, 94, 0, 1), 24))
+            .await?;
+        let (meta, _) = expect_event(&mut events, WITHIN, "b's address", |(_, e): &(EventMeta, NetworkEvent)| {
+            matches!(e, NetworkEvent::NewAddress(_))
+        })
+        .await?;
+        assert_eq!(
+            (meta.group, meta.nsid),
+            (Some(5), Some(42)),
+            "RTNLGRP_IPV4_IFADDR (dispatcher: {dispatcher}): {meta:?}"
+        );
+    }
+    Ok(())
+}
+
+/// #995: an event of a dispatcher connection says which group it was sent
+/// to, as one of a plain connection does. The driver read the datagram and
+/// dropped its control messages, so `group` was `None` for every event.
+/// (The namespace id is in the test above; it needs host root.) Requests
+/// on the same connection go on beside the stream, and the owned stream
+/// carries the group as well.
+#[tokio::test]
+async fn a_dispatcher_connections_event_says_which_group_it_came_from() -> Result<()> {
+    use nlink::netlink::EventMeta;
+    nlink::require_root!();
+    nlink::require_module!("dummy");
+
+    let ns = TestNamespace::new("meta-disp")?;
+    let watch = ns.connection()?.with_dispatcher();
     watch.subscribe(&[RtnetlinkGroup::Link, RtnetlinkGroup::Ipv4Addr])?;
     let mut events = watch.events().await.with_meta();
 
-    a.connection()?.add_link(DummyLink::new("in-a")).await?;
-    let (meta, _) = expect_event(&mut events, WITHIN, "a's own link", |(_, e): &(EventMeta, NetworkEvent)| {
-        matches!(e, NetworkEvent::NewLink(l) if l.name() == Some("in-a"))
+    // The request that causes the event goes out on the watching
+    // connection itself: the stream does not hold it.
+    watch.add_link(DummyLink::new("g0")).await?;
+    let (meta, _) = expect_event(&mut events, WITHIN, "g0", |(_, e): &(EventMeta, NetworkEvent)| {
+        matches!(e, NetworkEvent::NewLink(l) if l.name() == Some("g0"))
     })
     .await?;
-    assert_eq!((meta.group, meta.nsid), (Some(1), None), "RTNLGRP_LINK, here: {meta:?}");
+    assert_eq!((meta.group, meta.nsid), (Some(1), None), "RTNLGRP_LINK: {meta:?}");
 
-    let conn_b = b.connection()?;
-    conn_b.add_link(DummyLink::new("in-b")).await?;
-    let (meta, _) = expect_event(&mut events, WITHIN, "b's link, seen from a", |(_, e): &(EventMeta, NetworkEvent)| {
-        matches!(e, NetworkEvent::NewLink(l) if l.name() == Some("in-b"))
-    })
-    .await?;
-    assert_eq!((meta.group, meta.nsid), (Some(1), Some(42)), "{meta:?}");
-
-    conn_b
-        .add_address(Ipv4Address::new("in-b", Ipv4Addr::new(10, 94, 0, 1), 24))
+    watch
+        .add_address(Ipv4Address::new("g0", Ipv4Addr::new(10, 95, 0, 1), 24))
         .await?;
-    let (meta, _) = expect_event(&mut events, WITHIN, "b's address", |(_, e): &(EventMeta, NetworkEvent)| {
-        matches!(e, NetworkEvent::NewAddress(_))
+    let (meta, _) = expect_event(&mut events, WITHIN, "g0's address", |(_, e): &(EventMeta, NetworkEvent)| {
+        matches!(e, NetworkEvent::NewAddress(a) if a.address() == Some(&IpAddr::V4(Ipv4Addr::new(10, 95, 0, 1))))
     })
     .await?;
-    assert_eq!((meta.group, meta.nsid), (Some(5), Some(42)), "RTNLGRP_IPV4_IFADDR: {meta:?}");
+    assert_eq!(meta.group, Some(5), "RTNLGRP_IPV4_IFADDR: {meta:?}");
+    assert_eq!(meta.portid, watch.socket().pid(), "and who caused it: {meta:?}");
+    drop(events);
+
+    let watch = ns.connection()?.with_dispatcher();
+    watch.subscribe(&[RtnetlinkGroup::Link])?;
+    let conn = ns.connection()?;
+    let mut owned = watch.into_events().await.with_meta();
+    conn.add_link(DummyLink::new("g1")).await?;
+    let (meta, _) = expect_event(&mut owned, WITHIN, "g1", |(_, e): &(EventMeta, NetworkEvent)| {
+        matches!(e, NetworkEvent::NewLink(l) if l.name() == Some("g1"))
+    })
+    .await?;
+    assert_eq!(meta.group, Some(1), "the owned stream: {meta:?}");
     Ok(())
 }
 
