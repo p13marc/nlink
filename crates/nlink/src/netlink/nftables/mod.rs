@@ -264,6 +264,9 @@ pub const NFTA_EXTHDR_OFFSET: u16 = 3;
 pub const NFTA_EXTHDR_LEN: u16 = 4;
 pub const NFTA_EXTHDR_FLAGS: u16 = 5;
 pub const NFTA_EXTHDR_OP: u16 = 6;
+/// `NFT_EXTHDR_F_PRESENT` — load whether the header or option is there (one
+/// byte, 0 or 1), not a field of it.
+pub const NFT_EXTHDR_F_PRESENT: u32 = 1;
 /// Source register of the set form (`tcp option ... set ...`).
 pub const NFTA_EXTHDR_SREG: u16 = 7;
 

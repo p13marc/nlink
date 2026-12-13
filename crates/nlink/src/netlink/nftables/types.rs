@@ -1373,6 +1373,8 @@ pub enum LimitUnit {
     Minute,
     Hour,
     Day,
+    /// `/week`: 604800 s (#1014).
+    Week,
 }
 
 impl LimitUnit {
@@ -1382,6 +1384,7 @@ impl LimitUnit {
             Self::Minute => 60,
             Self::Hour => 3600,
             Self::Day => 86400,
+            Self::Week => 604_800,
         }
     }
 }
@@ -1742,14 +1745,75 @@ pub enum ExthdrOp {
     /// SCTP chunk (`sctp chunk`), kernel 5.14+.
     Sctp = 3,
     /// DCCP option (`dccp option`), kernel 6.5+. The kernel only accepts
-    /// it as an existence test (`NFT_EXTHDR_F_PRESENT`), which
-    /// [`Expr::Exthdr`] does not model, so a
-    /// load built from it is rejected. Upstream has scheduled DCCP option
+    /// it as an existence test ([`Expr::Exthdr`] with `present`); a load
+    /// of its bytes is rejected. Upstream has scheduled DCCP option
     /// matching for removal in 2027.
     Dccp = 4,
 }
 
 impl ExthdrOp {
+    /// The header or option `kind` as nft names it in an existence match,
+    /// `tcp option sack-perm` (#1014): nft 1.1.3's names, a number where it
+    /// prints one (a TCP option or a DCCP option it has no name for), and
+    /// `None` where nlink does not know what it prints.
+    pub(crate) fn exists_text(self, kind: u8) -> Option<String> {
+        let name = |names: &[(u8, &'static str)]| {
+            names.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n)
+        };
+        Some(match self {
+            Self::TcpOpt => {
+                let names = [
+                    (0, "eol"),
+                    (1, "nop"),
+                    (2, "maxseg"),
+                    (3, "window"),
+                    (4, "sack-perm"),
+                    (5, "sack"),
+                    (8, "timestamp"),
+                    (19, "md5sig"),
+                    (30, "mptcp"),
+                    (34, "fastopen"),
+                ];
+                match name(&names) {
+                    Some(n) => format!("tcp option {n}"),
+                    None => format!("tcp option {kind}"),
+                }
+            }
+            Self::Ipv6 => {
+                let names = [(0, "hbh"), (43, "rt"), (44, "frag"), (60, "dst"), (135, "mh")];
+                format!("exthdr {}", name(&names)?)
+            }
+            Self::Ipv4 => {
+                let names = [(7, "rr"), (131, "lsrr"), (137, "ssrr"), (148, "ra")];
+                format!("ip option {}", name(&names)?)
+            }
+            Self::Sctp => {
+                let names = [
+                    (0, "data"),
+                    (1, "init"),
+                    (2, "init-ack"),
+                    (3, "sack"),
+                    (4, "heartbeat"),
+                    (5, "heartbeat-ack"),
+                    (6, "abort"),
+                    (7, "shutdown"),
+                    (8, "shutdown-ack"),
+                    (9, "error"),
+                    (10, "cookie-echo"),
+                    (11, "cookie-ack"),
+                    (12, "ecne"),
+                    (13, "cwr"),
+                    (14, "shutdown-complete"),
+                    (128, "asconf-ack"),
+                    (192, "forward-tsn"),
+                    (193, "asconf"),
+                ];
+                format!("sctp chunk {}", name(&names)?)
+            }
+            Self::Dccp => format!("dccp option {kind}"),
+        })
+    }
+
     /// Reverse mapping for the expression decoder. `None` for ops the
     /// typed enum doesn't model yet.
     pub(crate) fn from_u32(v: u32) -> Option<Self> {
@@ -3709,6 +3773,20 @@ impl Rule {
             },
             false,
         ))
+    }
+
+    /// Match a packet that carries the extension header, option or chunk
+    /// `kind` (#1014): `tcp option sack-perm exists` is
+    /// `match_exthdr_exists(ExthdrOp::TcpOpt, 4)`, `exthdr frag exists`
+    /// `match_exthdr_exists(ExthdrOp::Ipv6, 44)`. Written as nft writes it,
+    /// behind `meta nfproto` for an IPv6 header or an IP option.
+    pub fn match_exthdr_exists(self, op: ExthdrOp, kind: u8) -> Self {
+        self.then(Match::eq(Field::Exthdr { op, kind }, true))
+    }
+
+    /// Match a packet without it: `tcp option sack-perm missing`.
+    pub fn match_exthdr_missing(self, op: ExthdrOp, kind: u8) -> Self {
+        self.then(Match::eq(Field::Exthdr { op, kind }, false))
     }
 
     /// Match a packet whose address, as `flags` looks it up, is of

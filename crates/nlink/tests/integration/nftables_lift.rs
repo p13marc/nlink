@@ -13,7 +13,7 @@ use std::time::Duration;
 use nlink::netlink::Nftables;
 use nlink::netlink::nftables::config::{NftChange, NftablesConfig};
 use nlink::netlink::nftables::types::{
-    BaseChain, ChainName, CtDirection, CtState, CtStatus, Family, FibFlags, FilterHook, Generated,
+    BaseChain, ChainName, CtDirection, CtState, CtStatus, ExthdrOp, Family, FibFlags, FilterHook, Generated,
     HeaderWrite, IcmpxCode, LimitUnit, NatStatement, PacketField, PktType, Priority, Rule,
     SocketMatch, TcpFlags,
 };
@@ -101,6 +101,39 @@ fn as_nft_1_1(line: &str) -> String {
         i += 1;
     }
     out.join(" ")
+}
+
+/// #1014: nft 1.1.3 keeps `tcp sport != 1 tcp dport != 2` as two loads,
+/// and nlink prints it as nft lists it. nft 1.0.6, CI's, merges the two
+/// into one 4-byte `!=`, which is true when either port differs, not both,
+/// and still lists it as two `!=`: that rule does not do what nft prints.
+/// nlink prints no nft syntax for it: its lift stays the raw compare.
+#[tokio::test]
+async fn a_merged_inequality_is_not_printed_as_two() -> nlink::Result<()> {
+    use nlink::netlink::nftables::{CmpOp, RuleExpr};
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let ns = TestNamespace::new("nft-liftneq")?;
+    let line = "tcp sport != 1 tcp dport != 2";
+    install(
+        &ns,
+        "neq",
+        &format!("table inet t {{\n chain c {{\n  {line}\n }}\n}}\n"),
+    )?;
+    let nft = ns.connection_for::<Nftables>()?;
+    let rules = nft.list_rules("t", Family::Inet).await?;
+    let [rule] = rules.as_slice() else {
+        panic!("one rule: {rules:?}")
+    };
+    let merged = rule.expressions().iter().any(|e| {
+        matches!(e, RuleExpr::Cmp { op: CmpOp::Neq, data, .. } if data.len() == 4)
+    });
+    if merged {
+        assert_eq!(rule.nft_syntax(), None, "{:?}", rule.expressions());
+    } else {
+        assert_eq!(rule.nft_syntax().as_deref(), Some(line), "{:?}", rule.expressions());
+    }
+    Ok(())
 }
 
 fn install(ns: &TestNamespace, name: &str, script: &str) -> nlink::Result<()> {
@@ -212,6 +245,19 @@ table inet t {
         tcp flags & (syn | ack) == syn | ack
         udp length > 100
         sctp dport 5000
+        tcp sport 1 tcp dport 2
+        udp sport 53 udp dport 5353 accept
+        tcp dport 2 meta mark 1 tcp sport 1
+        tcp sport 1 counter tcp dport 2
+        ip saddr 192.0.2.1 ip daddr 192.0.2.2
+        ip6 saddr ::1 ip6 daddr ::2
+        tcp option sack-perm exists
+        tcp option window missing
+        exthdr frag exists
+        exthdr hbh missing
+        ip option rr exists
+        sctp chunk data exists
+        limit rate 10/week
         ip daddr 192.168.0.0/16
         ip saddr != 10.0.0.1
         ip saddr 10.16.0.0/12
@@ -375,6 +421,7 @@ table ip t {
 table ip6 t {
     chain a {
         ip6 saddr ::1
+        exthdr frag exists
         icmpv6 type echo-request
         reject
         reject with icmpv6 port-unreachable
@@ -635,6 +682,20 @@ fn nlink_rules() -> Vec<(Family, &'static str, Rule)> {
         add("a", r().match_saddr_v4_not(v4("10.0.0.0"), 8));
         add("a", r().match_daddr_v4_not(v4("10.16.0.0"), 12));
         add("a", r().match_saddr(IpAddr::V4(v4("10.0.0.2")), 32));
+        // #1014: merged as nft merges them, listed apart again.
+        add("a", r().match_tcp_dport(2).match_tcp_sport(1).accept());
+        add("a", r().match_tcp_dport(2).match_mark(1).match_tcp_sport(1));
+        add("a", r().match_udp_sport(1).counter().match_udp_dport(2));
+        add(
+            "a",
+            r().match_saddr_v4(v4("192.0.2.1"), 32)
+                .match_daddr_v4(v4("192.0.2.2"), 32),
+        );
+        add("a", r().match_exthdr_exists(ExthdrOp::TcpOpt, 4));
+        add("a", r().match_exthdr_missing(ExthdrOp::TcpOpt, 3));
+        add("a", r().match_exthdr_exists(ExthdrOp::Ipv4, 7));
+        add("a", r().match_exthdr_exists(ExthdrOp::Sctp, 0));
+        add("a", r().limit(10, LimitUnit::Week));
         add("a", r().match_iif("eth0"));
         add("a", r().match_iif_not("lo"));
         add("a", r().match_iif_prefix("veth"));
@@ -840,6 +901,7 @@ fn nlink_rules() -> Vec<(Family, &'static str, Rule)> {
         );
         add("a", r().match_in_set(PacketField::Ip6Daddr, "s6"));
         add("a", r().reject_icmpv6(3));
+        add("a", r().match_exthdr_exists(ExthdrOp::Ipv6, 44));
         add("a", r().set_header(HeaderWrite::Ip6Dscp(18)));
         add("a", r().set_header(HeaderWrite::Ip6HopLimit(9)));
         add(

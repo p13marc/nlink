@@ -45,6 +45,12 @@ pub enum Expr {
     /// Load an extension header / option field into a register
     /// (`tcp option maxseg size`). The rule stops matching when the
     /// header or option is absent.
+    ///
+    /// With `present`, load whether the header or option is there instead
+    /// (`NFT_EXTHDR_F_PRESENT`, `tcp option sack-perm exists`): one byte, 1
+    /// or 0, which nft reads with `offset` 0 and `len` 1 (#1014).
+    /// [`Rule::match_exthdr_exists`](super::Rule::match_exthdr_exists)
+    /// writes it as nft does.
     Exthdr {
         dreg: Register,
         op: ExthdrOp,
@@ -54,6 +60,8 @@ pub enum Expr {
         offset: u32,
         /// Number of bytes loaded.
         len: u32,
+        /// Load whether it is there, not its bytes.
+        present: bool,
     },
     /// Overwrite an extension header / option field from a register
     /// (`tcp option maxseg size set ...`). The kernel fixes up the
@@ -1378,11 +1386,13 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
             exthdr_type,
             offset,
             len,
+            present,
         } => {
             builder.append_attr_str(NFTA_EXPR_NAME, "exthdr");
             let data = builder.nest_start(NFTA_EXPR_DATA | 0x8000);
             builder.append_attr_u32_be(NFTA_EXTHDR_DREG, dreg.wire());
-            write_exthdr_common(builder, *op, *exthdr_type, *offset, *len, true);
+            let flags = if *present { NFT_EXTHDR_F_PRESENT } else { 0 };
+            write_exthdr_common(builder, *op, *exthdr_type, *offset, *len, Some(flags));
             builder.nest_end(data);
         }
         Expr::ExthdrSet {
@@ -1402,7 +1412,7 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
                 *exthdr_type,
                 *offset,
                 *len,
-                form == WireForm::Echo,
+                (form == WireForm::Echo).then_some(0),
             );
             builder.nest_end(data);
         }
@@ -2051,23 +2061,22 @@ pub(crate) fn millis(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Attributes shared by the load and set forms of `exthdr`. `FLAGS` is
-/// 0 (no `NFT_EXTHDR_F_PRESENT`); the kernel always dumps it, so it is
-/// written whenever the kernel accepts it, to keep declared and dumped
-/// bodies byte-equal.
+/// Attributes shared by the load and set forms of `exthdr`. The kernel
+/// always dumps `FLAGS`, so it is written whenever the kernel accepts it
+/// (`Some`), to keep declared and dumped bodies byte-equal.
 fn write_exthdr_common(
     builder: &mut MessageBuilder,
     op: ExthdrOp,
     exthdr_type: u8,
     offset: u32,
     len: u32,
-    with_flags: bool,
+    flags: Option<u32>,
 ) {
     builder.append_attr_u8(NFTA_EXTHDR_TYPE, exthdr_type);
     builder.append_attr_u32_be(NFTA_EXTHDR_OFFSET, offset);
     builder.append_attr_u32_be(NFTA_EXTHDR_LEN, len);
-    if with_flags {
-        builder.append_attr_u32_be(NFTA_EXTHDR_FLAGS, 0);
+    if let Some(flags) = flags {
+        builder.append_attr_u32_be(NFTA_EXTHDR_FLAGS, flags);
     }
     builder.append_attr_u32_be(NFTA_EXTHDR_OP, op as u32);
 }
@@ -2157,7 +2166,8 @@ pub enum RuleExpr {
         /// Source register.
         sreg: Register,
     },
-    /// `exthdr` load of an extension header / option field.
+    /// `exthdr` load of an extension header / option field, or of whether
+    /// it is there.
     #[non_exhaustive]
     Exthdr {
         /// Destination register.
@@ -2170,6 +2180,8 @@ pub enum RuleExpr {
         offset: u32,
         /// Number of bytes loaded.
         len: u32,
+        /// `NFT_EXTHDR_F_PRESENT`: whether it is there (#1014).
+        present: bool,
     },
     /// `exthdr` set: overwrite an extension header / option field.
     #[non_exhaustive]
@@ -2549,12 +2561,14 @@ impl RuleExpr {
                 exthdr_type,
                 offset,
                 len,
+                present,
             } => Expr::Exthdr {
                 dreg,
                 op,
                 exthdr_type,
                 offset,
                 len,
+                present,
             },
             Self::ExthdrSet {
                 sreg,
@@ -3060,6 +3074,7 @@ pub(crate) fn parse_limit_attrs(data: &[u8]) -> Option<LimitExpr> {
         60 => LimitUnit::Minute,
         3600 => LimitUnit::Hour,
         86400 => LimitUnit::Day,
+        604_800 => LimitUnit::Week,
         _ => return None,
     };
     let rate = u64_of(NFTA_LIMIT_RATE)?;
@@ -3290,10 +3305,13 @@ fn parse_exthdr(data: &[u8]) -> Option<RuleExpr> {
             _ => {}
         }
     }
-    // Flags (`NFT_EXTHDR_F_PRESENT`) are not modelled: never guess.
-    if flags != 0 {
-        return None;
-    }
+    // `NFT_EXTHDR_F_PRESENT` on a load is modelled; any other flag, or any
+    // flag on a set, is not: never guess.
+    let present = match (flags, dreg) {
+        (0, _) => false,
+        (NFT_EXTHDR_F_PRESENT, Some(_)) => true,
+        _ => return None,
+    };
     let (op, exthdr_type, offset, len) = (op?, exthdr_type?, offset?, len?);
     match (dreg, sreg) {
         (Some(dreg), None) => Some(RuleExpr::Exthdr {
@@ -3302,6 +3320,7 @@ fn parse_exthdr(data: &[u8]) -> Option<RuleExpr> {
             exthdr_type,
             offset,
             len,
+            present,
         }),
         (None, Some(sreg)) => Some(RuleExpr::ExthdrSet {
             sreg,
@@ -4656,6 +4675,15 @@ mod decode_tests {
             exthdr_type: TCPOPT_MAXSEG,
             offset: 2,
             len: 2,
+            present: false,
+        };
+        let exists = Expr::Exthdr {
+            dreg: Register::R1,
+            op: ExthdrOp::Ipv6,
+            exthdr_type: 44,
+            offset: 0,
+            len: 1,
+            present: true,
         };
         let set = Expr::ExthdrSet {
             sreg: Register::R1,
@@ -4669,7 +4697,7 @@ mod decode_tests {
             sreg: Register::R2,
         };
         assert_eq!(
-            parse_expressions(&encode(&[load, set, meta_set])),
+            parse_expressions(&encode(&[load, exists, set, meta_set])),
             vec![
                 RuleExpr::Exthdr {
                     dreg: Register::R1,
@@ -4677,6 +4705,15 @@ mod decode_tests {
                     exthdr_type: TCPOPT_MAXSEG,
                     offset: 2,
                     len: 2,
+                    present: false,
+                },
+                RuleExpr::Exthdr {
+                    dreg: Register::R1,
+                    op: ExthdrOp::Ipv6,
+                    exthdr_type: 44,
+                    offset: 0,
+                    len: 1,
+                    present: true,
                 },
                 RuleExpr::ExthdrSet {
                     sreg: Register::R1,
@@ -4693,22 +4730,33 @@ mod decode_tests {
         );
     }
 
+    /// #1014: `tcp option maxseg exists` decodes with its presence flag; a
+    /// flag the kernel does not have, or one on a set, is not a guess.
     #[test]
-    fn exthdr_with_present_flag_decodes_as_unknown() {
-        // `tcp option maxseg exists`: NFT_EXTHDR_F_PRESENT is not modelled.
-        let data = build_attrs(|b| {
-            b.append_attr_u32_be(NFTA_EXTHDR_DREG, 1);
-            b.append_attr_u8(NFTA_EXTHDR_TYPE, TCPOPT_MAXSEG);
-            b.append_attr_u32_be(NFTA_EXTHDR_OFFSET, 0);
-            b.append_attr_u32_be(NFTA_EXTHDR_LEN, 1);
-            b.append_attr_u32_be(NFTA_EXTHDR_FLAGS, 1);
-            b.append_attr_u32_be(NFTA_EXTHDR_OP, 1);
-        });
-        let decoded = parse_expressions(&build_elem("exthdr", &data));
+    fn exthdr_with_present_flag_decodes_as_presence() {
+        let exthdr = |flags: u32, sreg: bool| {
+            let data = build_attrs(|b| {
+                let reg = if sreg { NFTA_EXTHDR_SREG } else { NFTA_EXTHDR_DREG };
+                b.append_attr_u32_be(reg, 1);
+                b.append_attr_u8(NFTA_EXTHDR_TYPE, TCPOPT_MAXSEG);
+                b.append_attr_u32_be(NFTA_EXTHDR_OFFSET, 0);
+                b.append_attr_u32_be(NFTA_EXTHDR_LEN, 1);
+                b.append_attr_u32_be(NFTA_EXTHDR_FLAGS, flags);
+                b.append_attr_u32_be(NFTA_EXTHDR_OP, 1);
+            });
+            parse_expressions(&build_elem("exthdr", &data))
+        };
         assert!(
-            matches!(decoded.as_slice(), [RuleExpr::Unknown { name, .. }] if name == "exthdr"),
-            "got {decoded:?}"
+            matches!(exthdr(1, false).as_slice(), [RuleExpr::Exthdr { present: true, len: 1, .. }]),
+            "got {:?}",
+            exthdr(1, false)
         );
+        for decoded in [exthdr(2, false), exthdr(1, true)] {
+            assert!(
+                matches!(decoded.as_slice(), [RuleExpr::Unknown { name, .. }] if name == "exthdr"),
+                "got {decoded:?}"
+            );
+        }
     }
 
     #[test]

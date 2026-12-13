@@ -1033,3 +1033,83 @@ async fn a_rule_installed_with_redundant_guards_diffs_empty() -> nlink::Result<(
     assert!(diff.is_empty(), "upgrading nlink must not replace the rule: {diff}");
     Ok(())
 }
+
+/// #1014: nlink merges `tcp sport 1 tcp dport 2` into one load, as nft
+/// does. A rule an older nlink installed as two loads, written raw here so
+/// that nothing merges it, is the rule declared now: the diff is empty and
+/// nothing is replaced on upgrade. Declared afresh, the rule is one load.
+#[tokio::test]
+async fn a_rule_installed_with_unmerged_ports_diffs_empty() -> nlink::Result<()> {
+    use nlink::netlink::nftables::{Rule, RuleExpr};
+    require_root!();
+    nlink::require_modules!("nf_tables");
+
+    let ns = TestNamespace::new("nft-merge-old")?;
+    let nft = ns.connection_for::<Nftables>()?;
+    let declare = |old: bool, chain: &'static str| {
+        NftablesConfig::new().table("t", Family::Inet, move |t| {
+            t.chain(chain, |c| c)
+                .rule_keyed(chain, "k", move |r: Rule| {
+                    if !old {
+                        return r.match_tcp_sport(1).match_tcp_dport(2).accept();
+                    }
+                    let port = |offset: u32, port: u16| {
+                        [
+                            Expr::Payload {
+                                dreg: Register::R0,
+                                base: PayloadBase::Transport,
+                                offset,
+                                len: 2,
+                            },
+                            Expr::Cmp {
+                                sreg: Register::R0,
+                                op: CmpOp::Eq,
+                                data: port.to_be_bytes().to_vec(),
+                            },
+                        ]
+                    };
+                    let mut r = r.expr(Expr::Meta {
+                        dreg: Register::R0,
+                        key: MetaKey::L4Proto,
+                    })
+                    .expr(Expr::Cmp {
+                        sreg: Register::R0,
+                        op: CmpOp::Eq,
+                        data: vec![6],
+                    });
+                    for e in port(0, 1).into_iter().chain(port(2, 2)) {
+                        r = r.expr(e);
+                    }
+                    r.accept()
+                })
+        })
+    };
+    let loads = |rule: &nlink::netlink::nftables::types::RuleInfo| {
+        rule.expressions()
+            .iter()
+            .filter_map(|e| match e {
+                RuleExpr::Payload { len, .. } => Some(*len),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    declare(true, "c").diff(&nft).await?.apply(&nft).await?;
+    let installed = nft.list_rules("t", Family::Inet).await?;
+    assert_eq!(loads(&installed[0]), [2, 2], "{:?}", installed[0].expressions());
+    let diff = declare(false, "c").diff(&nft).await?;
+    assert!(diff.is_empty(), "upgrading nlink must not replace the rule: {diff}");
+
+    let fresh = NftablesConfig::new().table("u", Family::Inet, |t| {
+        t.chain("c", |c| c)
+            .rule("c", |r: Rule| r.match_tcp_sport(1).match_tcp_dport(2).accept())
+    });
+    fresh.diff(&nft).await?.apply(&nft).await?;
+    let installed = nft.list_rules("u", Family::Inet).await?;
+    assert_eq!(loads(&installed[0]), [4], "{:?}", installed[0].expressions());
+    assert_eq!(
+        installed[0].nft_syntax().as_deref(),
+        Some("tcp sport 1 tcp dport 2 accept")
+    );
+    assert!(fresh.diff(&nft).await?.is_empty());
+    Ok(())
+}

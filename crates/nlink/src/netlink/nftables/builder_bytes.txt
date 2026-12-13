@@ -858,10 +858,10 @@ expressions_then_more inet: 8462488e42731b87 8462488e42731b87 counter packets 0 
 expressions_then_more ip: 8462488e42731b87 8462488e42731b87 counter packets 0 bytes 0 udp dport 2
 expressions_then_more ip6: 8462488e42731b87 8462488e42731b87 counter packets 0 bytes 0 udp dport 2
 expressions_then_more bridge: 8462488e42731b87 8462488e42731b87 counter packets 0 bytes 0 udp dport 2
-guards_repeat inet: 4230e88d46204ae3 fa6f6b6b78be21de tcp dport 22 tcp sport 1 tcp option maxseg size set 1400 reject with tcp reset
-guards_repeat ip: 4230e88d46204ae3 fa6f6b6b78be21de tcp dport 22 tcp sport 1 tcp option maxseg size set 1400 reject with tcp reset
-guards_repeat ip6: 4230e88d46204ae3 fa6f6b6b78be21de tcp dport 22 tcp sport 1 tcp option maxseg size set 1400 reject with tcp reset
-guards_repeat bridge: 4230e88d46204ae3 fa6f6b6b78be21de tcp dport 22 tcp sport 1 tcp option maxseg size set 1400 reject with tcp reset
+guards_repeat inet: 1e14217377156e88 5b393a70fc40263d tcp sport 1 tcp dport 22 tcp option maxseg size set 1400 reject with tcp reset
+guards_repeat ip: 1e14217377156e88 5b393a70fc40263d tcp sport 1 tcp dport 22 tcp option maxseg size set 1400 reject with tcp reset
+guards_repeat ip6: 1e14217377156e88 5b393a70fc40263d tcp sport 1 tcp dport 22 tcp option maxseg size set 1400 reject with tcp reset
+guards_repeat bridge: 1e14217377156e88 5b393a70fc40263d tcp sport 1 tcp dport 22 tcp option maxseg size set 1400 reject with tcp reset
 guards_l4proto_then_port inet: 6fc86e4db5008b25 6fc86e4db5008b25 tcp dport 22
 guards_l4proto_then_port ip: 6fc86e4db5008b25 6fc86e4db5008b25 tcp dport 22
 guards_l4proto_then_port ip6: 6fc86e4db5008b25 6fc86e4db5008b25 tcp dport 22

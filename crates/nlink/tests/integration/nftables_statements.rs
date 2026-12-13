@@ -124,6 +124,7 @@ fn count_mss(chain: &str, mss: u16) -> Rule {
                 exthdr_type: TCPOPT_MAXSEG,
                 offset: 2,
                 len: 2,
+                present: false,
             },
             Expr::Cmp {
                 sreg: Register::R0,
