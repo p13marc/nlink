@@ -3880,6 +3880,107 @@ async fn cake_rtt_presets_install_as_tcs() -> Result<()> {
     Ok(())
 }
 
+/// #1002: what tc installed, read through the getters: a tbf's and an htb
+/// class's framing, an hfsc class's curves, a drr class's quantum and a
+/// qfq class's weight and maximum packet. And a framed tbf's text
+/// installs the framed tbf; it installed an unframed one.
+#[tokio::test]
+async fn options_read_the_framing_and_the_classes_tc_installed() -> Result<()> {
+    use nlink::netlink::psched::LinkLayer;
+    use nlink::netlink::tc::TbfConfig;
+    use nlink::netlink::tc_options::{ClassOptions, HfscCurve, QdiscOptions};
+    use nlink::{Bytes, Rate};
+
+    require_root!();
+    nlink::require_modules!("dummy", "sch_tbf", "sch_htb", "sch_hfsc", "sch_drr", "sch_qfq");
+
+    let (ns, conn) = setup_tc_ns("tc-getters").await?;
+    conn.add_link(DummyLink::new("dummy1")).await?;
+    conn.set_link_up("dummy1").await?;
+    let tc = |line: &str| ns.exec("tc", &line.split_whitespace().collect::<Vec<_>>());
+    let root_of = async |dev: &str| -> Result<nlink::TcMessage> {
+        let qdiscs = conn.get_qdiscs_by_name(dev).await?;
+        Ok(qdiscs.into_iter().find(|q| q.parent().is_root()).expect("a root qdisc"))
+    };
+    let class = async |minor: u16| -> Result<Option<ClassOptions>> {
+        let classes = conn.get_classes_by_name("dummy0").await?;
+        let class = classes.iter().find(|c| c.handle() == TcHandle::new(1, minor)).expect("the class");
+        Ok(class.class_options())
+    };
+    let shown = |dev: &str| -> Result<String> {
+        let out = ns.exec("tc", &["-d", "qdisc", "show", "dev", dev, "root"])?;
+        Ok(out.split_once("root").map_or(&*out, |(_, rest)| rest).trim().to_string())
+    };
+
+    // A framed tbf, and a plain one.
+    tc("qdisc add dev dummy0 root handle 1: tbf rate 1mbit burst 10kb limit 20kb overhead 10 mpu 64 linklayer atm")?;
+    let Some(QdiscOptions::Tbf(tbf)) = root_of("dummy0").await?.options() else { panic!("not a tbf") };
+    assert_eq!((tbf.overhead(), tbf.mpu(), tbf.linklayer()), (10, Some(64), LinkLayer::Atm));
+    let text = tbf.to_string();
+    assert!(text.ends_with("overhead 10 mpu 64 linklayer atm"), "{text}");
+    conn.add_qdisc("dummy1", TbfConfig::parse_params(&text.split_whitespace().collect::<Vec<_>>())?).await?;
+    assert_eq!(shown("dummy0")?, shown("dummy1")?, "the text `{text}` installs the tbf it describes");
+    tc("qdisc del dev dummy0 root")?;
+    tc("qdisc del dev dummy1 root")?;
+    // With a peak rate, an overhead alone, and an mpu alone.
+    for line in [
+        "rate 1mbit burst 10kb peakrate 2mbit mtu 2000 latency 50ms overhead 24 linklayer atm",
+        "rate 10gbit burst 32768 limit 100kb overhead 38",
+        "rate 5mbit burst 20kb limit 40kb mpu 128",
+    ] {
+        tc(&format!("qdisc add dev dummy0 root handle 1: tbf {line}"))?;
+        let Some(QdiscOptions::Tbf(tbf)) = root_of("dummy0").await?.options() else { panic!("not a tbf") };
+        let text = tbf.to_string();
+        conn.add_qdisc("dummy1", TbfConfig::parse_params(&text.split_whitespace().collect::<Vec<_>>())?).await?;
+        assert_eq!(shown("dummy0")?, shown("dummy1")?, "tbf {line}: the text `{text}`");
+        tc("qdisc del dev dummy0 root")?;
+        tc("qdisc del dev dummy1 root")?;
+    }
+    tc("qdisc add dev dummy0 root handle 1: tbf rate 1mbit burst 10kb limit 20kb")?;
+    let Some(QdiscOptions::Tbf(tbf)) = root_of("dummy0").await?.options() else { panic!("not a tbf") };
+    assert_eq!((tbf.overhead(), tbf.mpu(), tbf.linklayer()), (0, None, LinkLayer::Ethernet));
+    assert!(!tbf.to_string().contains("overhead") && !tbf.to_string().contains("linklayer"), "{tbf}");
+    // A qdisc has no class options.
+    assert!(root_of("dummy0").await?.class_options().is_none());
+    tc("qdisc del dev dummy0 root")?;
+
+    // htb classes.
+    tc("qdisc add dev dummy0 root handle 1: htb")?;
+    tc("class add dev dummy0 parent 1: classid 1:10 htb rate 1mbit ceil 2mbit overhead 12 mpu 80 linklayer atm")?;
+    tc("class add dev dummy0 parent 1: classid 1:20 htb rate 3mbit")?;
+    let Some(ClassOptions::Htb(htb)) = class(0x10).await? else { panic!("not an htb class") };
+    assert_eq!((htb.overhead(), htb.mpu(), htb.linklayer()), (12, Some(80), LinkLayer::Atm));
+    assert_eq!((Rate::bytes_per_sec(htb.rate), Rate::bytes_per_sec(htb.ceil)), (Rate::mbit(1), Rate::mbit(2)));
+    let Some(ClassOptions::Htb(htb)) = class(0x20).await? else { panic!("not an htb class") };
+    assert_eq!((htb.overhead(), htb.mpu(), htb.linklayer()), (0, None, LinkLayer::Ethernet));
+    tc("qdisc del dev dummy0 root")?;
+
+    // hfsc classes: the curves the class has, and no others.
+    tc("qdisc add dev dummy0 root handle 1: hfsc")?;
+    tc("class add dev dummy0 parent 1: classid 1:10 hfsc rt m1 2mbit d 10ms m2 1mbit ls m2 3mbit ul m2 4mbit")?;
+    tc("class add dev dummy0 parent 1: classid 1:20 hfsc ls m2 500kbit")?;
+    let Some(ClassOptions::Hfsc(hfsc)) = class(0x10).await? else { panic!("not an hfsc class") };
+    let rt = hfsc.rt().expect("a real-time curve");
+    assert_eq!((rt.m1(), rt.d(), rt.m2()), (Rate::mbit(2), Duration::from_millis(10), Rate::mbit(1)));
+    assert_eq!(hfsc.ls(), Some(HfscCurve { m1: 0, d: 0, m2: 375_000 }));
+    assert_eq!(hfsc.ul().map(|c| c.m2()), Some(Rate::mbit(4)));
+    let Some(ClassOptions::Hfsc(hfsc)) = class(0x20).await? else { panic!("not an hfsc class") };
+    assert_eq!((hfsc.rt(), hfsc.ls().map(|c| c.m2()), hfsc.ul()), (None, Some(Rate::kbit(500)), None));
+    tc("qdisc del dev dummy0 root")?;
+
+    // A drr and a qfq class.
+    tc("qdisc add dev dummy0 root handle 1: drr")?;
+    tc("class add dev dummy0 parent 1: classid 1:10 drr quantum 3000")?;
+    let Some(ClassOptions::Drr(drr)) = class(0x10).await? else { panic!("not a drr class") };
+    assert_eq!(drr.quantum(), Bytes::new(3000));
+    tc("qdisc del dev dummy0 root")?;
+    tc("qdisc add dev dummy0 root handle 1: qfq")?;
+    tc("class add dev dummy0 parent 1: classid 1:10 qfq weight 5 maxpkt 2000")?;
+    let Some(ClassOptions::Qfq(qfq)) = class(0x10).await? else { panic!("not a qfq class") };
+    assert_eq!((qfq.weight(), qfq.lmax()), (5, Bytes::new(2000)));
+    Ok(())
+}
+
 /// Every qdisc kind replaces itself (#954): add a line, then
 /// `replace_qdisc` with the same line. tc's own `qdisc replace`, run
 /// twice, is the expectation where its second run succeeds; where the

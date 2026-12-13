@@ -244,9 +244,50 @@ pub struct TbfOptions {
     pub mtu: u32,
     /// Queue limit in bytes.
     pub limit: u32,
+    /// Bytes added to each packet's length before it is charged (#1002).
+    pub overhead: u16,
+    /// The least a packet is charged, in bytes; 0 for none (#1002).
+    pub mpu: u16,
+    /// How a packet's length becomes time on the wire (#1002).
+    pub linklayer: psched::LinkLayer,
+}
+
+/// The link layer a rate spec's `linklayer` byte names; one the kernel
+/// does not report, or a newer one, reads as unaware.
+fn linklayer_of(byte: u8) -> psched::LinkLayer {
+    match byte & 0x0F {
+        1 => psched::LinkLayer::Ethernet,
+        2 => psched::LinkLayer::Atm,
+        _ => psched::LinkLayer::Unaware,
+    }
+}
+
+/// The framing of a `struct tc_ratespec`: overhead, mpu, link layer.
+fn ratespec_framing(spec: &[u8]) -> Option<(u16, u16, psched::LinkLayer)> {
+    let overhead = u16::from_ne_bytes(spec.get(2..4)?.try_into().ok()?);
+    let mpu = u16::from_ne_bytes(spec.get(6..8)?.try_into().ok()?);
+    Some((overhead, mpu, linklayer_of(*spec.get(1)?)))
 }
 
 impl TbfOptions {
+    /// The per-packet overhead in bytes, as `tc … tbf overhead N` set it.
+    #[inline]
+    pub fn overhead(&self) -> u16 {
+        self.overhead
+    }
+
+    /// The minimum packet unit in bytes, or `None` when there is none.
+    #[inline]
+    pub fn mpu(&self) -> Option<u16> {
+        (self.mpu > 0).then_some(self.mpu)
+    }
+
+    /// The link layer the rate is computed for.
+    #[inline]
+    pub fn linklayer(&self) -> psched::LinkLayer {
+        self.linklayer
+    }
+
     /// Get the rate in bytes/sec, or None if not set.
     #[inline]
     pub fn rate(&self) -> Option<u64> {
@@ -1326,6 +1367,208 @@ pub struct HtbClassOptions {
     pub quantum: u32,
     /// Class level in hierarchy.
     pub level: u32,
+    /// Bytes added to each packet's length before it is charged (#1002).
+    pub overhead: u16,
+    /// The least a packet is charged, in bytes; 0 for none (#1002).
+    pub mpu: u16,
+    /// How a packet's length becomes time on the wire (#1002).
+    pub linklayer: psched::LinkLayer,
+}
+
+impl HtbClassOptions {
+    /// The per-packet overhead in bytes, as `tc … htb overhead N` set it.
+    #[inline]
+    pub fn overhead(&self) -> u16 {
+        self.overhead
+    }
+
+    /// The minimum packet unit in bytes, or `None` when there is none.
+    #[inline]
+    pub fn mpu(&self) -> Option<u16> {
+        (self.mpu > 0).then_some(self.mpu)
+    }
+
+    /// The link layer the rate is computed for.
+    #[inline]
+    pub fn linklayer(&self) -> psched::LinkLayer {
+        self.linklayer
+    }
+}
+
+/// A class's options by kind: what [`TcMessage::class_options`] reads from
+/// a class dump (#1002).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ClassOptions {
+    /// An HTB class.
+    Htb(HtbClassOptions),
+    /// An HFSC class: its service curves.
+    Hfsc(HfscClassOptions),
+    /// A DRR class: its quantum.
+    Drr(DrrClassOptions),
+    /// A QFQ class: its weight and maximum packet length.
+    Qfq(QfqClassOptions),
+}
+
+/// One HFSC service curve, as the kernel reports it: two slopes and the
+/// time the first lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HfscCurve {
+    /// Slope of the first segment, in bytes per second.
+    pub m1: u32,
+    /// Length of the first segment, in microseconds.
+    pub d: u32,
+    /// Slope of the second segment, in bytes per second.
+    pub m2: u32,
+}
+
+impl HfscCurve {
+    /// The first segment's rate.
+    #[inline]
+    pub fn m1(&self) -> crate::util::Rate {
+        crate::util::Rate::bytes_per_sec(u64::from(self.m1))
+    }
+
+    /// How long the first segment lasts.
+    #[inline]
+    pub fn d(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(u64::from(self.d))
+    }
+
+    /// The second segment's rate: the class's rate in the long run.
+    #[inline]
+    pub fn m2(&self) -> crate::util::Rate {
+        crate::util::Rate::bytes_per_sec(u64::from(self.m2))
+    }
+}
+
+/// An HFSC class's curves. The kernel reports the ones the class has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HfscClassOptions {
+    /// The real-time curve (`rt`).
+    pub rt: Option<HfscCurve>,
+    /// The link-sharing curve (`ls`).
+    pub ls: Option<HfscCurve>,
+    /// The upper-limit curve (`ul`).
+    pub ul: Option<HfscCurve>,
+}
+
+impl HfscClassOptions {
+    /// The real-time curve, if the class has one.
+    #[inline]
+    pub fn rt(&self) -> Option<HfscCurve> {
+        self.rt
+    }
+
+    /// The link-sharing curve, if the class has one.
+    #[inline]
+    pub fn ls(&self) -> Option<HfscCurve> {
+        self.ls
+    }
+
+    /// The upper-limit curve, if the class has one.
+    #[inline]
+    pub fn ul(&self) -> Option<HfscCurve> {
+        self.ul
+    }
+}
+
+/// A DRR class's options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrrClassOptions {
+    /// Bytes the class may send per round.
+    pub quantum: u32,
+}
+
+impl DrrClassOptions {
+    /// Bytes the class may send per round.
+    #[inline]
+    pub fn quantum(&self) -> crate::util::Bytes {
+        crate::util::Bytes::new(u64::from(self.quantum))
+    }
+}
+
+/// A QFQ class's options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QfqClassOptions {
+    /// The class's share, 1..=1023.
+    pub weight: u32,
+    /// The longest packet the class is scheduled for, in bytes.
+    pub lmax: u32,
+}
+
+impl QfqClassOptions {
+    /// The class's share.
+    #[inline]
+    pub fn weight(&self) -> u32 {
+        self.weight
+    }
+
+    /// The longest packet the class is scheduled for (`maxpkt`).
+    #[inline]
+    pub fn lmax(&self) -> crate::util::Bytes {
+        crate::util::Bytes::new(u64::from(self.lmax))
+    }
+}
+
+/// A class's options, for the kinds with a reader; `None` for another
+/// kind, a message without options, and an HTB class whose options do not
+/// parse.
+pub fn parse_class_options(msg: &TcMessage) -> Option<ClassOptions> {
+    let data = msg.raw_options()?;
+    Some(match msg.kind()? {
+        "htb" => ClassOptions::Htb(parse_htb_class_options(data)?),
+        "hfsc" => ClassOptions::Hfsc(parse_hfsc_class_options(data)),
+        "drr" => ClassOptions::Drr(parse_drr_class_options(data)),
+        "qfq" => ClassOptions::Qfq(parse_qfq_class_options(data)),
+        _ => return None,
+    })
+}
+
+/// Parse an HFSC class's `TCA_OPTIONS`.
+pub fn parse_hfsc_class_options(data: &[u8]) -> HfscClassOptions {
+    use super::types::tc::qdisc::hfsc::{TCA_HFSC_FSC, TCA_HFSC_RSC, TCA_HFSC_USC};
+    let mut opts = HfscClassOptions::default();
+    for (ty, payload) in super::attr::AttrIter::new(data) {
+        // struct tc_service_curve { m1, d, m2 }; a longer one is a newer
+        // kernel's.
+        let word = |i: usize| payload.get(i * 4..i * 4 + 4).and_then(|b| b.try_into().ok()).map(u32::from_ne_bytes);
+        let (Some(m1), Some(d), Some(m2)) = (word(0), word(1), word(2)) else { continue };
+        let curve = Some(HfscCurve { m1, d, m2 });
+        match ty & 0x3FFF {
+            TCA_HFSC_RSC => opts.rt = curve,
+            TCA_HFSC_FSC => opts.ls = curve,
+            TCA_HFSC_USC => opts.ul = curve,
+            _ => {}
+        }
+    }
+    opts
+}
+
+/// Parse a DRR class's `TCA_OPTIONS`.
+pub fn parse_drr_class_options(data: &[u8]) -> DrrClassOptions {
+    use super::types::tc::qdisc::drr::TCA_DRR_QUANTUM;
+    let mut opts = DrrClassOptions::default();
+    for (ty, payload) in super::attr::AttrIter::new(data) {
+        if ty & 0x3FFF == TCA_DRR_QUANTUM {
+            opts.quantum = attr_u32(payload).unwrap_or(0);
+        }
+    }
+    opts
+}
+
+/// Parse a QFQ class's `TCA_OPTIONS`.
+pub fn parse_qfq_class_options(data: &[u8]) -> QfqClassOptions {
+    use super::types::tc::qdisc::qfq::{TCA_QFQ_LMAX, TCA_QFQ_WEIGHT};
+    let mut opts = QfqClassOptions::default();
+    for (ty, payload) in super::attr::AttrIter::new(data) {
+        match ty & 0x3FFF {
+            TCA_QFQ_WEIGHT => opts.weight = attr_u32(payload).unwrap_or(0),
+            TCA_QFQ_LMAX => opts.lmax = attr_u32(payload).unwrap_or(0),
+            _ => {}
+        }
+    }
+    opts
 }
 
 /// Parse HTB class options from TcMessage options data.
@@ -1355,6 +1598,7 @@ pub fn parse_htb_class_options(data: &[u8]) -> Option<HtbClassOptions> {
                 // Rate spec starts at offset 0, ceil at offset 12
                 let rate = u32::from_ne_bytes(payload[8..12].try_into().ok()?);
                 let ceil = u32::from_ne_bytes(payload[20..24].try_into().ok()?);
+                (opts.overhead, opts.mpu, opts.linklayer) = ratespec_framing(payload)?;
                 opts.rate = rate as u64;
                 opts.ceil = ceil as u64;
 
@@ -1594,6 +1838,9 @@ fn parse_tbf_options(data: &[u8]) -> TbfOptions {
                 if payload.len() >= 36 => {
                     // rate.rate is at offset 8
                     opts.rate = u32::from_ne_bytes(payload[8..12].try_into().unwrap()) as u64;
+                    if let Some((overhead, mpu, linklayer)) = ratespec_framing(payload) {
+                        (opts.overhead, opts.mpu, opts.linklayer) = (overhead, mpu, linklayer);
+                    }
                     // peakrate.rate is at offset 20
                     opts.peakrate = u32::from_ne_bytes(payload[20..24].try_into().unwrap()) as u64;
                     // limit at offset 24

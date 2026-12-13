@@ -479,6 +479,35 @@ impl TcMessage {
         crate::netlink::tc_options::parse_qdisc_options(self)
     }
 
+    /// A class's options by kind: HTB's rates and framing, HFSC's curves,
+    /// DRR's quantum, QFQ's weight and maximum packet length (#1002).
+    /// `None` for a class of another kind, and for a qdisc or a filter.
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// use nlink::netlink::tc_options::ClassOptions;
+    /// use nlink::{Connection, Route};
+    ///
+    /// let conn = Connection::<Route>::new()?;
+    /// for class in conn.get_classes_by_name("eth0").await? {
+    ///     match class.class_options() {
+    ///         Some(ClassOptions::Htb(htb)) => println!("overhead {} {:?}", htb.overhead(), htb.linklayer()),
+    ///         Some(ClassOptions::Hfsc(hfsc)) => println!("ls {:?}", hfsc.ls().map(|c| c.m2())),
+    ///         Some(ClassOptions::Drr(drr)) => println!("quantum {}", drr.quantum()),
+    ///         Some(ClassOptions::Qfq(qfq)) => println!("weight {} lmax {}", qfq.weight(), qfq.lmax()),
+    ///         _ => {}
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn class_options(&self) -> Option<crate::netlink::tc_options::ClassOptions> {
+        if !self.is_class() {
+            return None;
+        }
+        crate::netlink::tc_options::parse_class_options(self)
+    }
+
     /// Check if this is a netem qdisc.
     #[inline]
     pub fn is_netem(&self) -> bool {

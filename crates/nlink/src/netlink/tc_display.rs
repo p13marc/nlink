@@ -378,14 +378,37 @@ impl Display for TbfOptions {
     /// kernel keeps as the same transmission time: it reports a bucket only
     /// as ticks, which read back a few bytes short (32768 at 10 gbit reads
     /// as 32719). `mtu` prints only with a peak rate, which it belongs to.
+    /// A framed tbf prints its `overhead`, `mpu` and `linklayer atm`, and
+    /// its buckets without the framing the kernel reports them with;
+    /// before #1002 the text of one installed an unframed tbf.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // The kernel charges a bucket as it charges a packet, so a framed
+        // tbf reports its buckets framed: 10240 bytes with an overhead of
+        // 10 on ATM read as 11342. The words are what was given.
+        let framing = (self.overhead, self.mpu, self.linklayer);
+        let bucket = |rate: u64, reported: u32| {
+            if framing == super::psched::UNFRAMED {
+                tbf_bucket(rate, reported)
+            } else {
+                super::psched::tbf_bucket_declared(rate, reported, framing)
+            }
+        };
         let mut w = Words::new();
         w.pair("rate", Rate::bytes_per_sec(self.rate));
-        w.pair("burst", tbf_bucket(self.rate, self.burst));
+        w.pair("burst", bucket(self.rate, self.burst));
         w.pair("limit", self.limit);
         if self.peakrate > 0 {
             w.pair("peakrate", Rate::bytes_per_sec(self.peakrate));
-            w.pair("mtu", tbf_bucket(self.peakrate, self.mtu));
+            w.pair("mtu", bucket(self.peakrate, self.mtu));
+        }
+        if self.overhead != 0 {
+            w.pair("overhead", self.overhead);
+        }
+        if self.mpu != 0 {
+            w.pair("mpu", self.mpu);
+        }
+        if self.linklayer == super::psched::LinkLayer::Atm {
+            w.pair("linklayer", "atm");
         }
         w.fmt(f)
     }

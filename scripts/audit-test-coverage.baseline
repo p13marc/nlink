@@ -340,8 +340,6 @@ crates/nlink/src/netlink/nftables/connection.rs::list_objects
 crates/nlink/src/netlink/nftables/connection.rs::stream_rules
 crates/nlink/src/netlink/pool/inner.rs::build_async
 crates/nlink/src/netlink/pool/inner.rs::for_namespace
-crates/nlink/src/netlink/ratelimit.rs::remove_egress
-crates/nlink/src/netlink/ratelimit.rs::remove_ingress
 crates/nlink/src/netlink/route_resync.rs::rtnetlink_snapshot
 crates/nlink/src/netlink/sockdiag.rs::destroy_matching
 crates/nlink/src/netlink/sockdiag.rs::destroy_tcp_socket
