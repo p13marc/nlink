@@ -1360,6 +1360,13 @@ fn parse_param_value(data: &[u8], param_type: Option<u8>) -> Option<ParamValue> 
     }
 
     let cmode = cmode?;
+    // A bool is a flag (`DEVLINK_PARAM_TYPE_BOOL`, `NLA_FLAG`): the kernel
+    // puts the data attribute, empty, for true and leaves it out for false
+    // (`devlink_nl_param_value_fill_one`). Read as a byte, true came back
+    // as `U32(0)` and false not at all (#1045).
+    if param_type == Some(6) {
+        return Some(ParamValue { cmode, data: ParamData::Bool(value_data.is_some()) });
+    }
     let raw = value_data?;
 
     let data = match param_type {
@@ -1371,7 +1378,6 @@ fn parse_param_value(data: &[u8], param_type: Option<u8>) -> Option<ParamValue> 
             ParamData::U32(u32::from_ne_bytes(raw[..4].try_into().unwrap()))
         }
         Some(5) => ParamData::String(attr_str(raw).unwrap_or_default()),
-        Some(6) if !raw.is_empty() => ParamData::Bool(raw[0] != 0),
         _ => ParamData::U32(if raw.len() >= 4 {
             u32::from_ne_bytes(raw[..4].try_into().unwrap())
         } else {
@@ -1410,6 +1416,36 @@ mod read_parse_tests {
         build(&mut b);
         // Strip the 16-byte nlmsghdr the builder prepends.
         b.as_bytes()[16..].to_vec()
+    }
+
+    /// #1045: a bool parameter's value is a flag. True is the data
+    /// attribute with no payload, false is no data attribute; each read
+    /// as the bool, in its configuration mode. True read as `U32(0)` and
+    /// false was dropped.
+    #[test]
+    fn a_bool_parameter_reads_as_its_flag() {
+        let value = |cmode: u8, on: bool| {
+            attrs(|b| {
+                b.append_attr_u8(DEVLINK_ATTR_PARAM_VALUE_CMODE, cmode);
+                if on {
+                    b.append_attr(DEVLINK_ATTR_PARAM_VALUE_DATA, &[]);
+                }
+            })
+        };
+        let param = attrs(|b| {
+            b.append_attr_str(DEVLINK_ATTR_PARAM_NAME, "test1");
+            b.append_attr_u8(DEVLINK_ATTR_PARAM_TYPE, 6);
+            let list = b.nest_start(DEVLINK_ATTR_PARAM_VALUES_LIST);
+            for (cmode, on) in [(0, true), (1, false)] {
+                b.append_attr(DEVLINK_ATTR_PARAM_VALUE, &value(cmode, on));
+            }
+            b.nest_end(list);
+        });
+        let read = parse_param("netdevsim", "netdevsim1", &param).expect("a parameter");
+        assert_eq!(read.values.len(), 2, "{:?}", read.values);
+        let (runtime, driverinit) = (&read.values[0], &read.values[1]);
+        assert!(runtime.cmode == ConfigMode::Runtime && matches!(runtime.data, ParamData::Bool(true)), "{runtime:?}");
+        assert!(driverinit.cmode == ConfigMode::Driverinit && matches!(driverinit.data, ParamData::Bool(false)), "{driverinit:?}");
     }
 
     /// #777: a reply for another device is not this one's, whatever the
