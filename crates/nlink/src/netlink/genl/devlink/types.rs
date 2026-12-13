@@ -634,7 +634,10 @@ pub struct DevlinkRate {
     /// Maximum bandwidth in bytes/second; 0 read back where none is set.
     pub tx_max: Option<u64>,
     /// Leaf or node: [`Self::leaf`] and [`Self::new`] set it, and a rate
-    /// read back says what the kernel reported.
+    /// read back says what the kernel reported. A request does not send it:
+    /// what the kernel goes by is `port_index`, a leaf's when set and a
+    /// node's name when not, so build a rate with one of the two
+    /// constructors rather than set this.
     pub rate_type: DevlinkRateType,
 }
 

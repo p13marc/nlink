@@ -225,9 +225,10 @@ preflight() {
 
     echo "Pre-flight: cutting $VERSION (previous release ${prev:-none})."
     echo
-    echo "REMINDER: hardware-only features (XFRM offload, devlink rate,"
-    echo "          net_shaper) have no CI coverage. Walk the manual checklist"
-    echo "          in docs/release-validation-manual.md before merging this cut."
+    echo "REMINDER: hardware-only features (XFRM offload, activating a devlink"
+    echo "          port function, net_shaper) have no CI coverage, and devlink"
+    echo "          rate only the sim lane's. Walk the manual checklist in"
+    echo "          docs/release-validation-manual.md before merging this cut."
     confirm "hardware checklist walked (or skipped on purpose)"
 }
 
