@@ -139,7 +139,7 @@ jobs:
       # process per test, so four run at once where `cargo test` needed
       # `--test-threads=1`; every failure is reported, not the first; and a
       # test that hangs is killed and named. A prebuilt binary.
-      - uses: https://github.com/taiki-e/install-action@v2.87.7
+      - uses: https://github.com/taiki-e/install-action@v2.90.16
         with:
           # Exact: its JUnit report feeds the skip ledger.
           tool: nextest@0.9.143
