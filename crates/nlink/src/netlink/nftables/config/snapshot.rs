@@ -227,15 +227,17 @@ fn set_info(set: &DeclaredSet, table: &str, family: Family, handle: u64) -> SetI
         name: set.name().to_string(),
         family,
         flags: set.wire_flags(),
-        key_type: set.key_type().type_id(),
+        key_type: set.key_type().clone(),
+        key_type_id: set.key_type().type_id(),
         key_len: set.key_type().len(),
         handle,
         size: set.size(),
         timeout: set.timeout(),
         gc_interval: set.gc_interval(),
-        data_type: data_type.and_then(|d| d.type_id()),
+        data_type: data_type.cloned(),
+        data_type_id: data_type.and_then(|d| d.type_id()),
         data_len: data_type.and_then(|d| d.len()),
-        object_type: data_type.and_then(|d| match d {
+        object_type_id: data_type.and_then(|d| match d {
             SetDataType::Object(t) => Some(*t as u32),
             _ => None,
         }),
@@ -696,8 +698,8 @@ mod tests {
             Blocked::TableFlags {
                 family: Family::Ip,
                 table: "theirs".into(),
-                from: 0,
-                to: 2,
+                from: crate::netlink::nftables::TableFlags::empty(),
+                to: crate::netlink::nftables::TableFlags::OWNER,
             },
             Blocked::TableRecreate {
                 family,

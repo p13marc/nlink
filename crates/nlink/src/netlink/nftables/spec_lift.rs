@@ -22,10 +22,9 @@ use super::spec::{Field, Item, Match, MatchOp, Reject, RuleSpec, Stmt, Value};
 use super::types::{
     ByteorderOp, CmpOp, CtDirection, CtKey, CtState, CtStatus, ExthdrOp, Family, FibFlags,
     FibResult, Generated, HeaderWrite, IcmpxCode, MetaKey, NatKind, NatRegs, NatStatement, NatType,
-    PacketField, PayloadBase, PktType, RangeOp, RangeValue, Register, RtKey, TCPOPT_MAXSEG,
+    PacketField, PayloadBase, PktType, RangeOp, RangeValue, Register, RejectType, RtKey, TCPOPT_MAXSEG,
     TcpFlags, ct_label_mask,
 };
-use super::{NFT_REJECT_ICMP_UNREACH, NFT_REJECT_TCP_RST};
 use crate::netlink::tc_handle::TcHandle;
 use crate::netlink::types::route::RouteType;
 
@@ -847,7 +846,7 @@ fn statements_of(exprs: &[Expr], family: Family) -> Vec<Item> {
             icmp_code,
         } => {
             let (reject_type, code) = (*reject_type, *icmp_code);
-            if reject_type == NFT_REJECT_TCP_RST && code == 0 {
+            if reject_type == RejectType::TcpRst && code == 0 {
                 out.push(stmt(Stmt::Reject(Reject::TcpReset)));
             }
             for icmpx in [
@@ -858,7 +857,7 @@ fn statements_of(exprs: &[Expr], family: Family) -> Vec<Item> {
             ] {
                 out.push(stmt(Stmt::Reject(Reject::Icmpx(icmpx))));
             }
-            if reject_type == NFT_REJECT_ICMP_UNREACH {
+            if reject_type == RejectType::IcmpUnreach {
                 out.push(stmt(Stmt::Reject(Reject::Icmp(code))));
                 out.push(stmt(Stmt::Reject(Reject::Icmpv6(code))));
             }

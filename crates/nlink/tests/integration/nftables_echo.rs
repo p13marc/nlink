@@ -21,7 +21,7 @@ use nlink::netlink::nftables::types::{
     TcpFlags,
 };
 use nlink::netlink::nftables::{
-    CmpOp, Expr, LogExpr, LookupExpr, MetaKey, NFT_REJECT_TCP_RST, PayloadBase, Register, Verdict,
+    CmpOp, Expr, LogExpr, LookupExpr, MetaKey, PayloadBase, Register, RejectType, Verdict,
 };
 use nlink::netlink::{Connection, Nftables};
 use nlink::TcHandle;
@@ -164,7 +164,7 @@ async fn every_filter_rule_shape_reconciles() -> nlink::Result<()> {
             // Verdicts.
             .rule_keyed("input", "reject", |r| r.match_tcp_dport(85).reject())
             .rule_keyed("input", "reject-rst", |r| {
-                r.match_tcp_dport(86).reject_with(NFT_REJECT_TCP_RST, 0)
+                r.match_tcp_dport(86).reject_with(RejectType::TcpRst, 0)
             })
             .rule_keyed("input", "jump", |r| {
                 r.match_tcp_dport(87).jump(ChainName::new("sub").unwrap())

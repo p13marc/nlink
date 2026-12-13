@@ -425,7 +425,7 @@ async fn ct_helpers_read_and_write_as_nft_does() -> nlink::Result<()> {
 
     let conn = ns.connection_for::<Nftables>()?;
     let ftp = CtHelperObject::new("ftp", 6);
-    let tftp4 = CtHelperObject::new("tftp", 17).family(2);
+    let tftp4 = CtHelperObject::new("tftp", 17).family(Family::Ip);
     conn.add_table("b", Family::Inet).await?;
     conn.add_object(&Object::ct_helper("b", "ftp-std", ftp.clone()).family(Family::Inet))
         .await?;
@@ -506,7 +506,7 @@ fn ftp_passive_exchange(ns: &TestNamespace) {
 
 /// An inet table whose output chain assigns the ftp helper `ftp-std`, for
 /// both families or for `l3proto`, and counts related packets.
-fn ftp_helper(l3proto: Option<u8>) -> NftablesConfig {
+fn ftp_helper(l3proto: Option<Family>) -> NftablesConfig {
     NftablesConfig::new().table("t", Family::Inet, move |t| {
         let helper = CtHelperObject::new("ftp", 6);
         let helper = match l3proto {
@@ -532,7 +532,7 @@ async fn a_declared_ct_helper_makes_ftp_data_related() -> nlink::Result<()> {
 
     let ns = TestNamespace::new("nft-cthelper-ftp")?;
     lo_up(&ns).await?;
-    let steps = [ftp_helper(None), ftp_helper(Some(2))];
+    let steps = [ftp_helper(None), ftp_helper(Some(Family::Ip))];
     assert_transition(&ns, &steps, false, async |i, conn| {
         let related = async || {
             rule_packets(conn, "t", Family::Inet, "out", 0)
@@ -689,7 +689,7 @@ async fn ct_timeouts_read_and_write_as_nft_does() -> nlink::Result<()> {
 
     let conn = ns.connection_for::<Nftables>()?;
     let tcp = CtTimeoutObject::tcp([(TcpTimeout::Established, 3600), (TcpTimeout::TimeWait, 60)]);
-    let udp4 = CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(2);
+    let udp4 = CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(Family::Ip);
     conn.add_table("b", Family::Inet).await?;
     conn.add_object(&Object::ct_timeout("b", "tcp-short", tcp.clone()).family(Family::Inet))
         .await?;
@@ -808,10 +808,10 @@ async fn an_l3proto_that_is_the_tables_own_family_converges() -> nlink::Result<(
     };
     let helper = |l3| ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6).family(l3));
     let cases = vec![
-        case("timeout, l3proto ip in ip", vec![table(Family::Ip, timeout(2))]),
-        case("timeout, l3proto ip6 in ip6", vec![table(Family::Ip6, timeout(10))]),
-        case("helper, l3proto ip in ip", vec![table(Family::Ip, helper(2))]),
-        case("helper, l3proto ip6 in ip6", vec![table(Family::Ip6, helper(10))]),
+        case("timeout, l3proto ip in ip", vec![table(Family::Ip, timeout(Family::Ip))]),
+        case("timeout, l3proto ip6 in ip6", vec![table(Family::Ip6, timeout(Family::Ip6))]),
+        case("helper, l3proto ip in ip", vec![table(Family::Ip, helper(Family::Ip))]),
+        case("helper, l3proto ip6 in ip6", vec![table(Family::Ip6, helper(Family::Ip6))]),
     ];
     assert_converges("nft-l3proto", cases).await
 }

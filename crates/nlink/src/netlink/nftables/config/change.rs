@@ -16,7 +16,7 @@ use super::super::expr::ElementStatement;
 use super::super::object::{ObjectConfig, ObjectInfo, ObjectType};
 use super::super::types::{
     ChainInfo, ChainKind, Family, Flowtable, RuleInfo, SetDataType, SetElement, SetElementData,
-    SetFlags, SetInfo, SetKeyType, SetPolicy, Table, Verdict,
+    SetFlags, SetInfo, SetKeyType, SetPolicy, Table, TableFlags, Verdict,
 };
 use super::super::RuleSpec;
 use super::diff::{RuleHandle, RulePlacement};
@@ -32,8 +32,8 @@ pub struct NftTable {
     pub family: Family,
     /// Its name.
     pub name: String,
-    /// `NFT_TABLE_F_*`.
-    pub flags: u32,
+    /// Its flags.
+    pub flags: TableFlags,
     /// Its comment.
     pub comment: Option<String>,
 }
@@ -169,8 +169,12 @@ impl NftSet {
     pub fn from_kernel(set: &SetInfo) -> Self {
         let mut unread = Vec::new();
         let data =
-            match SetDataType::from_kernel(set.flags, set.data_type, set.data_len, set.object_type)
-            {
+            match SetDataType::from_kernel(
+                set.flags,
+                set.data_type_id,
+                set.data_len,
+                set.object_type_id,
+            ) {
                 Ok(data) => data,
                 Err(why) => {
                     unread.push(why);
@@ -188,7 +192,7 @@ impl NftSet {
             family: set.family,
             table: set.table.clone(),
             name: set.name.clone(),
-            key_type: SetKeyType::from_kernel(set.key_type, set.key_len),
+            key_type: set.key_type.clone(),
             flags: set.flags,
             data,
             size: set.size,
@@ -389,9 +393,9 @@ pub enum Blocked {
         /// The table.
         table: String,
         /// Its flags.
-        from: u32,
+        from: TableFlags,
         /// The declared flags.
-        to: u32,
+        to: TableFlags,
     },
     /// A table to recreate, holding rules nlink did not write: deleting it
     /// would delete them. Refuses.

@@ -122,7 +122,7 @@ impl ObjectConfig {
     /// is a helper's `inet` in a bridge or netdev table, where it is what
     /// no `l3proto` means (#986).
     pub(crate) fn echoed(&self, family: Family) -> Self {
-        let unless_the_tables = |l3: Option<u8>| l3.filter(|l3| *l3 != table_nfproto(family));
+        let unless_the_tables = |l3: Option<Family>| l3.filter(|l3| *l3 != family);
         match self.clone() {
             Self::Limit(mut limit) => {
                 if limit.kind == LimitKind::Packets && limit.burst == 0 {
@@ -172,9 +172,9 @@ impl ObjectConfig {
 /// There the kernel takes the table's family for both, as it does `inet`,
 /// and dumps `inet` when it found the helper for both (#986). (On 6.12 a
 /// netdev table takes no ct helper at all: `EPROTO`.)
-fn helper_l3proto(l3: Option<u8>, family: Family) -> Option<u8> {
+fn helper_l3proto(l3: Option<Family>, family: Family) -> Option<Family> {
     let both = matches!(family, Family::Bridge | Family::Netdev);
-    l3.filter(|l3| *l3 != table_nfproto(family) && !(both && *l3 == Family::Inet as u8))
+    l3.filter(|l3| *l3 != family && !(both && *l3 == Family::Inet))
 }
 
 /// A conntrack helper object (#703): `ct helper <name> { type "<helper>"
@@ -188,28 +188,29 @@ fn helper_l3proto(l3: Option<u8>, family: Family) -> Option<u8> {
 pub struct CtHelperObject {
     /// The helper: `ftp`, `tftp`, `sip`, ….
     pub helper: String,
-    /// Its layer-4 protocol: 6 (TCP) or 17 (UDP).
-    pub protocol: u8,
-    /// Its layer-3 family, `NFPROTO_IPV4` or `NFPROTO_IPV6`; `None`, the
+    /// Its layer-4 protocol: TCP or UDP.
+    pub protocol: IpProtocol,
+    /// Its layer-3 family, [`Family::Ip`] or [`Family::Ip6`]; `None`, the
     /// table's (both, in an inet or a bridge table). Read back, it is the
-    /// families the kernel found the helper for: `Some(2)` for an
-    /// IPv4-only helper declared with none in an inet table (#986).
-    pub family: Option<u8>,
+    /// families the kernel found the helper for: `Some(Family::Ip)` for an
+    /// IPv4-only helper declared with none in an inet table (#986), and
+    /// `Some(Family::Inet)` for one it found for both.
+    pub family: Option<Family>,
 }
 
 impl CtHelperObject {
     /// The helper `helper` for `protocol`.
-    pub fn new(helper: impl Into<String>, protocol: u8) -> Self {
+    pub fn new(helper: impl Into<String>, protocol: impl Into<IpProtocol>) -> Self {
         Self {
             helper: helper.into(),
-            protocol,
+            protocol: protocol.into(),
             family: None,
         }
     }
 
     /// For one layer-3 family only (`l3proto ip`).
-    pub fn family(mut self, nfproto: u8) -> Self {
-        self.family = Some(nfproto);
+    pub fn family(mut self, family: Family) -> Self {
+        self.family = Some(family);
         self
     }
 
@@ -259,18 +260,20 @@ impl CtHelperObject {
 /// object reads back as declared; above `u32::MAX / HZ` the value wraps
 /// (17179870 s reads back as 0 at `HZ=250`). nlink refuses a timeout above
 /// [`MAX_SECS`](Self::MAX_SECS), which is safe at any `HZ` up to 1000.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CtTimeoutObject {
-    /// Its layer-4 protocol: 6 (TCP), 17 (UDP), ….
-    pub protocol: u8,
-    /// Its layer-3 family, `NFPROTO_IPV4` or `NFPROTO_IPV6`; `None`, the
+    /// Its layer-4 protocol.
+    pub protocol: IpProtocol,
+    /// Its layer-3 family, [`Family::Ip`] or [`Family::Ip6`]; `None`, the
     /// table's (both, in an inet table).
-    pub family: Option<u8>,
-    /// Seconds per state, by the protocol's `CTA_TIMEOUT_*` attribute
-    /// ([`TcpTimeout`], [`UdpTimeout`]).
+    pub family: Option<Family>,
+    /// Seconds per state, by the protocol's `CTA_TIMEOUT_*` attribute.
+    /// [`tcp_timeout`](Self::tcp_timeout) and
+    /// [`udp_timeout`](Self::udp_timeout) read them by [`TcpTimeout`] and
+    /// [`UdpTimeout`], and `TcpTimeout::from_number` names a key. As JSON
+    /// the keys of a TCP or UDP timeout are the states' names.
     pub timeouts: BTreeMap<u16, u32>,
 }
 
@@ -284,7 +287,7 @@ impl CtTimeoutObject {
     /// Timeouts of TCP connections, in seconds per state.
     pub fn tcp(timeouts: impl IntoIterator<Item = (TcpTimeout, u32)>) -> Self {
         Self::new(
-            6,
+            IpProtocol::Tcp,
             timeouts
                 .into_iter()
                 .map(|(state, secs)| (state as u16, secs)),
@@ -294,7 +297,7 @@ impl CtTimeoutObject {
     /// Timeouts of UDP flows, in seconds per state.
     pub fn udp(timeouts: impl IntoIterator<Item = (UdpTimeout, u32)>) -> Self {
         Self::new(
-            17,
+            IpProtocol::Udp,
             timeouts
                 .into_iter()
                 .map(|(state, secs)| (state as u16, secs)),
@@ -306,17 +309,48 @@ impl CtTimeoutObject {
     /// have: nlink refuses one for TCP and UDP, whose states it knows, and
     /// for the others the object reads back without it, so every apply
     /// recreates it.
-    pub fn new(protocol: u8, timeouts: impl IntoIterator<Item = (u16, u32)>) -> Self {
+    pub fn new(
+        protocol: impl Into<IpProtocol>,
+        timeouts: impl IntoIterator<Item = (u16, u32)>,
+    ) -> Self {
         Self {
-            protocol,
+            protocol: protocol.into(),
             family: None,
             timeouts: timeouts.into_iter().collect(),
         }
     }
 
+    /// The seconds a TCP timeout gives `state`, if it is a TCP timeout
+    /// that sets it.
+    pub fn tcp_timeout(&self, state: TcpTimeout) -> Option<u32> {
+        (self.protocol == IpProtocol::Tcp)
+            .then(|| self.timeouts.get(&(state as u16)).copied())
+            .flatten()
+    }
+
+    /// The seconds a UDP timeout gives `state`, if it is a UDP timeout
+    /// that sets it.
+    pub fn udp_timeout(&self, state: UdpTimeout) -> Option<u32> {
+        (self.protocol == IpProtocol::Udp)
+            .then(|| self.timeouts.get(&(state as u16)).copied())
+            .flatten()
+    }
+
+    /// A state's name as the JSON form writes it: the TCP or UDP state's,
+    /// or else its number.
+    #[cfg(feature = "serde")]
+    fn state_name(&self, state: u16) -> String {
+        let named = match self.protocol {
+            IpProtocol::Tcp => TcpTimeout::from_number(state).map(TcpTimeout::name),
+            IpProtocol::Udp => UdpTimeout::from_number(state).map(UdpTimeout::name),
+            _ => None,
+        };
+        named.map_or_else(|| state.to_string(), str::to_string)
+    }
+
     /// For one layer-3 family only (`l3proto ip`).
-    pub fn family(mut self, nfproto: u8) -> Self {
-        self.family = Some(nfproto);
+    pub fn family(mut self, family: Family) -> Self {
+        self.family = Some(family);
         self
     }
 
@@ -339,25 +373,44 @@ impl CtTimeoutObject {
     /// would take the other, and expire every connection it is set on.
     pub(crate) fn check(&self) -> Result<()> {
         let last = match self.protocol {
-            6 => TcpTimeout::Unack as u16,
-            17 => UdpTimeout::Replied as u16,
+            IpProtocol::Tcp => TcpTimeout::Unack as u16,
+            IpProtocol::Udp => UdpTimeout::Replied as u16,
             _ => u16::MAX,
         };
         if let Some(state) = self.timeouts.keys().find(|s| !(1..=last).contains(*s)) {
             return Err(Error::invalid_message(format!(
                 "ct timeout: protocol {} has no state {state}",
-                self.protocol
+                self.protocol.number()
             )));
         }
         match self.timeouts.iter().find(|(_, secs)| **secs > Self::MAX_SECS) {
             Some((state, secs)) => Err(Error::invalid_message(format!(
                 "ct timeout: {secs} s for state {state} of protocol {} is above {} s, \
                  the longest the kernel's 32-bit jiffies hold at any HZ",
-                self.protocol,
+                self.protocol.number(),
                 Self::MAX_SECS
             ))),
             None => Ok(()),
         }
+    }
+}
+
+/// The JSON form names a TCP or UDP timeout's states (#1016):
+/// `{"protocol": "tcp", "family": null, "timeouts": {"established": 3600}}`.
+#[cfg(feature = "serde")]
+impl serde::Serialize for CtTimeoutObject {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let timeouts: BTreeMap<String, u32> = self
+            .timeouts
+            .iter()
+            .map(|(state, secs)| (self.state_name(*state), *secs))
+            .collect();
+        let mut out = serializer.serialize_struct("CtTimeoutObject", 3)?;
+        out.serialize_field("protocol", &self.protocol)?;
+        out.serialize_field("family", &self.family)?;
+        out.serialize_field("timeouts", &timeouts)?;
+        out.end()
     }
 }
 
@@ -399,6 +452,62 @@ pub enum UdpTimeout {
     Unreplied = 1,
     /// `CTA_TIMEOUT_UDP_REPLIED`: a flow with replies.
     Replied = 2,
+}
+
+impl TcpTimeout {
+    const ALL: [Self; 11] = [
+        Self::SynSent,
+        Self::SynRecv,
+        Self::Established,
+        Self::FinWait,
+        Self::CloseWait,
+        Self::LastAck,
+        Self::TimeWait,
+        Self::Close,
+        Self::SynSent2,
+        Self::Retrans,
+        Self::Unack,
+    ];
+
+    /// The state a [`CtTimeoutObject`]'s key `n` is, for TCP (#1016).
+    pub fn from_number(n: u16) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| *s as u16 == n)
+    }
+
+    /// Its name, as nft and the JSON form write it: `established`,
+    /// `syn_sent2`, ….
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SynSent => "syn_sent",
+            Self::SynRecv => "syn_recv",
+            Self::Established => "established",
+            Self::FinWait => "fin_wait",
+            Self::CloseWait => "close_wait",
+            Self::LastAck => "last_ack",
+            Self::TimeWait => "time_wait",
+            Self::Close => "close",
+            Self::SynSent2 => "syn_sent2",
+            Self::Retrans => "retrans",
+            Self::Unack => "unack",
+        }
+    }
+}
+
+impl UdpTimeout {
+    /// The state a [`CtTimeoutObject`]'s key `n` is, for UDP (#1016).
+    pub fn from_number(n: u16) -> Option<Self> {
+        [Self::Unreplied, Self::Replied]
+            .into_iter()
+            .find(|s| *s as u16 == n)
+    }
+
+    /// Its name, as the JSON form writes it: `unreplied` or `replied`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Unreplied => "unreplied",
+            Self::Replied => "replied",
+        }
+    }
 }
 
 /// A named connection limit (#1013), which a rule checks with
@@ -1007,14 +1116,14 @@ pub(crate) fn append_object_data(builder: &mut MessageBuilder, config: &ObjectCo
         ObjectConfig::Limit(limit) => super::expr::write_limit_attrs(builder, limit),
         ObjectConfig::CtHelper(h) => {
             builder.append_attr_str(NFTA_CT_HELPER_NAME, &h.helper);
-            let nfproto = h.family.unwrap_or_else(|| table_nfproto(family));
+            let nfproto = h.family.unwrap_or(family) as u8;
             builder.append_attr_u16_be(NFTA_CT_HELPER_L3PROTO, u16::from(nfproto));
-            builder.append_attr(NFTA_CT_HELPER_L4PROTO, &[h.protocol]);
+            builder.append_attr(NFTA_CT_HELPER_L4PROTO, &[h.protocol.number()]);
         }
         ObjectConfig::CtTimeout(t) => {
-            let nfproto = t.family.unwrap_or_else(|| table_nfproto(family));
+            let nfproto = t.family.unwrap_or(family) as u8;
             builder.append_attr_u16_be(NFTA_CT_TIMEOUT_L3PROTO, u16::from(nfproto));
-            builder.append_attr(NFTA_CT_TIMEOUT_L4PROTO, &[t.protocol]);
+            builder.append_attr(NFTA_CT_TIMEOUT_L4PROTO, &[t.protocol.number()]);
             let timeouts = builder.nest_start(NFTA_CT_TIMEOUT_DATA | 0x8000);
             for (&state, &secs) in &t.timeouts {
                 builder.append_attr_u32_be(state, secs);
@@ -1253,8 +1362,8 @@ fn parse_state(object_type: u32, data: &[u8], family: Family) -> Option<ObjectSt
     let u32_of = |id| attr(id).and_then(|v| get::u32_be(v).ok());
     // An `l3proto`: the table's own reads as none, as it is declared.
     let l3proto = |id| {
-        let l3 = u8::try_from(get::u16_be(attr(id)?).ok()?).ok()?;
-        Some((l3 != table_nfproto(family)).then_some(l3))
+        let l3 = Family::from_u8(u8::try_from(get::u16_be(attr(id)?).ok()?).ok()?)?;
+        Some((l3 != family).then_some(l3))
     };
     // A helper's is the families the kernel found it for, and `inet` in a
     // bridge or netdev table is what none declared reads as (#986).
@@ -1276,11 +1385,11 @@ fn parse_state(object_type: u32, data: &[u8], family: Family) -> Option<ObjectSt
         ObjectType::Limit => super::expr::parse_limit_attrs(data).map(ObjectState::Limit),
         ObjectType::CtHelper => Some(ObjectState::CtHelper(CtHelperObject {
             helper: get::string(attr(NFTA_CT_HELPER_NAME)?).ok()?.to_string(),
-            protocol: *attr(NFTA_CT_HELPER_L4PROTO)?.first()?,
+            protocol: IpProtocol::from(*attr(NFTA_CT_HELPER_L4PROTO)?.first()?),
             family: helper_l3proto(NFTA_CT_HELPER_L3PROTO)?,
         })),
         ObjectType::CtTimeout => Some(ObjectState::CtTimeout(CtTimeoutObject {
-            protocol: *attr(NFTA_CT_TIMEOUT_L4PROTO)?.first()?,
+            protocol: IpProtocol::from(*attr(NFTA_CT_TIMEOUT_L4PROTO)?.first()?),
             family: l3proto(NFTA_CT_TIMEOUT_L3PROTO)?,
             timeouts: AttrIter::new(attr(NFTA_CT_TIMEOUT_DATA)?)
                 .map(|(state, secs)| Some((state & 0x7FFF, get::u32_be(secs).ok()?)))
@@ -1306,10 +1415,7 @@ fn parse_state(object_type: u32, data: &[u8], family: Family) -> Option<ObjectSt
                 protocol: crate::netlink::netfilter::IpProtocol::from(
                     *attr(NFTA_CT_EXPECT_L4PROTO)?.first()?,
                 ),
-                family: match l3 {
-                    None => None,
-                    Some(l3) => Some(Family::from_u8(l3)?),
-                },
+                family: l3,
                 dport: get::u16_be(attr(NFTA_CT_EXPECT_DPORT)?).ok()?,
                 timeout: Duration::from_secs(u64::from(get::u32_ne(attr(NFTA_CT_EXPECT_TIMEOUT)?).ok()?)),
                 size: *attr(NFTA_CT_EXPECT_SIZE)?.first()?,
@@ -1577,7 +1683,7 @@ mod tests {
         for (family, helper, l3) in [
             (Family::Ip, CtHelperObject::new("ftp", 6), 2),
             (Family::Inet, CtHelperObject::new("tftp", 17), 1),
-            (Family::Inet, CtHelperObject::new("ftp", 6).family(10), 10),
+            (Family::Inet, CtHelperObject::new("ftp", 6).family(Family::Ip6), 10),
         ] {
             let config = ObjectConfig::CtHelper(helper);
             let data = data_in(&config, family);
@@ -1603,7 +1709,7 @@ mod tests {
                 CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]),
                 1,
             ),
-            (Family::Inet, CtTimeoutObject::udp([]).family(10), 10),
+            (Family::Inet, CtTimeoutObject::udp([]).family(Family::Ip6), 10),
         ] {
             let config = ObjectConfig::CtTimeout(timeout);
             let data = data_in(&config, family);
@@ -1666,10 +1772,10 @@ mod tests {
             other => panic!("{other:?}"),
         };
         for config in [
-            ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6).family(2)),
-            ObjectConfig::CtTimeout(CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(2)),
+            ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6).family(Family::Ip)),
+            ObjectConfig::CtTimeout(CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(Family::Ip)),
         ] {
-            for (family, echoed) in [(Family::Ip, None), (Family::Inet, Some(2))] {
+            for (family, echoed) in [(Family::Ip, None), (Family::Inet, Some(Family::Ip))] {
                 let echo = config.echoed(family);
                 assert_eq!(l3proto(&echo), echoed, "{config:?} in {family}");
                 let state = parse_state(config.object_type() as u32, &data_in(&config, family), family);
@@ -1679,14 +1785,60 @@ mod tests {
         // #986: in a bridge table a helper's `inet` is what none reads as:
         // the kernel dumps it for a helper sent with the table's family.
         // A timeout's is echoed as it was sent.
-        let helper = |l3: u8| ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6).family(l3));
-        let inet = Family::Inet as u8;
+        let helper = |l3: Family| ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6).family(l3));
+        let inet = Family::Inet;
         assert_eq!(l3proto(&helper(inet).echoed(Family::Bridge)), None);
-        assert_eq!(l3proto(&helper(2).echoed(Family::Bridge)), Some(2));
+        assert_eq!(l3proto(&helper(Family::Ip).echoed(Family::Bridge)), Some(Family::Ip));
         let dumped = parse_state(ObjectType::CtHelper as u32, &data_in(&helper(inet), Family::Bridge), Family::Bridge);
         assert_eq!(dumped.and_then(|s| s.config()), Some(ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6))));
         let timeout = ObjectConfig::CtTimeout(CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(inet));
         assert_eq!(l3proto(&timeout.echoed(Family::Bridge)), Some(inet));
+    }
+
+    /// #1016: a ct timeout's states are read back by name, and its JSON
+    /// names them; a protocol whose states nlink does not know keeps
+    /// numbers.
+    #[test]
+    fn a_ct_timeouts_states_are_named() {
+        for n in 1..=11 {
+            let state = TcpTimeout::from_number(n).expect("TCP has states 1 to 11");
+            assert_eq!(state as u16, n);
+        }
+        assert_eq!(TcpTimeout::from_number(0), None);
+        assert_eq!(TcpTimeout::from_number(12), None);
+        assert_eq!(UdpTimeout::from_number(2), Some(UdpTimeout::Replied));
+        assert_eq!(UdpTimeout::from_number(3), None);
+        assert_eq!(TcpTimeout::SynSent2.name(), "syn_sent2");
+
+        let tcp = CtTimeoutObject::tcp([(TcpTimeout::Established, 3600)]);
+        assert_eq!(tcp.tcp_timeout(TcpTimeout::Established), Some(3600));
+        assert_eq!(tcp.tcp_timeout(TcpTimeout::TimeWait), None);
+        assert_eq!(tcp.udp_timeout(UdpTimeout::Unreplied), None, "a TCP timeout has no UDP state");
+        // Read back from the kernel: the keys are the attributes' numbers.
+        let data = data_in(&ObjectConfig::CtTimeout(tcp.clone()), Family::Inet);
+        let read = parse_state(ObjectType::CtTimeout as u32, &data, Family::Inet).unwrap();
+        let Some(ObjectConfig::CtTimeout(read)) = read.config() else { panic!() };
+        assert_eq!(read.protocol, IpProtocol::Tcp);
+        assert_eq!(read.tcp_timeout(TcpTimeout::Established), Some(3600));
+
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_value(&tcp).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({"protocol": "tcp", "family": null, "timeouts": {"established": 3600}})
+            );
+            let udp = CtTimeoutObject::udp([(UdpTimeout::Replied, 120)]).family(Family::Ip6);
+            assert_eq!(
+                serde_json::to_value(&udp).unwrap(),
+                serde_json::json!({"protocol": "udp", "family": "ip6", "timeouts": {"replied": 120}})
+            );
+            let gre = CtTimeoutObject::new(47, [(1, 30)]);
+            assert_eq!(
+                serde_json::to_value(&gre).unwrap()["timeouts"],
+                serde_json::json!({"1": 30})
+            );
+        }
     }
 
     /// #986: a helper declared without a family is met by whatever
@@ -1696,12 +1848,12 @@ mod tests {
     fn a_ct_helper_is_compared_by_family_only_when_one_is_declared() {
         let pptp = || CtHelperObject::new("pptp", 6);
         // An IPv4-only helper in an inet table dumps `l3proto ip`.
-        let read_back = ObjectConfig::CtHelper(pptp().family(2));
+        let read_back = ObjectConfig::CtHelper(pptp().family(Family::Ip));
         assert!(ObjectConfig::CtHelper(pptp()).is_met_by(&read_back));
-        assert!(ObjectConfig::CtHelper(pptp().family(2)).is_met_by(&read_back));
-        assert!(!ObjectConfig::CtHelper(pptp().family(10)).is_met_by(&read_back));
+        assert!(ObjectConfig::CtHelper(pptp().family(Family::Ip)).is_met_by(&read_back));
+        assert!(!ObjectConfig::CtHelper(pptp().family(Family::Ip6)).is_met_by(&read_back));
         // A declared family is not met by a helper for both.
-        assert!(!ObjectConfig::CtHelper(pptp().family(2)).is_met_by(&ObjectConfig::CtHelper(pptp())));
+        assert!(!ObjectConfig::CtHelper(pptp().family(Family::Ip)).is_met_by(&ObjectConfig::CtHelper(pptp())));
         // Another helper or protocol is another helper.
         assert!(!ObjectConfig::CtHelper(CtHelperObject::new("irc", 6)).is_met_by(&read_back));
         assert!(!ObjectConfig::CtHelper(CtHelperObject::new("pptp", 17)).is_met_by(&read_back));
@@ -1784,7 +1936,7 @@ mod tests {
         let changed =
             CtTimeoutObject::udp([(UdpTimeout::Unreplied, 30), (UdpTimeout::Replied, 120)]);
         assert!(!declared.is_met_by(&changed));
-        assert!(!declared.clone().family(2).is_met_by(&read_back));
+        assert!(!declared.clone().family(Family::Ip).is_met_by(&read_back));
         let tcp = CtTimeoutObject::new(6, [(1, 60), (2, 120)]);
         assert!(!declared.is_met_by(&tcp));
     }

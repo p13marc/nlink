@@ -6,6 +6,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use super::expr::{Expr, SocketKey};
 use super::spec::{Field, Item, Match, Reject, RuleSpec, Stmt, Value};
 use crate::netlink::error::{Error, Result};
+pub use crate::netlink::netfilter::IpProtocol;
 use crate::netlink::tc_handle::TcHandle;
 
 /// nftables address family.
@@ -2558,7 +2559,7 @@ pub struct Table {
     /// Address family.
     pub family: Family,
     /// Flags.
-    pub flags: u32,
+    pub flags: TableFlags,
     /// Number of chains using this table.
     pub use_count: u32,
     /// Kernel handle.
@@ -3614,8 +3615,8 @@ impl Rule {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn match_l4proto(self, proto: u8) -> Self {
-        self.then(Match::eq(Field::L4Proto, proto))
+    pub fn match_l4proto(self, proto: impl Into<IpProtocol>) -> Self {
+        self.then(Match::eq(Field::L4Proto, proto.into().number()))
     }
 
     /// Match `field` within `first..=last`, both included, as `nft`'s
@@ -3829,8 +3830,8 @@ impl Rule {
     }
 
     /// Match a layer-4 protocol other than `proto`: `meta l4proto != <proto>`.
-    pub fn match_l4proto_not(self, proto: u8) -> Self {
-        self.then(Match::ne(Field::L4Proto, proto))
+    pub fn match_l4proto_not(self, proto: impl Into<IpProtocol>) -> Self {
+        self.then(Match::ne(Field::L4Proto, proto.into().number()))
     }
 
     /// Match TCP source port.
@@ -4092,21 +4093,14 @@ impl Rule {
     }
 
     /// Reject the packet with an explicit reject type and ICMP code.
-    ///
-    /// `reject_type` is one of [`NFT_REJECT_ICMP_UNREACH`],
-    /// [`NFT_REJECT_TCP_RST`] or [`NFT_REJECT_ICMPX_UNREACH`]. `icmp_code` is
-    /// ignored for a TCP reset.
-    ///
-    /// [`NFT_REJECT_ICMP_UNREACH`]: super::NFT_REJECT_ICMP_UNREACH
-    /// [`NFT_REJECT_TCP_RST`]: super::NFT_REJECT_TCP_RST
-    /// [`NFT_REJECT_ICMPX_UNREACH`]: super::NFT_REJECT_ICMPX_UNREACH
+    /// `icmp_code` is ignored for a TCP reset.
     ///
     /// A TCP reset gets a `meta l4proto tcp` guard unless the rule already
-    /// has one (#480). `NFT_REJECT_ICMP_UNREACH` gets no guard here: in an
+    /// has one (#480). [`RejectType::IcmpUnreach`] gets no guard here: in an
     /// `inet` chain it sends the code to IPv4 and IPv6 packets alike, so
     /// prefer [`reject_icmp`](Self::reject_icmp) /
     /// [`reject_icmpv6`](Self::reject_icmpv6) there.
-    pub fn reject_with(self, reject_type: u32, icmp_code: u8) -> Self {
+    pub fn reject_with(self, reject_type: RejectType, icmp_code: u8) -> Self {
         self.then(Stmt::Reject(Reject::With {
             reject_type,
             code: icmp_code,
@@ -4521,6 +4515,139 @@ impl SetPolicy {
             1 => Some(Self::Memory),
             _ => None,
         }
+    }
+}
+
+/// What a `reject` answers with: `NFTA_REJECT_TYPE`, the `NFT_REJECT_*`
+/// numbers (#1016). The kernel refuses any other (`EINVAL`).
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+#[non_exhaustive]
+pub enum RejectType {
+    /// `NFT_REJECT_ICMP_UNREACH`: an ICMP destination unreachable to an
+    /// IPv4 packet, an ICMPv6 one to an IPv6 packet, with the rule's code.
+    IcmpUnreach = 0,
+    /// `NFT_REJECT_TCP_RST`: a TCP reset.
+    TcpRst = 1,
+    /// `NFT_REJECT_ICMPX_UNREACH`: the unreachable of the packet's family,
+    /// with an [`IcmpxCode`].
+    IcmpxUnreach = 2,
+}
+
+impl RejectType {
+    /// The type the kernel numbers `n`, if it has one.
+    pub fn from_u32(n: u32) -> Option<Self> {
+        match n {
+            0 => Some(Self::IcmpUnreach),
+            1 => Some(Self::TcpRst),
+            2 => Some(Self::IcmpxUnreach),
+            _ => None,
+        }
+    }
+
+    /// Its number, `NFT_REJECT_*`.
+    pub fn number(self) -> u32 {
+        self as u32
+    }
+}
+
+impl From<RejectType> for u32 {
+    fn from(reject: RejectType) -> Self {
+        reject.number()
+    }
+}
+
+impl TryFrom<u32> for RejectType {
+    type Error = crate::netlink::Error;
+    fn try_from(n: u32) -> Result<Self> {
+        Self::from_u32(n).ok_or_else(|| {
+            crate::netlink::Error::invalid_message(format!("reject: no reject type {n}"))
+        })
+    }
+}
+
+/// Table flags: `NFTA_TABLE_FLAGS`, the `NFT_TABLE_F_*` bits (#1016), in
+/// the shape of [`SetFlags`]. Combine with `|`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TableFlags(pub u32);
+
+impl TableFlags {
+    /// `NFT_TABLE_F_DORMANT`: the table's base chains are not hooked.
+    pub const DORMANT: Self = Self(super::NFT_TABLE_F_DORMANT);
+    /// `NFT_TABLE_F_OWNER`: the table goes with the socket that made it.
+    pub const OWNER: Self = Self(super::NFT_TABLE_F_OWNER);
+    /// `NFT_TABLE_F_PERSIST`: an owned table outlives its owner (6.9+).
+    pub const PERSIST: Self = Self(super::NFT_TABLE_F_PERSIST);
+
+    /// No flags.
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// The bits.
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether no bit is set.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every bit of `other` is set.
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl std::ops::BitOr for TableFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitAnd for TableFlags {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl std::ops::BitXor for TableFlags {
+    type Output = Self;
+    fn bitxor(self, rhs: Self) -> Self {
+        Self(self.0 ^ rhs.0)
+    }
+}
+
+impl std::ops::Not for TableFlags {
+    type Output = Self;
+    fn not(self) -> Self {
+        Self(!self.0)
+    }
+}
+
+impl fmt::LowerHex for TableFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
+impl From<u32> for TableFlags {
+    fn from(bits: u32) -> Self {
+        Self(bits)
+    }
+}
+
+impl From<TableFlags> for u32 {
+    fn from(flags: TableFlags) -> Self {
+        flags.0
     }
 }
 
@@ -5384,8 +5511,12 @@ pub struct SetInfo {
     pub family: Family,
     /// Flags.
     pub flags: SetFlags,
-    /// Key type ID.
-    pub key_type: u32,
+    /// Its key type (#1016): a type nlink has no name for, or a
+    /// concatenation whose lengths do not add up, is
+    /// [`SetKeyType::Other`] with the kernel's numbers.
+    pub key_type: SetKeyType,
+    /// `NFTA_SET_KEY_TYPE`, as the kernel stores it.
+    pub(crate) key_type_id: u32,
     /// Key length.
     pub key_len: u32,
     /// Kernel handle.
@@ -5399,13 +5530,18 @@ pub struct SetInfo {
     pub timeout: Option<std::time::Duration>,
     /// Garbage-collection interval (`NFTA_SET_GC_INTERVAL`), if set.
     pub gc_interval: Option<std::time::Duration>,
-    /// A map's data type (`NFTA_SET_DATA_TYPE`): `NFT_DATA_VERDICT` for a
-    /// verdict map, else an nft datatype id.
-    pub data_type: Option<u32>,
+    /// What a map maps to (#1016): a verdict, a value of a type, or an
+    /// object of a type. `None` for a plain set, and for an object map of
+    /// a type nlink has no name for, which [`NftSet`] lists as unread.
+    ///
+    /// [`NftSet`]: super::config::NftSet
+    pub data_type: Option<SetDataType>,
+    /// `NFTA_SET_DATA_TYPE`, as the kernel stores it.
+    pub(crate) data_type_id: Option<u32>,
     /// A map's data length in bytes (`NFTA_SET_DATA_LEN`).
     pub data_len: Option<u32>,
-    /// An object map's object type (`NFTA_SET_OBJ_TYPE`, `NFT_OBJECT_*`).
-    pub object_type: Option<u32>,
+    /// `NFTA_SET_OBJ_TYPE`, as the kernel stores it.
+    pub(crate) object_type_id: Option<u32>,
     /// Its comment (#528).
     pub comment: Option<String>,
     /// Created by nlink's declarative apply: it carries nlink's
@@ -6091,6 +6227,34 @@ mod tests {
 /// read-modify-write, and the payload write with its checksums.
 #[cfg(test)]
 mod header_write_tests {
+
+    /// #1016: a reject type and a table's flags are typed, and convert
+    /// from and to the kernel's numbers.
+    #[test]
+    fn reject_types_and_table_flags_convert() {
+        for (n, reject) in [
+            (super::super::NFT_REJECT_ICMP_UNREACH, RejectType::IcmpUnreach),
+            (super::super::NFT_REJECT_TCP_RST, RejectType::TcpRst),
+            (super::super::NFT_REJECT_ICMPX_UNREACH, RejectType::IcmpxUnreach),
+        ] {
+            assert_eq!(RejectType::from_u32(n), Some(reject));
+            assert_eq!(u32::from(reject), n);
+            assert_eq!(RejectType::try_from(n).ok(), Some(reject));
+        }
+        assert!(RejectType::try_from(3).is_err());
+        let flags = TableFlags::DORMANT | TableFlags::PERSIST;
+        assert_eq!(flags.bits(), super::super::NFT_TABLE_F_DORMANT | super::super::NFT_TABLE_F_PERSIST);
+        assert!(flags.contains(TableFlags::PERSIST) && !flags.contains(TableFlags::OWNER));
+        assert_eq!(flags & !TableFlags::DORMANT, TableFlags::PERSIST);
+        assert_eq!(TableFlags::from(4), TableFlags::PERSIST);
+        assert!(TableFlags::default().is_empty());
+        assert_eq!(format!("{:#x}", TableFlags::OWNER), "0x2");
+        // `match_l4proto` takes a protocol, or its number.
+        assert_eq!(
+            Rule::new("t", "c").match_l4proto(IpProtocol::Udp).exprs(),
+            Rule::new("t", "c").match_l4proto(17).exprs()
+        );
+    }
     use super::*;
     use crate::netlink::nftables::{RuleExpr, expr::Expr};
 

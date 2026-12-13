@@ -23,9 +23,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use super::{
     ByteorderOp, CmpOp, CtDirection, CtKey, DynsetOp, ExthdrOp, Family, FibFlags, FibResult,
     HashKind, LimitExpr, LimitKind, LimitUnit, LogExpr, LogFlags, LogLevel, MetaKey,
-    NFT_REJECT_ICMP_UNREACH, NFT_REJECT_ICMPX_PORT_UNREACH, NFT_REJECT_ICMPX_UNREACH,
-    NFT_REJECT_TCP_RST, NatFlags, NatType, NumgenKind, ObjectType, ObjrefExpr, OsfTtl, PayloadBase,
-    QueueExpr, QueueFlags, RangeOp, Register, RtKey, RuleExpr, SocketKey, SynproxyExpr, Verdict,
+    NFT_REJECT_ICMPX_PORT_UNREACH, NatFlags, NatType, NumgenKind, ObjectType, ObjrefExpr, OsfTtl,
+    PayloadBase, QueueExpr, QueueFlags, RangeOp, Register, RejectType, RtKey, RuleExpr, SocketKey,
+    SynproxyExpr, Verdict,
 };
 
 /// The rule body `exprs` as `nft list` prints it in a `family` table, or
@@ -1896,26 +1896,26 @@ impl Lifter {
 
     /// `reject`, as nft's `stmt_reject_postprocess` and `reject_stmt_print`
     /// have it.
-    fn reject(&mut self, reject_type: u32, code: u8) -> Option<String> {
+    fn reject(&mut self, reject_type: RejectType, code: u8) -> Option<String> {
         let net = match self.family {
             Family::Ip => Some(Net::V4),
             Family::Ip6 => Some(Net::V6),
             _ => self.net,
         };
         if self.multi_family() {
-            if reject_type != NFT_REJECT_ICMPX_UNREACH {
+            if reject_type != RejectType::IcmpxUnreach {
                 self.kill(BASE_NET);
             }
-        } else if reject_type == NFT_REJECT_TCP_RST {
+        } else if reject_type == RejectType::TcpRst {
             self.kill(BASE_TRANSPORT);
         }
         // A table of several protocols always says which ICMP.
         let verbose = self.multi_family();
         let code_byte = [code];
         Some(match reject_type {
-            NFT_REJECT_TCP_RST => "reject with tcp reset".into(),
-            NFT_REJECT_ICMPX_UNREACH if code == NFT_REJECT_ICMPX_PORT_UNREACH => "reject".into(),
-            NFT_REJECT_ICMPX_UNREACH => {
+            RejectType::TcpRst => "reject with tcp reset".into(),
+            RejectType::IcmpxUnreach if code == NFT_REJECT_ICMPX_PORT_UNREACH => "reject".into(),
+            RejectType::IcmpxUnreach => {
                 let name = match code {
                     0 => "no-route".to_string(),
                     1 => "port-unreachable".into(),
@@ -1925,7 +1925,7 @@ impl Lifter {
                 };
                 format!("reject with icmpx {name}")
             }
-            NFT_REJECT_ICMP_UNREACH => match net {
+            RejectType::IcmpUnreach => match net {
                 Some(Net::V4) if !verbose && code == 3 => "reject".into(),
                 Some(Net::V4) => {
                     format!(
@@ -1942,7 +1942,6 @@ impl Lifter {
                 }
                 None => "reject".into(),
             },
-            _ => return None,
         })
     }
 
@@ -2015,16 +2014,16 @@ impl Lifter {
 
     fn tproxy(
         &mut self,
-        family: u8,
+        family: Option<Family>,
         sreg_addr: Option<Register>,
         sreg_port: Option<Register>,
     ) -> Option<String> {
         let mut text = "tproxy".to_string();
         if self.family == Family::Inet {
             match family {
-                0 => {}
-                2 => text.push_str(" ip"),
-                10 => text.push_str(" ip6"),
+                None => {}
+                Some(Family::Ip) => text.push_str(" ip"),
+                Some(Family::Ip6) => text.push_str(" ip6"),
                 _ => return None,
             }
         }

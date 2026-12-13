@@ -325,7 +325,6 @@ crates/nlink/src/netlink/nexthop.rs::replace_nexthop
 crates/nlink/src/netlink/nexthop.rs::replace_nexthop_group
 crates/nlink/src/netlink/nflog.rs::unbind_group
 crates/nlink/src/netlink/nftables/connection.rs::add_table_with_comment
-crates/nlink/src/netlink/nftables/connection.rs::add_table_with_flags
 crates/nlink/src/netlink/nftables/connection.rs::del_chain
 crates/nlink/src/netlink/nftables/connection.rs::del_chain_if_exists
 crates/nlink/src/netlink/nftables/connection.rs::del_set_if_exists

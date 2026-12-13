@@ -43,11 +43,9 @@ use super::types::{
     ByteorderOp, CmpOp, CtDirection, CtKey, CtState, CtStatus, ExthdrOp, Family, FibFlags,
     FibResult, Generated, HeaderWrite, IcmpxCode, MetaKey, NFPROTO_IPV4, NFPROTO_IPV6, NatAddr,
     NatExpr, NatRegs, NatStatement, NatType, PacketField, PayloadBase, PayloadCsum, PktType,
-    RangeOp, RangeValue, Register, RtKey, TCPOPT_MAXSEG, Verdict, ct_label_mask, prefix_to_mask,
+    RangeOp, RangeValue, Register, RejectType, RtKey, TCPOPT_MAXSEG, Verdict, ct_label_mask, prefix_to_mask,
 };
-use super::{
-    NFT_OSF_MAXGENRELEN, NFT_REJECT_ICMP_UNREACH, NFT_REJECT_ICMPX_UNREACH, NFT_REJECT_TCP_RST,
-};
+use super::NFT_OSF_MAXGENRELEN;
 use crate::netlink::error::{Error, Result};
 use crate::netlink::tc_handle::TcHandle;
 use crate::netlink::types::route::RouteType;
@@ -1070,8 +1068,8 @@ pub enum Reject {
     Icmpx(IcmpxCode),
     /// Any reject type and code, without a guard but a TCP reset's.
     With {
-        /// `NFT_REJECT_*`.
-        reject_type: u32,
+        /// What it answers with.
+        reject_type: RejectType,
         /// The ICMP code.
         code: u8,
     },
@@ -1955,11 +1953,11 @@ impl Lowering {
         port: Option<u16>,
     ) -> std::result::Result<(), String> {
         let nfproto = match (family, addr) {
-            (Family::Ip, None | Some(IpAddr::V4(_))) => NFPROTO_IPV4,
-            (Family::Ip6, None | Some(IpAddr::V6(_))) => NFPROTO_IPV6,
-            (Family::Inet, None) => 0,
-            (Family::Inet, Some(IpAddr::V4(_))) => NFPROTO_IPV4,
-            (Family::Inet, Some(IpAddr::V6(_))) => NFPROTO_IPV6,
+            (Family::Ip, None | Some(IpAddr::V4(_))) => Some(Family::Ip),
+            (Family::Ip6, None | Some(IpAddr::V6(_))) => Some(Family::Ip6),
+            (Family::Inet, None) => None,
+            (Family::Inet, Some(IpAddr::V4(_))) => Some(Family::Ip),
+            (Family::Inet, Some(IpAddr::V6(_))) => Some(Family::Ip6),
             (family, addr) => {
                 return Err(format!(
                     "tproxy: {addr:?} in a {family:?} table (an address of the table's family, \
@@ -2119,23 +2117,23 @@ impl Lowering {
 
     fn reject(&mut self, reject: Reject) {
         match reject {
-            Reject::TcpReset => self.reject_with(NFT_REJECT_TCP_RST, 0),
+            Reject::TcpReset => self.reject_with(RejectType::TcpRst, 0),
             Reject::Icmp(code) => {
                 self.meta_eq(MetaKey::NfProto, NFPROTO_IPV4);
-                self.reject_with(NFT_REJECT_ICMP_UNREACH, code);
+                self.reject_with(RejectType::IcmpUnreach, code);
             }
             Reject::Icmpv6(code) => {
                 self.meta_eq(MetaKey::NfProto, NFPROTO_IPV6);
-                self.reject_with(NFT_REJECT_ICMP_UNREACH, code);
+                self.reject_with(RejectType::IcmpUnreach, code);
             }
-            Reject::Icmpx(code) => self.reject_with(NFT_REJECT_ICMPX_UNREACH, code as u8),
+            Reject::Icmpx(code) => self.reject_with(RejectType::IcmpxUnreach, code as u8),
             Reject::With { reject_type, code } => self.reject_with(reject_type, code),
         }
     }
 
     /// A TCP reset gets a `meta l4proto tcp` guard unless the rule already
     /// has one (#480).
-    fn reject_with(&mut self, reject_type: u32, icmp_code: u8) {
+    fn reject_with(&mut self, reject_type: RejectType, icmp_code: u8) {
         let tcp_guarded = self.out.windows(2).any(|w| {
             matches!(
                 w,
@@ -2152,7 +2150,7 @@ impl Lowering {
                 ] if data.as_slice() == [IPPROTO_TCP]
             )
         });
-        if reject_type == NFT_REJECT_TCP_RST && !tcp_guarded {
+        if reject_type == RejectType::TcpRst && !tcp_guarded {
             self.meta_eq(MetaKey::L4Proto, IPPROTO_TCP);
         }
         self.out.push(Expr::Reject {
