@@ -48,7 +48,8 @@
 //! - Addresses: IPv4 and IPv6
 //! - Routes: IPv4 and IPv6, unicast (with a gateway, a device, or both),
 //!   blackhole, unreachable and prohibit, in any table; not multipath
-//! - Qdiscs: netem, htb, fq_codel, tbf, sfq, prio, ingress, clsact
+//! - Qdiscs: netem, htb, fq_codel, tbf, sfq, prio, hfsc, drr, qfq, codel, fq,
+//!   fq_pie, cake, ingress, clsact
 
 mod apply;
 mod diff;

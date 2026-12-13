@@ -171,8 +171,11 @@ impl RateLimit {
 /// ```
 #[derive(Debug, Clone)]
 pub struct RateLimiter {
-    /// Target interface name.
+    /// Target interface name; for a limiter made by index, a placeholder
+    /// no interface can be called until `named` resolves it.
     dev: String,
+    /// The target's ifindex, for a limiter made by index.
+    ifindex: Option<u32>,
     /// Egress (upload) rate limit.
     egress: Option<RateLimit>,
     /// Ingress (download) rate limit.
@@ -185,9 +188,44 @@ impl RateLimiter {
     pub fn new(dev: &str) -> Self {
         Self {
             dev: dev.to_string(),
+            ifindex: None,
             egress: None,
             ingress: None,
         }
+    }
+
+    /// Create a rate limiter for an interface by its index (#1002).
+    ///
+    /// For a caller that holds an ifindex in the connection's namespace,
+    /// as [`PerPeerImpairer::new_by_index`](super::impair::PerPeerImpairer::new_by_index)
+    /// is. `apply`, `reconcile*` and `remove*` ask the connection for the
+    /// name of that index, once, and then do what a limiter made with
+    /// that name does: the IFB is named and tagged after the device, so
+    /// what one made by index applied, one made by name removes.
+    ///
+    /// [`declare`](Self::declare) and [`to_config`](Self::to_config) have
+    /// no connection to ask. On a limiter made by index they declare for
+    /// a device called `ifindex:<n>`, which no interface can be called,
+    /// so applying that declaration fails; use [`new`](Self::new) for a
+    /// declaration.
+    pub fn new_by_index(ifindex: u32) -> Self {
+        Self {
+            dev: placeholder_name(ifindex),
+            ifindex: Some(ifindex),
+            egress: None,
+            ingress: None,
+        }
+    }
+
+    /// This limiter under its device's name. One made by index asks `conn`
+    /// what its namespace calls that index, once per call; the rest goes by
+    /// that name, its IFB's name and tag included.
+    async fn named(&self, conn: &Connection<Route>) -> Result<std::borrow::Cow<'_, Self>> {
+        let Some(ifindex) = self.ifindex else {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        };
+        let dev = device_name(conn, ifindex).await?;
+        Ok(std::borrow::Cow::Owned(Self { dev, ifindex: None, ..self.clone() }))
     }
 
     /// Set the egress (upload) rate limit.
@@ -260,6 +298,13 @@ impl RateLimiter {
     /// # Ok::<(), nlink::Error>(())
     /// ```
     pub fn declare(&self, mut config: NetworkConfig) -> NetworkConfig {
+        if let Some(ifindex) = self.ifindex {
+            // No connection to ask for the name, and no error to return.
+            tracing::warn!(
+                ifindex,
+                "RateLimiter: a limiter made by index declares for a device that cannot exist; use `new` for a declaration"
+            );
+        }
         if let Some(egress) = &self.egress {
             config = declare_limit(config, &self.dev, egress);
         }
@@ -289,6 +334,10 @@ impl RateLimiter {
     /// (see [`remove`](Self::remove) for what makes it this limiter's).
     #[tracing::instrument(level = "info", skip_all, fields(dev = %self.dev, egress = self.egress.is_some(), ingress = self.ingress.is_some()))]
     pub async fn apply(&self, conn: &Connection<Route>) -> Result<()> {
+        self.named(conn).await?.apply_named(conn).await
+    }
+
+    async fn apply_named(&self, conn: &Connection<Route>) -> Result<()> {
         let ifindex = self.ifindex(conn).await?;
         if let Some(egress) = &self.egress {
             build_htb(conn, ifindex, egress)
@@ -350,6 +399,10 @@ impl RateLimiter {
         conn: &Connection<Route>,
         opts: ReconcileOptions,
     ) -> Result<ReconcileReport> {
+        self.named(conn).await?.reconcile_named(conn, opts).await
+    }
+
+    async fn reconcile_named(&self, conn: &Connection<Route>, opts: ReconcileOptions) -> Result<ReconcileReport> {
         let ifindex = self.ifindex(conn).await?;
         // Each attempt reads the trees again (#532).
         let (mut report, attempts) = opts
@@ -640,6 +693,10 @@ impl RateLimiter {
     /// [`remove_ingress`]: Self::remove_ingress
     #[tracing::instrument(level = "info", skip_all, fields(dev = %self.dev))]
     pub async fn remove(&self, conn: &Connection<Route>) -> Result<()> {
+        self.named(conn).await?.remove_named(conn).await
+    }
+
+    async fn remove_named(&self, conn: &Connection<Route>) -> Result<()> {
         self.remove_egress(conn).await?;
         self.remove_ingress(conn).await
     }
@@ -648,6 +705,10 @@ impl RateLimiter {
     /// limiter's. See [`remove`](Self::remove).
     #[tracing::instrument(level = "info", skip_all, fields(dev = %self.dev))]
     pub async fn remove_egress(&self, conn: &Connection<Route>) -> Result<()> {
+        self.named(conn).await?.remove_egress_named(conn).await
+    }
+
+    async fn remove_egress_named(&self, conn: &Connection<Route>) -> Result<()> {
         let Some(link) = conn.get_link_by_name(&self.dev).await? else {
             return Ok(());
         };
@@ -665,6 +726,10 @@ impl RateLimiter {
     /// [`remove`](Self::remove).
     #[tracing::instrument(level = "info", skip_all, fields(dev = %self.dev))]
     pub async fn remove_ingress(&self, conn: &Connection<Route>) -> Result<()> {
+        self.named(conn).await?.remove_ingress_named(conn).await
+    }
+
+    async fn remove_ingress_named(&self, conn: &Connection<Route>) -> Result<()> {
         // A device of the name that is not this limiter's is left alone.
         let ifb = match self.find_ifb(conn).await? {
             Ifb::Ours(link) => Some(*link),
@@ -1179,14 +1244,31 @@ fn mirred_targets(filter: &TcMessage) -> Vec<(i32, u32)> {
 /// ```
 #[derive(Debug, Clone)]
 pub struct PerHostLimiter {
-    /// Target interface name.
+    /// Target interface name; for a limiter made by index, a placeholder
+    /// until `named` resolves it.
     dev: String,
+    /// The target's ifindex, for a limiter made by index.
+    ifindex: Option<u32>,
     /// Default rate.
     default_rate: crate::util::Rate,
     /// Per-host rules.
     rules: Vec<HostRule>,
     /// Latency target for AQM.
     latency: Option<Duration>,
+}
+
+/// What a limiter made by index is called until a connection names it. No
+/// interface can be: the kernel refuses a `:` in a name.
+fn placeholder_name(ifindex: u32) -> String {
+    format!("ifindex:{ifindex}")
+}
+
+/// The name `conn`'s namespace gives `ifindex`.
+async fn device_name(conn: &Connection<Route>, ifindex: u32) -> Result<String> {
+    conn.get_link_by_index(ifindex)
+        .await?
+        .and_then(|link| link.name().map(str::to_string))
+        .ok_or_else(|| Error::invalid_message(format!("interface not found: ifindex {ifindex}")))
 }
 
 /// A rate limiting rule for a specific host or match condition.
@@ -1226,10 +1308,59 @@ impl PerHostLimiter {
     pub fn new(dev: &str, default_rate: crate::util::Rate) -> Self {
         Self {
             dev: dev.to_string(),
+            ifindex: None,
             default_rate,
             rules: Vec::new(),
             latency: None,
         }
+    }
+
+    /// Create a per-host rate limiter for an interface by its index
+    /// (#1002), as [`RateLimiter::new_by_index`] does: `apply`,
+    /// `reconcile*` and `remove` ask the connection for the index's name
+    /// once. [`declare`](Self::declare) and [`to_config`](Self::to_config)
+    /// are errors, as they are for a `PerPeerImpairer` made by index: a
+    /// declaration names its device.
+    pub fn new_by_index(ifindex: u32, default_rate: crate::util::Rate) -> Self {
+        Self {
+            dev: placeholder_name(ifindex),
+            ifindex: Some(ifindex),
+            default_rate,
+            rules: Vec::new(),
+            latency: None,
+        }
+    }
+
+    /// This limiter under its device's name. One made by index asks `conn`
+    /// what its namespace calls that index, once per call; the rest goes by
+    /// that name, as a limiter made with it does.
+    async fn named(&self, conn: &Connection<Route>) -> Result<std::borrow::Cow<'_, Self>> {
+        let Some(ifindex) = self.ifindex else {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        };
+        let dev = device_name(conn, ifindex).await?;
+        Ok(std::borrow::Cow::Owned(Self { dev, ifindex: None, ..self.clone() }))
+    }
+
+    /// Add a rate limit for any match (#1002): what each `limit_*` method
+    /// builds, and the way to give a subnet, a port or a source a ceiling.
+    ///
+    /// ```
+    /// use nlink::Rate;
+    /// use nlink::netlink::ratelimit::{HostMatch, PerHostLimiter};
+    ///
+    /// let limiter = PerHostLimiter::new("eth0", Rate::mbit(10))
+    ///     .limit(HostMatch::Subnet("10.0.0.0".parse().unwrap(), 24), Rate::mbit(50), Some(Rate::mbit(80)))
+    ///     .limit(HostMatch::Port(443), Rate::mbit(20), None);
+    /// # let _ = limiter;
+    /// ```
+    ///
+    /// A match the kernel could not take, a prefix longer than its
+    /// address or a port range that ends before it starts, is an error
+    /// when the limiter is applied, reconciled or declared.
+    pub fn limit(mut self, host: HostMatch, rate: crate::util::Rate, ceil: Option<crate::util::Rate>) -> Self {
+        self.rules.push(HostRule { match_: host, rate, ceil });
+        self
     }
 
     /// Add a rate limit for a specific IP address.
@@ -1336,6 +1467,11 @@ impl PerHostLimiter {
     /// diffs empty against the other. An error for the rules `apply`
     /// refuses.
     pub fn declare(&self, config: NetworkConfig) -> Result<NetworkConfig> {
+        if self.ifindex.is_some() {
+            return Err(Error::invalid_message(
+                "PerHostLimiter: a declaration names its device; this one has an ifindex",
+            ));
+        }
         self.check_rules()?;
         let mut filters = Vec::new();
         for (i, rule) in self.rules.iter().enumerate() {
@@ -1391,6 +1527,10 @@ impl PerHostLimiter {
     }
 
     pub async fn apply(&self, conn: &Connection<Route>) -> Result<()> {
+        self.named(conn).await?.apply_named(conn).await
+    }
+
+    async fn apply_named(&self, conn: &Connection<Route>) -> Result<()> {
         // An unusable rule fails before the live tree is torn down.
         self.check_rules()?;
 
@@ -1473,6 +1613,10 @@ impl PerHostLimiter {
     /// gone" is returned now.
     #[tracing::instrument(level = "info", skip_all, fields(dev = %self.dev))]
     pub async fn remove(&self, conn: &Connection<Route>) -> Result<()> {
+        self.named(conn).await?.remove_named(conn).await
+    }
+
+    async fn remove_named(&self, conn: &Connection<Route>) -> Result<()> {
         let Some(link) = conn.get_link_by_name(&self.dev).await? else {
             return Ok(());
         };
@@ -1526,6 +1670,10 @@ impl PerHostLimiter {
         conn: &Connection<Route>,
         opts: ReconcileOptions,
     ) -> Result<ReconcileReport> {
+        self.named(conn).await?.reconcile_named(conn, opts).await
+    }
+
+    async fn reconcile_named(&self, conn: &Connection<Route>, opts: ReconcileOptions) -> Result<ReconcileReport> {
         self.check_rules()?;
         // Resolve interface for typed-by-index calls.
         let link = conn
@@ -2164,6 +2312,23 @@ fn rule_filters(
     // on the interface (#288). The address setters imply it; the
     // L4 ones do not.
 
+    // A match built by hand (`PerHostLimiter::limit`) is checked as
+    // `limit_subnet` checks what it parses.
+    match &rule.match_ {
+        HostMatch::Subnet(ip, prefix) | HostMatch::SrcSubnet(ip, prefix)
+            if *prefix > if ip.is_ipv4() { 32 } else { 128 } =>
+        {
+            return Err(Error::invalid_message(format!(
+                "PerHostLimiter: rule {index}: prefix length {prefix} is longer than {ip}'s address"
+            )));
+        }
+        HostMatch::PortRange(start, end) if start > end => {
+            return Err(Error::invalid_message(format!(
+                "PerHostLimiter: rule {index}: port range {start}-{end} ends before it starts"
+            )));
+        }
+        _ => {}
+    }
     if index >= MAX_RULES {
         return Err(Error::invalid_message(format!(
             "PerHostLimiter: rule {index} is past the last filter priority — a limiter holds \
@@ -2283,6 +2448,65 @@ fn parse_subnet(subnet: &str) -> Result<(IpAddr, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1002: a limiter made by index has no name until a connection
+    /// gives it one, and what it is called meanwhile is no interface's.
+    #[test]
+    fn a_limiter_by_index_has_no_name_to_declare() {
+        use crate::util::Rate;
+        let by_index = RateLimiter::new_by_index(7).egress(Rate::mbit(10));
+        assert_eq!((by_index.dev.as_str(), by_index.ifindex), ("ifindex:7", Some(7)));
+        // The kernel refuses a `:` in an interface's name (`dev_valid_name`).
+        assert!(by_index.dev.contains(':'));
+        assert_eq!(RateLimiter::new("eth0").ifindex, None);
+
+        let per_host = PerHostLimiter::new_by_index(7, Rate::mbit(10)).limit_port(443, Rate::mbit(1));
+        let err = per_host.declare(NetworkConfig::new()).unwrap_err().to_string();
+        assert!(err.contains("names its device"), "{err}");
+        assert!(per_host.to_config().is_err());
+        assert!(PerHostLimiter::new("eth0", Rate::mbit(10)).limit_port(443, Rate::mbit(1)).to_config().is_ok());
+    }
+
+    /// #1002: `limit` pushes the rule each `limit_*` method pushes, and a
+    /// match made by hand is checked as a parsed one is.
+    #[test]
+    fn limit_takes_any_match() {
+        use crate::util::Rate;
+        let ip: IpAddr = "192.168.1.100".parse().unwrap();
+        let net: IpAddr = "2001:db8::".parse().unwrap();
+        let by_methods = PerHostLimiter::new("eth0", Rate::mbit(10))
+            .limit_ip(ip, Rate::mbit(1))
+            .limit_ip_with_ceil(ip, Rate::mbit(1), Rate::mbit(2))
+            .limit_subnet("2001:db8::/64", Rate::mbit(3))
+            .unwrap()
+            .limit_src_ip(ip, Rate::mbit(4))
+            .limit_src_subnet("2001:db8::/64", Rate::mbit(5))
+            .unwrap()
+            .limit_port(443, Rate::mbit(6))
+            .limit_port_range(8000, 8100, Rate::mbit(7));
+        let by_limit = PerHostLimiter::new("eth0", Rate::mbit(10))
+            .limit(HostMatch::Ip(ip), Rate::mbit(1), None)
+            .limit(HostMatch::Ip(ip), Rate::mbit(1), Some(Rate::mbit(2)))
+            .limit(HostMatch::Subnet(net, 64), Rate::mbit(3), None)
+            .limit(HostMatch::SrcIp(ip), Rate::mbit(4), None)
+            .limit(HostMatch::SrcSubnet(net, 64), Rate::mbit(5), None)
+            .limit(HostMatch::Port(443), Rate::mbit(6), None)
+            .limit(HostMatch::PortRange(8000, 8100), Rate::mbit(7), None);
+        assert_eq!(format!("{:?}", by_methods.rules), format!("{:?}", by_limit.rules));
+
+        let refused = |host: HostMatch| {
+            let limiter = PerHostLimiter::new("eth0", Rate::mbit(10)).limit(host, Rate::mbit(1), None);
+            limiter.check_rules().unwrap_err().to_string()
+        };
+        assert!(refused(HostMatch::Subnet(ip, 33)).contains("prefix length 33"));
+        assert!(refused(HostMatch::SrcSubnet(net, 129)).contains("prefix length 129"));
+        assert!(refused(HostMatch::PortRange(10, 5)).contains("ends before it starts"));
+        let fits = PerHostLimiter::new("eth0", Rate::mbit(10))
+            .limit(HostMatch::Subnet(ip, 32), Rate::mbit(1), None)
+            .limit(HostMatch::SrcSubnet(net, 128), Rate::mbit(1), None)
+            .limit(HostMatch::PortRange(5, 5), Rate::mbit(1), None);
+        assert!(fits.check_rules().is_ok());
+    }
 
 
     // ====================================================================

@@ -766,3 +766,154 @@ async fn burst_to_reaches_the_ceiling() -> nlink::Result<()> {
     );
     Ok(())
 }
+
+// ============================================================================
+// #1002: limiters by index, and PerHostLimiter::limit
+// ============================================================================
+
+/// #1002: a `RateLimiter` made by index is the limiter made by the
+/// device's name: one applies, the other finds nothing to change and
+/// removes it, IFB included. The index follows the device through a
+/// rename, where the name does not.
+#[tokio::test]
+async fn a_rate_limiter_by_index_is_the_limiter_by_name() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("sch_htb", "sch_ingress", "cls_matchall", "act_mirred", "ifb");
+
+    let ns = TestNamespace::new("rl-index")?;
+    let conn = ns.connection()?;
+    conn.add_link(nlink::netlink::link::DummyLink::new("test0")).await?;
+    conn.set_link_up("test0").await?;
+    let ifindex = conn.get_link_by_name("test0").await?.expect("test0").ifindex();
+
+    let shape = |limiter: RateLimiter| limiter.egress(Rate::mbit(10)).ingress(Rate::mbit(20));
+    let by_index = shape(RateLimiter::new_by_index(ifindex));
+    let by_name = shape(RateLimiter::new("test0"));
+
+    by_index.apply(&conn).await?;
+    assert!(conn.get_link_by_name("ifb_test0").await?.is_some(), "the IFB is named after the device");
+    let root = |dev: &'static str| {
+        let conn = &conn;
+        async move {
+            let qdiscs = conn.get_qdiscs_by_name(dev).await?;
+            let root = qdiscs.iter().find(|q| q.parent().is_root());
+            Ok::<_, nlink::Error>(root.and_then(|q| q.kind().map(str::to_string)))
+        }
+    };
+    assert_eq!(root("test0").await?.as_deref(), Some("htb"));
+    assert!(by_name.reconcile_dry_run(&conn).await?.is_noop(), "the limiter by name sees its own tree");
+    assert!(by_index.reconcile(&conn).await?.is_noop(), "and the one by index converged");
+
+    // Applied by index, removed by name; and the other way.
+    by_name.remove(&conn).await?;
+    assert!(conn.get_link_by_name("ifb_test0").await?.is_none());
+    assert_ne!(root("test0").await?.as_deref(), Some("htb"));
+    by_name.apply(&conn).await?;
+    assert!(by_index.reconcile_dry_run(&conn).await?.is_noop());
+    by_index.remove_ingress(&conn).await?;
+    assert!(conn.get_link_by_name("ifb_test0").await?.is_none());
+    assert_eq!(root("test0").await?.as_deref(), Some("htb"), "remove_ingress leaves the egress half");
+    by_index.remove_egress(&conn).await?;
+    assert_ne!(root("test0").await?.as_deref(), Some("htb"));
+
+    // Renamed, the device keeps its index: the limiter by index finds
+    // it, and the one by the old name does not.
+    conn.set_link_down("test0").await?;
+    ns.exec("ip", &["link", "set", "test0", "name", "moved0"])?;
+    conn.set_link_up("moved0").await?;
+    assert!(by_name.apply(&conn).await.is_err());
+    by_index.apply(&conn).await?;
+    assert!(conn.get_link_by_name("ifb_moved0").await?.is_some());
+    assert_eq!(root("moved0").await?.as_deref(), Some("htb"));
+    by_index.remove(&conn).await?;
+    assert!(conn.get_link_by_name("ifb_moved0").await?.is_none());
+
+    // A declaration has no connection to ask: by index it names a device
+    // no interface can be, and applying it fails.
+    let declared = shape(RateLimiter::new_by_index(ifindex)).to_config();
+    assert!(declared.apply(&conn).await.is_err(), "a declaration by index applies to nothing");
+    assert_ne!(root("moved0").await?.as_deref(), Some("htb"));
+
+    // An index nothing has is an error that says so.
+    let err = shape(RateLimiter::new_by_index(0x7fff_0000)).apply(&conn).await.expect_err("no such index");
+    assert!(err.to_string().contains("ifindex 2147418112"), "{err}");
+    Ok(())
+}
+
+/// #1002: `PerHostLimiter::limit` takes any `HostMatch` with an optional
+/// ceiling, builds what the `limit_*` methods build, and the limiter made
+/// by index is the one made by name.
+#[tokio::test]
+async fn a_per_host_limiter_takes_a_host_match_and_an_index() -> nlink::Result<()> {
+    use nlink::netlink::ratelimit::HostMatch;
+    use nlink::netlink::tc_options::ClassOptions;
+    use nlink::TcHandle;
+
+    require_root!();
+    nlink::require_modules!("sch_htb", "cls_flower", "sch_fq_codel");
+
+    let ns = TestNamespace::new("phl-index")?;
+    let conn = ns.connection()?;
+    conn.add_link(nlink::netlink::link::DummyLink::new("test0")).await?;
+    conn.set_link_up("test0").await?;
+    let ifindex = conn.get_link_by_name("test0").await?.expect("test0").ifindex();
+    let host: std::net::IpAddr = "192.168.1.100".parse().unwrap();
+    let net: std::net::IpAddr = "10.0.0.0".parse().unwrap();
+
+    // The same rules, by the old methods and by `limit`.
+    let by_methods = PerHostLimiter::new("test0", Rate::mbit(10))
+        .limit_ip_with_ceil(host, Rate::mbit(5), Rate::mbit(6))
+        .limit_subnet("10.0.0.0/24", Rate::mbit(50))?
+        .limit_port(443, Rate::mbit(20));
+    let rules = |limiter: PerHostLimiter| {
+        limiter
+            .limit(HostMatch::Ip(host), Rate::mbit(5), Some(Rate::mbit(6)))
+            .limit(HostMatch::Subnet(net, 24), Rate::mbit(50), None)
+            .limit(HostMatch::Port(443), Rate::mbit(20), None)
+    };
+    let by_index = rules(PerHostLimiter::new_by_index(ifindex, Rate::mbit(10)));
+    by_index.apply(&conn).await?;
+    assert!(by_methods.reconcile_dry_run(&conn).await?.is_noop(), "limit() builds what limit_*() build");
+    assert!(by_index.reconcile(&conn).await?.is_noop());
+    assert!(rules(PerHostLimiter::new("test0", Rate::mbit(10))).reconcile_dry_run(&conn).await?.is_noop());
+
+    // What no method could say: a subnet, a port and a source with a ceiling.
+    let ceilings = PerHostLimiter::new_by_index(ifindex, Rate::mbit(10))
+        .limit(HostMatch::Subnet(net, 24), Rate::mbit(50), Some(Rate::mbit(80)))
+        .limit(HostMatch::PortRange(8000, 8100), Rate::mbit(20), Some(Rate::mbit(30)))
+        .limit(HostMatch::SrcIp(host), Rate::mbit(5), Some(Rate::mbit(7)));
+    let report = ceilings.reconcile(&conn).await?;
+    assert!(!report.is_noop(), "{report:?}");
+    assert!(ceilings.reconcile_dry_run(&conn).await?.is_noop());
+    let classes = conn.get_classes_by_name("test0").await?;
+    let ceil_of = |minor: u16| {
+        let class = classes.iter().find(|c| c.handle() == TcHandle::new(1, minor)).expect("the rule's class");
+        match class.class_options() {
+            Some(ClassOptions::Htb(htb)) => (Rate::bytes_per_sec(htb.rate), Rate::bytes_per_sec(htb.ceil)),
+            other => panic!("not an htb class: {other:?}"),
+        }
+    };
+    assert_eq!(ceil_of(2), (Rate::mbit(50), Rate::mbit(80)));
+    assert_eq!(ceil_of(3), (Rate::mbit(20), Rate::mbit(30)));
+    assert_eq!(ceil_of(4), (Rate::mbit(5), Rate::mbit(7)));
+
+    // Removed by name.
+    PerHostLimiter::new("test0", Rate::mbit(10)).remove(&conn).await?;
+    assert!(conn.get_classes_by_name("test0").await?.is_empty());
+
+    // A match the kernel could not take is an error before anything is
+    // sent, and a declaration needs a name.
+    let long = PerHostLimiter::new("test0", Rate::mbit(10)).limit(HostMatch::Subnet(net, 40), Rate::mbit(1), None);
+    let err = long.apply(&conn).await.expect_err("a /40 of an IPv4 address");
+    assert!(err.to_string().contains("prefix length 40"), "{err}");
+    assert!(long.to_config().is_err() && long.reconcile(&conn).await.is_err());
+    let backwards =
+        PerHostLimiter::new("test0", Rate::mbit(10)).limit(HostMatch::PortRange(10, 5), Rate::mbit(1), None);
+    assert!(backwards.apply(&conn).await.expect_err("10-5").to_string().contains("ends before it starts"));
+    assert!(conn.get_classes_by_name("test0").await?.is_empty(), "nothing was installed");
+    let err = by_index.to_config().expect_err("a declaration by index");
+    assert!(err.to_string().contains("names its device"), "{err}");
+    let err = PerHostLimiter::new_by_index(0x7fff_0000, Rate::mbit(1)).apply(&conn).await.expect_err("no such index");
+    assert!(err.to_string().contains("ifindex 2147418112"), "{err}");
+    Ok(())
+}

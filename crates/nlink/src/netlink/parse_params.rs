@@ -96,7 +96,7 @@ macro_rules! impl_parse_params {
 }
 
 impl_parse_params! {
-    // Qdisc configs (35, two of them deprecated and listed below) — see
+    // Qdisc configs (37, two of them deprecated and listed below) — see
     // crates/nlink/src/netlink/tc.rs.
     crate::netlink::tc::BfifoConfig,
     crate::netlink::tc::CakeConfig,
@@ -111,6 +111,7 @@ impl_parse_params! {
     crate::netlink::tc::FqCodelConfig,
     crate::netlink::tc::FqPieConfig,
     crate::netlink::tc::GredConfig,
+    crate::netlink::tc::GredVqConfig,
     crate::netlink::tc::HfscConfig,
     crate::netlink::tc::HhfConfig,
     crate::netlink::tc::HtbQdiscConfig,
@@ -121,6 +122,7 @@ impl_parse_params! {
     crate::netlink::tc::NetemConfig,
     crate::netlink::tc::PfifoConfig,
     crate::netlink::tc::PfifoFastConfig,
+    crate::netlink::tc::PfifoHeadDropConfig,
     crate::netlink::tc::PieConfig,
     crate::netlink::tc::PlugConfig,
     crate::netlink::tc::PrioConfig,

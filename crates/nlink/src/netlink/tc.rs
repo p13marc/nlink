@@ -800,11 +800,7 @@ impl NetemConfig {
                     let n_str = params.get(i + 1).copied().ok_or_else(|| {
                         Error::invalid_message("netem: `gap` requires a value")
                     })?;
-                    cfg.gap = n_str.parse().map_err(|_| {
-                        Error::invalid_message(format!(
-                            "netem: invalid gap `{n_str}` (expected unsigned integer)"
-                        ))
-                    })?;
+                    cfg.gap = tc_unsigned("netem", "gap", n_str)?;
                     i += 2;
                 }
                 "rate" => {
@@ -830,12 +826,12 @@ impl NetemConfig {
                         match extras {
                             0 => {
                                 cfg.rate_packet_overhead =
-                                    v.parse().map_err(|_| bad("packet overhead"))?
+                                    tc_signed("netem", "rate", v).map_err(|_| bad("packet overhead"))?
                             }
-                            1 => cfg.rate_cell_size = v.parse().map_err(|_| bad("cell size"))?,
+                            1 => cfg.rate_cell_size = tc_unsigned("netem", "rate", v).map_err(|_| bad("cell size"))?,
                             2 => {
                                 cfg.rate_cell_overhead =
-                                    v.parse().map_err(|_| bad("cell overhead"))?
+                                    tc_signed("netem", "rate", v).map_err(|_| bad("cell overhead"))?
                             }
                             _ => {
                                 return Err(Error::invalid_message(format!(
@@ -851,11 +847,8 @@ impl NetemConfig {
                     let n_str = params.get(i + 1).copied().ok_or_else(|| {
                         Error::invalid_message("netem: `limit` requires a value")
                     })?;
-                    cfg.limit = n_str.parse().map_err(|_| {
-                        Error::invalid_message(format!(
-                            "netem: invalid limit `{n_str}` (expected unsigned integer)"
-                        ))
-                    })?;
+                    // A size, as tc reads it: `1k` is 1024 packets.
+                    cfg.limit = tc_size("netem", "limit", n_str)?.into();
                     i += 2;
                 }
                 "ecn" => {
@@ -914,11 +907,13 @@ impl NetemConfig {
                         let n_str = params.get(i + 1).copied().ok_or_else(|| {
                             Error::invalid_message(format!("netem: slot `{sub}` requires a value"))
                         })?;
-                        let n: u32 = n_str.parse().map_err(|_| {
-                            Error::invalid_message(format!(
-                                "netem: invalid slot {sub} `{n_str}` (expected unsigned integer)"
-                            ))
-                        })?;
+                        // tc reads the packets as a number and the bytes as a size.
+                        let what = format!("slot {sub}");
+                        let n = if sub == "packets" {
+                            tc_unsigned("netem", &what, n_str)?
+                        } else {
+                            tc_size("netem", &what, n_str)?
+                        };
                         slot = if sub == "packets" {
                             slot.packets(crate::util::Packets::new(n))
                         } else {
@@ -1416,9 +1411,7 @@ impl FqCodelConfig {
             match key {
                 "limit" => {
                     let s = need_value()?;
-                    cfg.limit = Some(s.parse().map_err(|_| {
-                        Error::invalid_message(format!("fq_codel: invalid limit `{s}`"))
-                    })?);
+                    cfg.limit = Some(tc_unsigned("fq_codel", key, s)?.into());
                     i += 2;
                 }
                 "target" => {
@@ -1441,18 +1434,12 @@ impl FqCodelConfig {
                 }
                 "flows" => {
                     let s = need_value()?;
-                    cfg.flows = Some(s.parse().map_err(|_| {
-                        Error::invalid_message(format!("fq_codel: invalid flows `{s}`"))
-                    })?);
+                    cfg.flows = Some(tc_unsigned("fq_codel", key, s)?);
                     i += 2;
                 }
                 "quantum" => {
                     let s = need_value()?;
-                    cfg.quantum = Some(s.parse().map_err(|_| {
-                        Error::invalid_message(format!(
-                            "fq_codel: invalid quantum `{s}` (expected unsigned integer bytes)"
-                        ))
-                    })?);
+                    cfg.quantum = Some(tc_unsigned("fq_codel", key, s)?);
                     i += 2;
                 }
                 "ce_threshold" => {
@@ -1478,11 +1465,7 @@ impl FqCodelConfig {
                 }
                 "drop_batch" => {
                     let s = need_value()?;
-                    cfg.drop_batch = Some(s.parse().map_err(|_| {
-                        Error::invalid_message(format!(
-                            "fq_codel: invalid drop_batch `{s}` (expected unsigned integer packets)"
-                        ))
-                    })?);
+                    cfg.drop_batch = Some(tc_unsigned("fq_codel", key, s)?);
                     i += 2;
                 }
                 "ce_threshold_selector" => {
@@ -1613,7 +1596,7 @@ impl FqCodelConfig {
 ///     .ecn(true)
 ///     .build();
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct CodelConfig {
     /// Target queue delay.
     pub target: Option<Duration>,
@@ -1687,9 +1670,7 @@ impl CodelConfig {
             match key {
                 "limit" => {
                     let s = need_value()?;
-                    cfg.limit = Some(s.parse().map_err(|_| {
-                        Error::invalid_message(format!("codel: invalid limit `{s}`"))
-                    })?);
+                    cfg.limit = Some(tc_unsigned("codel", key, s)?.into());
                     i += 2;
                 }
                 "target" => {
@@ -1779,7 +1760,7 @@ impl QdiscConfig for CodelConfig {
 ///     .maxrate(Rate::mbit(100))
 ///     .build();
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct FqConfig {
     /// Total packet limit across the queue.
     pub limit: Option<crate::util::Packets>,
@@ -1930,11 +1911,7 @@ impl FqConfig {
                     .copied()
                     .ok_or_else(|| Error::invalid_message(format!("fq: `{key}` requires a value")))
             };
-            let parse_u32 = |s: &str, what: &str| {
-                s.parse::<u32>().map_err(|_| {
-                    Error::invalid_message(format!("fq: invalid {what} `{s}` (expected integer)"))
-                })
-            };
+            let parse_u32 = |s: &str, what: &str| tc_unsigned("fq", what, s);
             let parse_rate = |s: &str, what: &str| {
                 crate::util::Rate::parse(s).map_err(|_| {
                     Error::invalid_message(format!("fq: invalid {what} `{s}` (expected tc-style rate)"))
@@ -3255,29 +3232,17 @@ impl SfqConfig {
                 }
                 "perturb" => {
                     let s = need_value()?;
-                    cfg.perturb = s.parse().map_err(|_| {
-                        Error::invalid_message(format!(
-                            "sfq: invalid perturb `{s}` (expected signed integer seconds)"
-                        ))
-                    })?;
+                    cfg.perturb = tc_signed("sfq", key, s)?;
                     i += 2;
                 }
                 "limit" => {
                     let s = need_value()?;
-                    cfg.limit = s.parse().map_err(|_| {
-                        Error::invalid_message(format!(
-                            "sfq: invalid limit `{s}` (expected unsigned integer packets)"
-                        ))
-                    })?;
+                    cfg.limit = tc_unsigned("sfq", key, s)?.into();
                     i += 2;
                 }
                 key @ ("divisor" | "flows" | "depth") => {
                     let s = need_value()?;
-                    let v: u32 = s.parse().map_err(|_| {
-                        Error::invalid_message(format!(
-                            "sfq: invalid {key} `{s}` (expected unsigned integer)"
-                        ))
-                    })?;
+                    let v = tc_unsigned("sfq", key, s)?;
                     cfg = match key {
                         "divisor" => cfg.divisor(v),
                         "flows" => cfg.flows(v),
@@ -3581,15 +3546,54 @@ impl RedConfig {
 
 /// An unsigned value as tc(8)'s `get_unsigned(.., 0)` reads it: decimal,
 /// `0x` hex or `0` octal.
+///
+/// tc reads only some of its numbers that way. The others are base 10,
+/// where `010` is ten and `0x10` an error: every qdisc's `bands`, `strict`
+/// and `priomap`, htb's `r2q` and `direct_qlen`, gred's `vqs` and
+/// `default`, cake's `overhead` and `mpu`, tbf's and the classes'
+/// `overhead` and `mpu`, mqprio's and taprio's `num_tc`, `map` and
+/// `queues`, taprio's times, netem's `seed`, and the htb and qfq classes'
+/// numbers. Those stay on `str::parse`. A queue length tc reads as a size
+/// is [`tc_size`]'s.
 fn tc_unsigned(kind: &str, key: &str, s: &str) -> Result<u32> {
-    let parsed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16)
-    } else if s.len() > 1 && s.starts_with('0') {
-        u32::from_str_radix(&s[1..], 8)
+    let unsigned = s.strip_prefix('+').unwrap_or(s);
+    let (digits, radix) = if let Some(hex) = unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X")) {
+        (hex, 16)
+    } else if unsigned.len() > 1 && unsigned.starts_with('0') {
+        (&unsigned[1..], 8)
     } else {
-        s.parse::<u32>()
+        (unsigned, 10)
     };
-    parsed.map_err(|_| Error::invalid_message(format!("{kind}: invalid {key} `{s}` (expected unsigned integer)")))
+    // `from_str_radix` takes a sign of its own; the digits have none.
+    (!digits.starts_with(['+', '-']))
+        .then(|| u32::from_str_radix(digits, radix).ok())
+        .flatten()
+        .ok_or_else(|| Error::invalid_message(format!("{kind}: invalid {key} `{s}` (expected unsigned integer)")))
+}
+
+/// A signed value as tc(8)'s `get_integer(.., 0)` and `get_s32(.., 0)`
+/// read it: [`tc_unsigned`]'s bases after an optional sign.
+fn tc_signed(kind: &str, key: &str, s: &str) -> Result<i32> {
+    let bad = || Error::invalid_message(format!("{kind}: invalid {key} `{s}` (expected integer)"));
+    let (negative, digits) = match s.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if digits.starts_with(['+', '-']) {
+        return Err(bad());
+    }
+    let magnitude = i64::from(tc_unsigned(kind, key, digits).map_err(|_| bad())?);
+    i32::try_from(if negative { -magnitude } else { magnitude }).map_err(|_| bad())
+}
+
+/// A queue length tc(8) reads with `get_size`: pfifo's, netem's and
+/// skbprio's `limit`. Not base 0: `010` is ten, `0x10` sixteen, and
+/// `1k` 1024.
+fn tc_size(kind: &str, key: &str, s: &str) -> Result<u32> {
+    crate::util::parse::get_size(s)
+        .ok()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| Error::invalid_message(format!("{kind}: invalid {key} `{s}` (expected unsigned integer)")))
 }
 
 fn red_parse_bandwidth(kind: &str, s: &str) -> Result<crate::util::Rate> {
@@ -4164,9 +4168,8 @@ impl QdiscConfig for AtmConfig {
 ///    dropping) is enabled. Sent as `struct tc_gred_sopt` under
 ///    `TCA_GRED_DPS`, plus an optional global byte `limit`.
 /// 2. **Per-VQ RED params** — `min`/`max`/`avpkt`/`bandwidth`/`prio` for
-///    an individual VQ. This requires the kernel's 256-byte RED stab
-///    probability table (computed from avpkt + bandwidth), which
-///    `GredConfig` does **not** model — see the note below.
+///    an individual VQ: a change to the qdisc, one per queue, which is
+///    [`GredVqConfig`] (#1001).
 ///
 /// ```no_run
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -4184,16 +4187,8 @@ impl QdiscConfig for AtmConfig {
 /// # }
 /// ```
 ///
-/// # Per-VQ parameterization is not modelled
-///
-/// Setting an individual VQ's RED thresholds (the
-/// `tc qdisc change … gred limit … min … max … avpkt … bandwidth … DP …`
-/// form) requires computing the RED stab table the kernel demands under
-/// `TCA_GRED_STAB`. The library does not currently model that table (the
-/// plain [`RedConfig`] sidesteps it too). `parse_params` therefore
-/// rejects per-VQ tokens with a clear not-modelled error rather than
-/// emitting a message the kernel would refuse. Tracked as a follow-up
-/// under the #115 coverage epic.
+/// A queue the setup declares and nothing parameterizes drops every
+/// packet sent to it: follow the setup with a [`GredVqConfig`] per queue.
 #[derive(Debug, Clone, Default)]
 pub struct GredConfig {
     /// Number of virtual queues / drop precedences (`DPs`, 1..=16).
@@ -4268,12 +4263,9 @@ impl GredConfig {
     /// - `limit <bytes>` — global queue limit (tc-style size).
     /// - `ecn`, `harddrop` — the setup's flags (#820).
     ///
-    /// **Not modelled by `GredConfig`** (returns `Error::invalid_message`):
-    /// the per-VQ RED tokens `min`/`max`/`avpkt`/`burst`/`bandwidth`/`DP`/
-    /// `probability`/`prio`. Per-VQ parameterization needs
-    /// the RED stab probability table the kernel requires under
-    /// `TCA_GRED_STAB`; configure VQs via a hand-rolled `MessageBuilder`
-    /// until that lands.
+    /// A virtual queue's words (`min`, `max`, `avpkt`, `burst`,
+    /// `bandwidth`, `vq`/`DP`, `probability`, `prio`) are an error naming
+    /// [`GredVqConfig::parse_params`], which reads that line.
     ///
     /// Strict: unknown tokens, missing values, and unparseable values
     /// return `Error::invalid_message`.
@@ -4348,11 +4340,10 @@ impl GredConfig {
                     cfg.limit = Some(val);
                     i += 2;
                 }
-                "min" | "max" | "avpkt" | "burst" | "bandwidth" | "DP" | "probability" | "prio" => {
+                "min" | "max" | "avpkt" | "burst" | "bandwidth" | "vq" | "DP" | "probability" | "prio" => {
                     return Err(Error::invalid_message(format!(
-                        "gred: per-VQ token `{key}` is not modelled by GredConfig — \
-                         per-VQ RED parameterization needs the TCA_GRED_STAB table; \
-                         use setup mode (DPs/default/grio) or a hand-rolled MessageBuilder"
+                        "gred: `{key}` is a virtual queue's parameter, not the setup's: \
+                         that line is GredVqConfig's, sent as a change to the qdisc"
                     )));
                 }
                 other => {
@@ -4391,6 +4382,271 @@ impl QdiscConfig for GredConfig {
             builder.append_attr_u32(gred::TCA_GRED_LIMIT, limit);
         }
 
+        Ok(())
+    }
+}
+
+// ============================================================================
+// GredVqConfig
+// ============================================================================
+
+/// One GRED virtual queue's RED parameters: the second phase of a GRED's
+/// configuration, after [`GredConfig`]'s setup (#1001).
+///
+/// It is a change to the qdisc the setup made, so it goes through
+/// [`Connection::change_qdisc`]: one request per virtual queue. What tc
+/// derives from the parameters is derived the same way: the EWMA weight,
+/// the probability's log and the idle damping table the kernel refuses a
+/// queue without.
+///
+/// ```no_run
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// # let conn = nlink::Connection::<nlink::Route>::new()?;
+/// use nlink::netlink::tc::{GredConfig, GredVqConfig};
+/// use nlink::{Bytes, TcHandle};
+///
+/// conn.add_qdisc("eth0", GredConfig::new().virtual_queues(3).default_vq(1).grio(true)).await?;
+/// // tc qdisc change dev eth0 root gred vq 1 limit 60kb min 15kb max 45kb avpkt 1000 prio 2
+/// let vq = GredVqConfig::new(1, Bytes::kib(60), Bytes::kib(15), Bytes::kib(45), Bytes::new(1000))
+///     .prio(2)
+///     .build();
+/// conn.change_qdisc("eth0", TcHandle::ROOT, vq).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A queue's `ecn` and `harddrop` are its own only when the setup set
+/// neither: the kernel refuses a queue whose flags differ from flags the
+/// setup gave the whole qdisc.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GredVqConfig {
+    /// The virtual queue, below the setup's count (0..=15).
+    pub vq: u32,
+    /// Hard queue limit in bytes.
+    pub limit: u32,
+    /// Average queue size where marking starts, in bytes.
+    pub min: u32,
+    /// Average queue size where every packet is marked, in bytes.
+    pub max: u32,
+    /// Average packet size in bytes.
+    pub avpkt: u32,
+    /// Burst in packets; `None` is tc's `(2 * min + max) / (3 * avpkt)`.
+    pub burst: Option<u32>,
+    /// The link's rate, for the idle damping; `None` is tc's 10 Mbit.
+    pub bandwidth: Option<crate::util::Rate>,
+    /// Marking probability at `max`, a fraction; tc's default is 0.02.
+    pub probability: f64,
+    /// Priority among the queues of a GRIO qdisc; `None` leaves it to the
+    /// kernel, which takes the default queue's, or 8.
+    pub prio: Option<u8>,
+    /// Mark rather than drop ECN-capable packets.
+    pub ecn: bool,
+    /// Drop above `max`, ECN-capable or not.
+    pub harddrop: bool,
+}
+
+impl GredVqConfig {
+    /// The parameters tc requires of a virtual queue.
+    pub fn new(
+        vq: u32,
+        limit: crate::util::Bytes,
+        min: crate::util::Bytes,
+        max: crate::util::Bytes,
+        avpkt: crate::util::Bytes,
+    ) -> Self {
+        Self {
+            vq,
+            limit: limit.as_u32_saturating(),
+            min: min.as_u32_saturating(),
+            max: max.as_u32_saturating(),
+            avpkt: avpkt.as_u32_saturating(),
+            burst: None,
+            bandwidth: None,
+            probability: 0.02,
+            prio: None,
+            ecn: false,
+            harddrop: false,
+        }
+    }
+
+    /// Set the burst in packets.
+    pub fn burst(mut self, packets: u32) -> Self {
+        self.burst = Some(packets);
+        self
+    }
+
+    /// Set the link's rate.
+    pub fn bandwidth(mut self, rate: crate::util::Rate) -> Self {
+        self.bandwidth = Some(rate);
+        self
+    }
+
+    /// Set the marking probability at `max`, as a fraction from 0.0 to 1.0.
+    pub fn probability(mut self, probability: f64) -> Self {
+        self.probability = probability;
+        self
+    }
+
+    /// Set the queue's priority (1..=255; the lower, the later it drops).
+    pub fn prio(mut self, prio: u8) -> Self {
+        self.prio = Some(prio);
+        self
+    }
+
+    /// Enable or disable ECN marking.
+    pub fn ecn(mut self, enable: bool) -> Self {
+        self.ecn = enable;
+        self
+    }
+
+    /// Enable or disable hard drop.
+    pub fn harddrop(mut self, enable: bool) -> Self {
+        self.harddrop = enable;
+        self
+    }
+
+    /// Build the configuration.
+    pub fn build(self) -> Self {
+        self
+    }
+
+    /// Parse the words of `tc qdisc change … gred` for one virtual queue.
+    ///
+    /// - `vq <n>` (or `DP`) — the queue; decimal.
+    /// - `limit <size>`, `min <size>`, `max <size>`, `avpkt <size>` —
+    ///   required, as tc requires them.
+    /// - `burst <packets>`, `bandwidth <rate>`, `probability <fraction>`,
+    ///   `prio <n>`.
+    /// - `ecn`, `harddrop`.
+    ///
+    /// Strict: an unknown word, a missing or unreadable value, a missing
+    /// required parameter and `setup` (that line is [`GredConfig`]'s) are
+    /// errors.
+    pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let (mut vq, mut limit, mut min, mut max, mut avpkt) = (None, None, None, None, None);
+        let zero = crate::util::Bytes::new(0);
+        let mut cfg = Self::new(0, zero, zero, zero, zero);
+        let mut i = 0;
+        while i < params.len() {
+            let key = params[i];
+            let need_value = || {
+                params
+                    .get(i + 1)
+                    .copied()
+                    .ok_or_else(|| Error::invalid_message(format!("gred: `{key}` requires a value")))
+            };
+            let size = |s: &str| {
+                crate::util::parse::get_size(s)
+                    .ok()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        Error::invalid_message(format!("gred: invalid {key} `{s}` (expected tc-style size)"))
+                    })
+            };
+            match key {
+                "limit" => limit = Some(size(need_value()?)?),
+                "min" => min = Some(size(need_value()?)?),
+                "max" => max = Some(size(need_value()?)?),
+                "avpkt" => avpkt = Some(size(need_value()?)?),
+                "vq" | "DP" => {
+                    let s = need_value()?;
+                    let known = s.parse::<u32>().ok().filter(|n| *n < super::types::tc::qdisc::gred::MAX_DPS);
+                    vq = Some(known.ok_or_else(|| {
+                        Error::invalid_message(format!("gred: invalid vq `{s}` (expected 0..=15)"))
+                    })?);
+                }
+                "burst" => cfg.burst = Some(tc_unsigned("gred", key, need_value()?)?),
+                "bandwidth" => cfg.bandwidth = Some(red_parse_bandwidth("gred", need_value()?)?),
+                "probability" => cfg.probability = red_parse_probability("gred", need_value()?)?,
+                "prio" => {
+                    let s = need_value()?;
+                    cfg.prio = Some(s.parse::<u8>().map_err(|_| {
+                        Error::invalid_message(format!("gred: invalid prio `{s}` (expected 0..=255)"))
+                    })?);
+                }
+                "ecn" | "harddrop" => {
+                    if key == "ecn" {
+                        cfg.ecn = true;
+                    } else {
+                        cfg.harddrop = true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                "setup" | "vqs" | "DPs" | "dps" | "default" | "grio" | "nogrio" => {
+                    return Err(Error::invalid_message(format!(
+                        "gred: `{key}` belongs to the setup, which is GredConfig's; a virtual queue takes \
+                         vq, limit, min, max, avpkt, burst, bandwidth, probability, prio, ecn and harddrop"
+                    )));
+                }
+                other => return Err(Error::invalid_message(format!("gred: unknown token `{other}`"))),
+            }
+            i += 2;
+        }
+        let (Some(vq), Some(limit), Some(min), Some(max), Some(avpkt)) = (vq, limit, min, max, avpkt) else {
+            return Err(Error::invalid_message(
+                "gred: a virtual queue needs `vq`, `limit`, `min`, `max` and `avpkt`",
+            ));
+        };
+        Ok(Self { vq, limit, min, max, avpkt, ..cfg })
+    }
+}
+
+impl QdiscConfig for GredVqConfig {
+    fn kind(&self) -> &'static str {
+        "gred"
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        use super::types::tc::qdisc::{gred, red};
+
+        if self.vq >= gred::MAX_DPS {
+            return Err(Error::invalid_message(format!("gred: vq {} out of range (0..=15)", self.vq)));
+        }
+        // tc refuses a queue without them; the kernel takes a limit of 0
+        // and a max below min, and drops everything.
+        if self.limit == 0 || self.min == 0 || self.max == 0 || self.avpkt == 0 {
+            return Err(Error::invalid_message(format!(
+                "gred: vq {} needs a limit, min, max and avpkt above 0",
+                self.vq
+            )));
+        }
+        let burst = self.burst.unwrap_or_else(|| {
+            ((2 * u64::from(self.min) + u64::from(self.max)) / (3 * u64::from(self.avpkt))) as u32
+        });
+        let derived = red_derive(
+            "gred",
+            &super::psched::psched(),
+            self.min,
+            self.max,
+            burst,
+            self.avpkt,
+            self.bandwidth.unwrap_or(crate::util::Rate::mbit(10)),
+            self.probability,
+        )?;
+        let qopt = gred::TcGredQopt {
+            limit: self.limit,
+            qth_min: self.min,
+            qth_max: self.max,
+            dp: self.vq,
+            wlog: derived.wlog,
+            plog: derived.plog,
+            scell_log: derived.scell_log,
+            prio: self.prio.unwrap_or(0),
+            ..Default::default()
+        };
+        builder.append_attr(gred::TCA_GRED_PARMS, qopt.as_bytes());
+        builder.append_attr(gred::TCA_GRED_STAB, &derived.stab);
+        builder.append_attr_u32(gred::TCA_GRED_MAX_P, derived.max_p);
+        // The queue's flags, as tc always sends them, 0 included: the
+        // kernel compares them with the setup's.
+        let flags = (u32::from(self.ecn) * red::TC_RED_ECN) | (u32::from(self.harddrop) * red::TC_RED_HARDDROP);
+        let list = builder.nest_start(gred::TCA_GRED_VQ_LIST);
+        let entry = builder.nest_start(gred::TCA_GRED_VQ_ENTRY);
+        builder.append_attr_u32(gred::TCA_GRED_VQ_DP, self.vq);
+        builder.append_attr_u32(gred::TCA_GRED_VQ_FLAGS, flags);
+        builder.nest_end(entry);
+        builder.nest_end(list);
         Ok(())
     }
 }
@@ -4556,10 +4812,7 @@ impl PieConfig {
                 }
                 "limit" => {
                     let s = need_value()?;
-                    cfg.limit =
-                        Some(s.parse().map_err(|_| {
-                            Error::invalid_message(format!("pie: invalid limit `{s}`"))
-                        })?);
+                    cfg.limit = Some(tc_unsigned("pie", key, s)?.into());
                     i += 2;
                 }
                 "tupdate" => {
@@ -4573,18 +4826,12 @@ impl PieConfig {
                 }
                 "alpha" => {
                     let s = need_value()?;
-                    cfg.alpha =
-                        Some(s.parse().map_err(|_| {
-                            Error::invalid_message(format!("pie: invalid alpha `{s}`"))
-                        })?);
+                    cfg.alpha = Some(tc_unsigned("pie", key, s)?);
                     i += 2;
                 }
                 "beta" => {
                     let s = need_value()?;
-                    cfg.beta =
-                        Some(s.parse().map_err(|_| {
-                            Error::invalid_message(format!("pie: invalid beta `{s}`"))
-                        })?);
+                    cfg.beta = Some(tc_unsigned("pie", key, s)?);
                     i += 2;
                 }
                 "ecn" => {
@@ -4689,7 +4936,7 @@ impl QdiscConfig for PieConfig {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FqPieConfig {
     /// Queue limit in packets.
     pub limit: Option<crate::util::Packets>,
@@ -5271,13 +5518,8 @@ impl PfifoConfig {
                     let s = params.get(i + 1).copied().ok_or_else(|| {
                         Error::invalid_message("pfifo: `limit` requires a value")
                     })?;
-                    cfg.limit = Some(crate::util::Packets::new(
-                        crate::util::parse::get_u32(s).map_err(|_| {
-                            Error::invalid_message(format!(
-                                "pfifo: invalid limit `{s}` (expected packet count)"
-                            ))
-                        })?,
-                    ));
+                    // A size, as tc reads it: `010` is ten packets and `1k` 1024.
+                    cfg.limit = Some(crate::util::Packets::new(tc_size("pfifo", "limit", s)?));
                     i += 2;
                 }
                 other => {
@@ -5298,6 +5540,93 @@ impl QdiscConfig for PfifoConfig {
 
     /// No limit, no `TCA_OPTIONS`: `fifo_init` then takes the device's
     /// `txqueuelen`, which is what `tc qdisc add … pfifo` gets (#959).
+    fn has_options(&self) -> bool {
+        self.limit.is_some()
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        use super::types::tc::qdisc::fifo::TcFifoQopt;
+
+        if let Some(limit) = self.limit {
+            builder.append(&TcFifoQopt::new(limit.as_u32()));
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// PfifoHeadDropConfig
+// ============================================================================
+
+/// A packet FIFO that drops from the head: a full queue makes room for
+/// the new packet by dropping its oldest (#1001).
+///
+/// [`PfifoConfig`]'s one parameter and its wire format; only the kind
+/// differs. With no limit the kernel takes the device's `txqueuelen`.
+///
+/// ```no_run
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// # let conn = nlink::Connection::<nlink::Route>::new()?;
+/// use nlink::Packets;
+/// use nlink::netlink::tc::PfifoHeadDropConfig;
+///
+/// conn.add_qdisc("eth0", PfifoHeadDropConfig::new().limit(Packets::new(100))).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PfifoHeadDropConfig {
+    /// Queue limit in packets; `None` is the device's `txqueuelen`.
+    pub limit: Option<crate::util::Packets>,
+}
+
+impl PfifoHeadDropConfig {
+    /// Create a new pfifo_head_drop configuration builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the queue limit in packets.
+    pub fn limit(mut self, packets: crate::util::Packets) -> Self {
+        self.limit = Some(packets);
+        self
+    }
+
+    /// Build the configuration.
+    pub fn build(self) -> Self {
+        self
+    }
+
+    /// Parse tc's words: `limit <packets>`, and nothing else.
+    ///
+    /// Strict: an unknown word, a missing value and an unreadable number
+    /// are errors.
+    pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let mut cfg = Self::new();
+        let mut words = params.iter().copied();
+        while let Some(key) = words.next() {
+            match key {
+                "limit" => {
+                    let s = words
+                        .next()
+                        .ok_or_else(|| Error::invalid_message("pfifo_head_drop: `limit` requires a value"))?;
+                    cfg.limit = Some(crate::util::Packets::new(tc_size("pfifo_head_drop", "limit", s)?));
+                }
+                other => {
+                    return Err(Error::invalid_message(format!("pfifo_head_drop: unknown token `{other}`")));
+                }
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+impl QdiscConfig for PfifoHeadDropConfig {
+    fn kind(&self) -> &'static str {
+        "pfifo_head_drop"
+    }
+
+    /// No limit, no `TCA_OPTIONS`, as for a pfifo.
     fn has_options(&self) -> bool {
         self.limit.is_some()
     }
@@ -5530,11 +5859,7 @@ impl CbsConfig {
                 })
             };
             let parse_i32 = |s: &str| -> Result<i32> {
-                s.parse::<i32>().map_err(|_| {
-                    Error::invalid_message(format!(
-                        "cbs: invalid {key} `{s}` (expected signed integer)"
-                    ))
-                })
+                tc_signed("cbs", key, s)
             };
             match key {
                 "idleslope" => {
@@ -5657,9 +5982,7 @@ impl SkbprioConfig {
                     let s = params.get(i + 1).copied().ok_or_else(|| {
                         Error::invalid_message("skbprio: `limit` requires a value".to_string())
                     })?;
-                    cfg.limit = s.parse().map_err(|_| {
-                        Error::invalid_message(format!("skbprio: invalid limit `{s}`"))
-                    })?;
+                    cfg.limit = tc_size("skbprio", "limit", s)?.into();
                     i += 2;
                 }
                 other => {
@@ -6085,11 +6408,7 @@ impl HhfConfig {
                 })
             };
             let parse_u32 = |s: &str| -> Result<u32> {
-                s.parse::<u32>().map_err(|_| {
-                    Error::invalid_message(format!(
-                        "hhf: invalid {key} `{s}` (expected unsigned integer)"
-                    ))
-                })
+                tc_unsigned("hhf", key, s)
             };
             let parse_bytes = |s: &str| -> Result<crate::util::Bytes> {
                 crate::util::parse::get_size(s)
@@ -6612,6 +6931,56 @@ pub enum CakeAckFilter {
     Aggressive,
 }
 
+/// The kernel's number for each cake mode and back, for comparing a
+/// config with a live qdisc and reading one back (#1000).
+macro_rules! cake_kernel_values {
+    ($ty:ident { $($variant:ident => $value:ident),* $(,)? }) => {
+        impl $ty {
+            pub(crate) fn to_kernel(self) -> u32 {
+                use super::types::tc::qdisc::cake::*;
+                match self {
+                    $(Self::$variant => $value,)*
+                }
+            }
+
+            pub(crate) fn from_kernel(value: u32) -> Option<Self> {
+                use super::types::tc::qdisc::cake::*;
+                match value {
+                    $($value => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+cake_kernel_values!(CakeDiffserv {
+    Diffserv3 => CAKE_DIFFSERV_DIFFSERV3,
+    Diffserv4 => CAKE_DIFFSERV_DIFFSERV4,
+    Diffserv8 => CAKE_DIFFSERV_DIFFSERV8,
+    Besteffort => CAKE_DIFFSERV_BESTEFFORT,
+    Precedence => CAKE_DIFFSERV_PRECEDENCE,
+});
+cake_kernel_values!(CakeFlowMode {
+    Flowblind => CAKE_FLOW_NONE,
+    Srchost => CAKE_FLOW_SRC_IP,
+    Dsthost => CAKE_FLOW_DST_IP,
+    Hosts => CAKE_FLOW_HOSTS,
+    Flows => CAKE_FLOW_FLOWS,
+    DualSrchost => CAKE_FLOW_DUAL_SRC,
+    DualDsthost => CAKE_FLOW_DUAL_DST,
+    Triple => CAKE_FLOW_TRIPLE,
+});
+cake_kernel_values!(CakeAtmMode {
+    None => CAKE_ATM_NONE,
+    Atm => CAKE_ATM_ATM,
+    Ptm => CAKE_ATM_PTM,
+});
+cake_kernel_values!(CakeAckFilter {
+    Disabled => CAKE_ACK_NONE,
+    Filter => CAKE_ACK_FILTER,
+    Aggressive => CAKE_ACK_AGGRESSIVE,
+});
+
 /// CAKE (Common Applications Kept Enhanced) qdisc configuration.
 ///
 /// The most-used modern AQM qdisc on real-world deployments —
@@ -6647,7 +7016,7 @@ pub enum CakeAckFilter {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CakeConfig {
     /// Bandwidth shaping limit. `None` = unlimited (let cake autorate).
     pub bandwidth: Option<crate::util::Rate>,
@@ -6942,6 +7311,24 @@ impl CakeConfig {
                     })?);
                     i += 2;
                 }
+                // tc's names for a round-trip time (`q_cake.c`). Each sets
+                // the target too, to a twentieth, which is what an unset
+                // target is sent as.
+                preset @ ("datacentre" | "lan" | "metro" | "regional" | "internet" | "oceanic" | "satellite"
+                | "interplanetary") => {
+                    cfg.rtt = Some(match preset {
+                        "datacentre" => Duration::from_micros(100),
+                        "lan" => Duration::from_millis(1),
+                        "metro" => Duration::from_millis(10),
+                        "regional" => Duration::from_millis(30),
+                        "internet" => Duration::from_millis(100),
+                        "oceanic" => Duration::from_millis(300),
+                        "satellite" => Duration::from_secs(1),
+                        _ => Duration::from_secs(1000),
+                    });
+                    cfg.target = None;
+                    i += 1;
+                }
                 "target" => {
                     let s = need_value()?;
                     cfg.target = Some(crate::util::parse::get_time(s).map_err(|_| {
@@ -7204,43 +7591,16 @@ impl CakeConfig {
         }
         let diffserv = self.diffserv_mode.or(change.then_some(CakeDiffserv::Diffserv3));
         if let Some(mode) = diffserv {
-            let v = match mode {
-                CakeDiffserv::Diffserv3 => CAKE_DIFFSERV_DIFFSERV3,
-                CakeDiffserv::Diffserv4 => CAKE_DIFFSERV_DIFFSERV4,
-                CakeDiffserv::Diffserv8 => CAKE_DIFFSERV_DIFFSERV8,
-                CakeDiffserv::Besteffort => CAKE_DIFFSERV_BESTEFFORT,
-                CakeDiffserv::Precedence => CAKE_DIFFSERV_PRECEDENCE,
-            };
-            builder.append_attr_u32(TCA_CAKE_DIFFSERV_MODE, v);
+            builder.append_attr_u32(TCA_CAKE_DIFFSERV_MODE, mode.to_kernel());
         }
         if let Some(mode) = self.flow_mode.or(change.then_some(CakeFlowMode::Triple)) {
-            let v = match mode {
-                CakeFlowMode::Flowblind => CAKE_FLOW_NONE,
-                CakeFlowMode::Srchost => CAKE_FLOW_SRC_IP,
-                CakeFlowMode::Dsthost => CAKE_FLOW_DST_IP,
-                CakeFlowMode::Hosts => CAKE_FLOW_HOSTS,
-                CakeFlowMode::Flows => CAKE_FLOW_FLOWS,
-                CakeFlowMode::DualSrchost => CAKE_FLOW_DUAL_SRC,
-                CakeFlowMode::DualDsthost => CAKE_FLOW_DUAL_DST,
-                CakeFlowMode::Triple => CAKE_FLOW_TRIPLE,
-            };
-            builder.append_attr_u32(TCA_CAKE_FLOW_MODE, v);
+            builder.append_attr_u32(TCA_CAKE_FLOW_MODE, mode.to_kernel());
         }
         if let Some(mode) = self.atm_mode.or(change.then_some(CakeAtmMode::None)) {
-            let v = match mode {
-                CakeAtmMode::None => CAKE_ATM_NONE,
-                CakeAtmMode::Atm => CAKE_ATM_ATM,
-                CakeAtmMode::Ptm => CAKE_ATM_PTM,
-            };
-            builder.append_attr_u32(TCA_CAKE_ATM, v);
+            builder.append_attr_u32(TCA_CAKE_ATM, mode.to_kernel());
         }
         if let Some(mode) = self.ack_filter.or(change.then_some(CakeAckFilter::Disabled)) {
-            let v = match mode {
-                CakeAckFilter::Disabled => CAKE_ACK_NONE,
-                CakeAckFilter::Filter => CAKE_ACK_FILTER,
-                CakeAckFilter::Aggressive => CAKE_ACK_AGGRESSIVE,
-            };
-            builder.append_attr_u32(TCA_CAKE_ACK_FILTER, v);
+            builder.append_attr_u32(TCA_CAKE_ACK_FILTER, mode.to_kernel());
         }
         // The flags are sent whether on or off: `cake_change` keeps one it
         // is not sent, so a replace could never turn one off, and
@@ -7918,9 +8278,7 @@ impl TaprioConfig {
                 }
                 "txtime-delay" => {
                     let s = need_value()?;
-                    cfg.txtime_delay = s.parse().map_err(|_| {
-                        Error::invalid_message(format!("taprio: invalid txtime-delay `{s}`"))
-                    })?;
+                    cfg.txtime_delay = tc_unsigned("taprio", key, s)?;
                     i += 2;
                 }
                 "txtime-assist" => {
@@ -7941,14 +8299,8 @@ impl TaprioConfig {
                 }
                 "flags" => {
                     let s = need_value()?;
-                    let trimmed = s.strip_prefix("0x").unwrap_or(s);
-                    cfg.flags = u32::from_str_radix(trimmed, 16)
-                        .or_else(|_| s.parse::<u32>())
-                        .map_err(|_| {
-                            Error::invalid_message(format!(
-                                "taprio: invalid flags `{s}` (expected hex u32 or decimal)"
-                            ))
-                        })?;
+                    // Base 0, as tc reads it: `10` is ten, where this read 0x10.
+                    cfg.flags = tc_unsigned("taprio", key, s)?;
                     i += 2;
                 }
                 "sched-entry" => {
@@ -8016,11 +8368,7 @@ fn parse_taprio_sched_entry(
             "taprio: invalid sched-entry gate mask `{mask_s}` (expected hex)"
         ))
     })?;
-    let interval = interval_s.parse::<u32>().map_err(|_| {
-        Error::invalid_message(format!(
-            "taprio: invalid sched-entry interval `{interval_s}` (expected u32 ns)"
-        ))
-    })?;
+    let interval = tc_unsigned("taprio", "sched-entry interval", interval_s)?;
     Ok(TaprioSchedEntry::new(cmd, mask, interval))
 }
 
@@ -8359,11 +8707,7 @@ impl EtfConfig {
             match key {
                 "delta" => {
                     let s = need_value()?;
-                    cfg.delta = s.parse().map_err(|_| {
-                        Error::invalid_message(format!(
-                            "etf: invalid delta `{s}` (expected signed integer ns)"
-                        ))
-                    })?;
+                    cfg.delta = tc_signed("etf", key, s)?;
                     i += 2;
                 }
                 "clockid" => {
@@ -8406,20 +8750,23 @@ impl EtfConfig {
     }
 }
 
-/// Map a clock-ID name to its libc constant; otherwise parse as a
-/// bare integer. The named constants come from `<time.h>` and match
-/// what `tc(8)` accepts.
+/// A clock id: a name from `<time.h>`, or a bare integer. As tc(8) reads
+/// a name (`get_clockid`), the `CLOCK_` prefix is optional and case does
+/// not matter: `tai`, `TAI` and `clock_tai` are `CLOCK_TAI`. tc knows four
+/// names and no integers; the other two names and the integer are nlink's.
 fn parse_etf_clockid(s: &str) -> Result<i32> {
-    Ok(match s {
+    let upper = s.to_ascii_uppercase();
+    let name = if upper.starts_with("CLOCK_") { upper } else { format!("CLOCK_{upper}") };
+    Ok(match name.as_str() {
         "CLOCK_REALTIME" => libc::CLOCK_REALTIME,
         "CLOCK_MONOTONIC" => libc::CLOCK_MONOTONIC,
         "CLOCK_PROCESS_CPUTIME_ID" => libc::CLOCK_PROCESS_CPUTIME_ID,
         "CLOCK_THREAD_CPUTIME_ID" => libc::CLOCK_THREAD_CPUTIME_ID,
         "CLOCK_BOOTTIME" => libc::CLOCK_BOOTTIME,
         "CLOCK_TAI" => libc::CLOCK_TAI,
-        other => other.parse::<i32>().map_err(|_| {
+        _ => s.parse::<i32>().map_err(|_| {
             Error::invalid_message(format!(
-                "etf: invalid clockid `{other}` (expected name like CLOCK_TAI or bare integer)"
+                "etf: invalid clockid `{s}` (expected name like CLOCK_TAI or bare integer)"
             ))
         })?,
     })
@@ -12467,6 +12814,176 @@ mod tests {
         assert!(err.to_string().contains("invalid target"));
     }
 
+    /// #1001: tc reads some numbers in base 0, some as sizes and the rest
+    /// in base 10; what each reads is what tc 6.15 installed.
+    #[test]
+    fn numbers_are_read_in_tcs_bases() {
+        assert_eq!(tc_unsigned("k", "v", "010").unwrap(), 8);
+        assert_eq!(tc_unsigned("k", "v", "0x10").unwrap(), 16);
+        assert_eq!(tc_unsigned("k", "v", "0X1f").unwrap(), 31);
+        assert_eq!(tc_unsigned("k", "v", "10").unwrap(), 10);
+        assert_eq!(tc_unsigned("k", "v", "0").unwrap(), 0);
+        assert_eq!(tc_unsigned("k", "v", "+7").unwrap(), 7);
+        for bad in ["08", "0x", "0xg", "-1", "0x-1", "0-1", "++1", "", "1k", "4294967296"] {
+            let err = tc_unsigned("k", "v", bad).unwrap_err().to_string();
+            assert!(err.contains("k: invalid v"), "{bad}: {err}");
+        }
+        assert_eq!(tc_signed("k", "v", "-010").unwrap(), -8);
+        assert_eq!(tc_signed("k", "v", "-0x10").unwrap(), -16);
+        assert_eq!(tc_signed("k", "v", "+12").unwrap(), 12);
+        assert_eq!(tc_signed("k", "v", "-2147483648").unwrap(), i32::MIN);
+        for bad in ["--1", "-+1", "2147483648", "-", "1.5"] {
+            assert!(tc_signed("k", "v", bad).is_err(), "{bad}");
+        }
+        assert_eq!(tc_size("k", "v", "010").unwrap(), 10);
+        assert_eq!(tc_size("k", "v", "0x10").unwrap(), 16);
+        assert_eq!(tc_size("k", "v", "1k").unwrap(), 1024);
+        assert!(tc_size("k", "v", "-1").is_err() && tc_size("k", "v", "8gb").is_err());
+
+        // Base 0.
+        assert_eq!(FqCodelConfig::parse_params(&["flows", "0100", "quantum", "0x200"]).unwrap().flows, Some(64));
+        assert_eq!(NetemConfig::parse_params(&["delay", "1ms", "reorder", "50%", "gap", "010"]).unwrap().gap, 8);
+        let netem = NetemConfig::parse_params(&["rate", "1mbit", "010", "0x10", "-010"]).unwrap();
+        assert_eq!((netem.rate_packet_overhead, netem.rate_cell_size, netem.rate_cell_overhead), (8, 16, -8));
+        assert_eq!(SfqConfig::parse_params(&["perturb", "-010", "divisor", "0x100"]).unwrap().perturb, -8);
+        assert_eq!(EtfConfig::parse_params(&["delta", "0x100"]).unwrap().delta, 256);
+        assert_eq!(CbsConfig::parse_params(&["sendslope", "-0x10"]).unwrap().sendslope, -16);
+        // A size.
+        assert_eq!(PfifoConfig::parse_params(&["limit", "010"]).unwrap().limit.map(|l| l.as_u32()), Some(10));
+        assert_eq!(NetemConfig::parse_params(&["limit", "0x10"]).unwrap().limit.as_u32(), 16);
+        // Base 10: a leading 0 changes nothing, and `0x` is an error.
+        assert_eq!(PrioConfig::parse_params(&["bands", "010"]).unwrap().bands, 10);
+        assert!(PrioConfig::parse_params(&["bands", "0x10"]).is_err());
+        assert_eq!(CakeConfig::parse_params(&["overhead", "010"]).unwrap().overhead, Some(10));
+        assert!(CakeConfig::parse_params(&["overhead", "0x10"]).is_err());
+        assert_eq!(GredConfig::parse_params(&["setup", "vqs", "010"]).unwrap().virtual_queues, Some(10));
+        assert!(GredConfig::parse_params(&["setup", "vqs", "0x4"]).is_err());
+        // taprio's flags are base 0; they were read as hex, so `10` was 16.
+        let taprio = ["sched-entry", "S", "01", "0x493e0", "flags", "02", "txtime-delay", "010"];
+        let taprio = TaprioConfig::parse_params(&taprio).unwrap();
+        assert_eq!((taprio.flags, taprio.txtime_delay), (2, 8));
+        assert_eq!(TaprioConfig::parse_params(&["flags", "10"]).unwrap().flags, 10);
+    }
+
+    /// #1001: a clock by tc's names, the prefix optional and the case free.
+    #[test]
+    fn a_clock_is_named_as_tc_names_it() {
+        for name in ["CLOCK_TAI", "TAI", "tai", "clock_tai", "Clock_Tai"] {
+            assert_eq!(EtfConfig::parse_params(&["clockid", name]).unwrap().clockid, libc::CLOCK_TAI, "{name}");
+            assert_eq!(TaprioConfig::parse_params(&["clockid", name]).unwrap().clockid, libc::CLOCK_TAI, "{name}");
+        }
+        for (name, id) in [
+            ("realtime", libc::CLOCK_REALTIME),
+            ("Monotonic", libc::CLOCK_MONOTONIC),
+            ("BOOTTIME", libc::CLOCK_BOOTTIME),
+            ("11", 11),
+        ] {
+            assert_eq!(EtfConfig::parse_params(&["clockid", name]).unwrap().clockid, id, "{name}");
+        }
+        for bad in ["CLOCK_", "clock", "taii", "CLOCK_CLOCK_TAI", ""] {
+            assert!(EtfConfig::parse_params(&["clockid", bad]).is_err(), "{bad}");
+        }
+        let err = TaprioConfig::parse_params(&["clockid", "nope"]).unwrap_err().to_string();
+        assert!(err.contains("taprio: invalid clockid `nope`"), "{err}");
+    }
+
+    /// #1001: cake's names for a round-trip time, from `q_cake.c`.
+    #[test]
+    fn cake_reads_tcs_rtt_names() {
+        for (name, us) in [
+            ("datacentre", 100),
+            ("lan", 1_000),
+            ("metro", 10_000),
+            ("regional", 30_000),
+            ("internet", 100_000),
+            ("oceanic", 300_000),
+            ("satellite", 1_000_000),
+            ("interplanetary", 1_000_000_000),
+        ] {
+            let cfg = CakeConfig::parse_params(&[name]).unwrap();
+            assert_eq!((cfg.rtt, cfg.target), (Some(Duration::from_micros(us)), None), "{name}");
+        }
+        // The last word wins, and a name takes back an earlier target.
+        let cfg = CakeConfig::parse_params(&["rtt", "7ms", "target", "1ms", "metro"]).unwrap();
+        assert_eq!((cfg.rtt, cfg.target), (Some(Duration::from_millis(10)), None));
+        let cfg = CakeConfig::parse_params(&["metro", "rtt", "7ms"]).unwrap();
+        assert_eq!(cfg.rtt, Some(Duration::from_millis(7)));
+        assert!(CakeConfig::parse_params(&["datacenter"]).unwrap_err().to_string().contains("cake: unknown token"));
+    }
+
+    /// #1001: pfifo_head_drop is a pfifo under another kind.
+    #[test]
+    fn pfifo_head_drop_is_a_pfifo_by_another_name() {
+        use crate::util::Packets;
+        let cfg = PfifoHeadDropConfig::parse_params(&["limit", "50"]).unwrap();
+        assert_eq!(cfg, PfifoHeadDropConfig::new().limit(Packets::new(50)).build());
+        assert_eq!(cfg.kind(), "pfifo_head_drop");
+        assert_eq!(qdisc_option_bytes(&cfg), qdisc_option_bytes(&PfifoConfig::new().limit(Packets::new(50))));
+        let bare = PfifoHeadDropConfig::parse_params(&[]).unwrap();
+        assert!(!bare.has_options() && qdisc_option_bytes(&bare).is_empty());
+        for bad in [&["limit"][..], &["limit", "x"], &["bogus"], &["limit", "5", "extra"]] {
+            let err = PfifoHeadDropConfig::parse_params(bad).unwrap_err().to_string();
+            assert!(err.contains("pfifo_head_drop: "), "{bad:?}: {err}");
+        }
+    }
+
+    /// #1001: a GRED virtual queue's line, and what it sends.
+    #[test]
+    fn a_gred_virtual_queue_reads_tcs_line_and_sends_tcs_attributes() {
+        use crate::netlink::types::tc::qdisc::gred;
+        use crate::util::{Bytes, Rate};
+        let line = "limit 60kb min 15kb max 45kb avpkt 1000 burst 20 bandwidth 10mbit DP 1 probability 0.02 prio 2 ecn";
+        let cfg = GredVqConfig::parse_params(&line.split(' ').collect::<Vec<_>>()).unwrap();
+        let built = GredVqConfig::new(1, Bytes::kib(60), Bytes::kib(15), Bytes::kib(45), Bytes::new(1000))
+            .burst(20)
+            .bandwidth(Rate::mbit(10))
+            .prio(2)
+            .ecn(true);
+        assert_eq!(cfg, built);
+        let attrs = qdisc_option_attrs(&cfg);
+        let parms = &attrs[&gred::TCA_GRED_PARMS];
+        assert_eq!(parms.len(), 52);
+        let word = |i: usize| u32::from_ne_bytes(parms[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!((word(0), word(1), word(2), word(3)), (61_440, 15_360, 46_080, 1));
+        // Wlog, Plog, Scell_log as tc 6.15 derived them for this line
+        // (`tc -d`: ewma 3, Scell_log 13), then the priority.
+        assert_eq!((parms[40], parms[42], parms[43]), (3, 13, 2));
+        assert_eq!(attrs[&gred::TCA_GRED_STAB].len(), 256);
+        assert_eq!(attrs[&gred::TCA_GRED_MAX_P], 85_899_345u32.to_ne_bytes());
+        // VQ_LIST { VQ_ENTRY { VQ_DP = 1, VQ_FLAGS = ECN } }.
+        let list = &attrs[&gred::TCA_GRED_VQ_LIST];
+        let u16_at = |i: usize| u16::from_ne_bytes([list[i], list[i + 1]]);
+        let u32_at = |i: usize| u32::from_ne_bytes(list[i..i + 4].try_into().unwrap());
+        assert_eq!((u16_at(0), u16_at(2) & 0x3fff), (20, gred::TCA_GRED_VQ_ENTRY));
+        assert_eq!((u16_at(6), u32_at(8)), (gred::TCA_GRED_VQ_DP, 1));
+        assert_eq!((u16_at(14), u32_at(16)), (gred::TCA_GRED_VQ_FLAGS, 1));
+        // The burst and the bandwidth default as tc's do.
+        let bare = GredVqConfig::new(1, Bytes::kib(60), Bytes::kib(15), Bytes::kib(45), Bytes::new(1000));
+        let with = bare.clone().burst(25).bandwidth(Rate::mbit(10));
+        assert_eq!(qdisc_option_bytes(&bare), qdisc_option_bytes(&with));
+
+        let refused = |line: &str| {
+            GredVqConfig::parse_params(&line.split(' ').collect::<Vec<_>>()).unwrap_err().to_string()
+        };
+        assert!(refused("limit 60kb min 15kb max 45kb avpkt 1000").contains("needs `vq`"));
+        assert!(refused("vq 1 limit 60kb min 15kb max 45kb").contains("needs `vq`"));
+        assert!(refused("vq 16 limit 60kb min 15kb max 45kb avpkt 1000").contains("invalid vq"));
+        assert!(refused("vq 0x1 limit 60kb min 15kb max 45kb avpkt 1000").contains("invalid vq"));
+        assert!(refused("setup vqs 4").contains("GredConfig"));
+        assert!(refused("vq 1 limit").contains("requires a value"));
+        assert!(refused("vq 1 bogus").contains("unknown token `bogus`"));
+        assert!(refused("vq 1 probability 2").contains("gred: invalid probability"));
+        // And the setup names the queue's config for the queue's words.
+        assert!(GredConfig::parse_params(&["vq", "1"]).unwrap_err().to_string().contains("GredVqConfig"));
+        // Nothing is sent for a queue the kernel would make a black hole.
+        let mut b = MessageBuilder::new(0, 0);
+        let zero = GredVqConfig::new(1, Bytes::new(0), Bytes::kib(15), Bytes::kib(45), Bytes::new(1000));
+        assert!(zero.write_options(&mut b).is_err());
+        let mut past = bare;
+        past.vq = 16;
+        assert!(past.write_options(&mut b).is_err());
+    }
+
     /// What tc(8)'s own `tc_red.c` computes (built and run against this
     /// clock as an oracle, #819): the STAB as the indices where its value
     /// steps up by one, then 31 at 255.
@@ -12515,6 +13032,13 @@ mod tests {
             rest = &rest[len.next_multiple_of(4).min(rest.len())..];
         }
         attrs
+    }
+
+    /// The options a qdisc config writes, as bytes.
+    fn qdisc_option_bytes(cfg: &impl QdiscConfig) -> Vec<u8> {
+        let mut b = MessageBuilder::new(0, 0);
+        cfg.write_options(&mut b).unwrap();
+        b.finish()[16..].to_vec()
     }
 
     #[test]
@@ -12644,13 +13168,10 @@ mod tests {
     }
 
     #[test]
-    fn gred_parse_params_per_vq_tokens_not_modelled() {
-        for tok in ["min", "max", "avpkt", "bandwidth", "DP", "probability", "prio"] {
+    fn gred_setup_names_the_queues_config_for_a_queues_words() {
+        for tok in ["min", "max", "avpkt", "burst", "bandwidth", "vq", "DP", "probability", "prio"] {
             let err = GredConfig::parse_params(&[tok, "1"]).unwrap_err();
-            assert!(
-                err.to_string().contains("not modelled"),
-                "expected not-modelled for per-VQ `{tok}`, got: {err}"
-            );
+            assert!(err.to_string().contains("GredVqConfig"), "per-VQ `{tok}`: {err}");
         }
     }
 

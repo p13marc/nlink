@@ -340,8 +340,6 @@ crates/nlink/src/netlink/nftables/connection.rs::list_objects
 crates/nlink/src/netlink/nftables/connection.rs::stream_rules
 crates/nlink/src/netlink/pool/inner.rs::build_async
 crates/nlink/src/netlink/pool/inner.rs::for_namespace
-crates/nlink/src/netlink/ratelimit.rs::remove_egress
-crates/nlink/src/netlink/ratelimit.rs::remove_ingress
 crates/nlink/src/netlink/route_resync.rs::rtnetlink_snapshot
 crates/nlink/src/netlink/sockdiag.rs::destroy_matching
 crates/nlink/src/netlink/sockdiag.rs::destroy_tcp_socket
@@ -360,7 +358,6 @@ crates/nlink/src/netlink/tc.rs::apply_netem
 crates/nlink/src/netlink/tc.rs::apply_netem_by_index
 crates/nlink/src/netlink/tc.rs::change_class
 crates/nlink/src/netlink/tc.rs::change_class_by_index
-crates/nlink/src/netlink/tc.rs::change_qdisc
 crates/nlink/src/netlink/tc.rs::change_qdisc_by_index
 crates/nlink/src/netlink/tc.rs::change_qdisc_by_index_full
 crates/nlink/src/netlink/tc.rs::change_qdisc_full

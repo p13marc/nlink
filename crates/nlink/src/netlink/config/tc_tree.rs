@@ -311,13 +311,8 @@ fn class_attrs(live: &TcMessage) -> BTreeMap<u16, &[u8]> {
 /// A live HFSC class's curves: real-time, link-sharing, upper-limit. The
 /// kernel reports the ones the class has.
 fn live_hfsc_curves(live: &TcMessage) -> [Option<(u32, u32, u32)>; 3] {
-    use crate::netlink::types::tc::qdisc::hfsc::{TCA_HFSC_FSC, TCA_HFSC_RSC, TCA_HFSC_USC};
-    use zerocopy::FromBytes;
-    let attrs = class_attrs(live);
-    [TCA_HFSC_RSC, TCA_HFSC_FSC, TCA_HFSC_USC].map(|id| {
-        let (c, _) = TcServiceCurve::read_from_prefix(attrs.get(&id)?).ok()?;
-        Some((c.m1, c.d, c.m2))
-    })
+    let live = crate::netlink::tc_options::parse_hfsc_class_options(live.raw_options().unwrap_or(&[]));
+    [live.rt, live.ls, live.ul].map(|curve| curve.map(|c| (c.m1, c.d, c.m2)))
 }
 
 impl ClassSpec {

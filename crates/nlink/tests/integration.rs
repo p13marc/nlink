@@ -343,6 +343,10 @@ mod recipes_echo;
 #[path = "integration/tc_tree.rs"]
 mod tc_tree;
 
+// codel, fq, fq_pie and cake as declarations, against tc (#1000).
+#[path = "integration/declared_qdisc_kinds.rs"]
+mod declared_qdisc_kinds;
+
 // `Stack::plan_in` → `StackPlan::apply`: one diff of every layer (#519).
 #[path = "integration/stack_plan.rs"]
 mod stack_plan;

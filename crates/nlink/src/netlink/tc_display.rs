@@ -24,8 +24,8 @@ use std::fmt::{self, Display, Formatter, Write as _};
 use std::time::Duration;
 
 use super::tc_options::{
-    CakeOptions, FqCodelOptions, FqPieOptions, HtbOptions, NetemLossModel, NetemOptions,
-    PrioOptions, QdiscOptions, SfqOptions, TbfOptions,
+    CakeOptions, CodelOptions, FqCodelOptions, FqOptions, FqPieOptions, HtbOptions,
+    NetemLossModel, NetemOptions, PrioOptions, QdiscOptions, SfqOptions, TbfOptions,
 };
 use crate::util::{Percent, Rate};
 
@@ -122,6 +122,8 @@ impl Display for QdiscOptions {
             Self::Sfq(o) => o.fmt(f),
             Self::FqPie(o) => o.fmt(f),
             Self::Cake(o) => o.fmt(f),
+            Self::Codel(o) => o.fmt(f),
+            Self::Fq(o) => o.fmt(f),
             Self::Unknown(_) => Ok(()),
         }
     }
@@ -275,6 +277,57 @@ impl Display for FqCodelOptions {
     }
 }
 
+impl Display for CodelOptions {
+    /// codel as tc(8) takes it (#1000). Times are those that land on the
+    /// kernel's 1.024 µs units, as for fq_codel.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let codel = |us| micros(quantised_us(us, 10));
+        let mut w = Words::new();
+        w.pair("limit", self.limit);
+        w.pair("target", codel(self.target_us));
+        w.pair("interval", codel(self.interval_us));
+        if let Some(ce) = self.ce_threshold_us {
+            w.pair("ce_threshold", codel(ce));
+        }
+        w.push(if self.ecn { "ecn" } else { "noecn" });
+        w.fmt(f)
+    }
+}
+
+impl Display for FqOptions {
+    /// fq as tc(8) takes it (#1000). `refill_delay` is kept in jiffies and
+    /// reported exactly; the bands' priomap and weights are not printed.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut w = Words::new();
+        w.pair("limit", self.limit);
+        w.pair("flow_limit", self.flow_limit);
+        w.pair("buckets", self.buckets());
+        w.pair("orphan_mask", self.orphan_mask);
+        w.pair("quantum", self.quantum);
+        w.pair("initial_quantum", self.initial_quantum);
+        if let Some(rate) = self.maxrate() {
+            w.pair("maxrate", rate);
+        }
+        w.pair(
+            "low_rate_threshold",
+            Rate::bytes_per_sec(u64::from(self.low_rate_threshold)),
+        );
+        w.pair("refill_delay", micros(self.refill_delay_us));
+        if let Some(ce) = self.ce_threshold_us {
+            w.pair("ce_threshold", micros(ce));
+        }
+        w.pair("timer_slack", time(self.timer_slack()));
+        w.pair("horizon", micros(self.horizon_us));
+        w.push(if self.horizon_drop {
+            "horizon_drop"
+        } else {
+            "horizon_cap"
+        });
+        w.push(if self.pacing { "pacing" } else { "nopacing" });
+        w.fmt(f)
+    }
+}
+
 impl Display for FqPieOptions {
     /// fq_pie as tc(8) takes it. The target lands on the kernel's 64 ns
     /// ticks; `tupdate` is kept in jiffies and reported exactly.
@@ -325,14 +378,37 @@ impl Display for TbfOptions {
     /// kernel keeps as the same transmission time: it reports a bucket only
     /// as ticks, which read back a few bytes short (32768 at 10 gbit reads
     /// as 32719). `mtu` prints only with a peak rate, which it belongs to.
+    /// A framed tbf prints its `overhead`, `mpu` and `linklayer atm`, and
+    /// its buckets without the framing the kernel reports them with;
+    /// before #1002 the text of one installed an unframed tbf.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // The kernel charges a bucket as it charges a packet, so a framed
+        // tbf reports its buckets framed: 10240 bytes with an overhead of
+        // 10 on ATM read as 11342. The words are what was given.
+        let framing = (self.overhead, self.mpu, self.linklayer);
+        let bucket = |rate: u64, reported: u32| {
+            if framing == super::psched::UNFRAMED {
+                tbf_bucket(rate, reported)
+            } else {
+                super::psched::tbf_bucket_declared(rate, reported, framing)
+            }
+        };
         let mut w = Words::new();
         w.pair("rate", Rate::bytes_per_sec(self.rate));
-        w.pair("burst", tbf_bucket(self.rate, self.burst));
+        w.pair("burst", bucket(self.rate, self.burst));
         w.pair("limit", self.limit);
         if self.peakrate > 0 {
             w.pair("peakrate", Rate::bytes_per_sec(self.peakrate));
-            w.pair("mtu", tbf_bucket(self.peakrate, self.mtu));
+            w.pair("mtu", bucket(self.peakrate, self.mtu));
+        }
+        if self.overhead != 0 {
+            w.pair("overhead", self.overhead);
+        }
+        if self.mpu != 0 {
+            w.pair("mpu", self.mpu);
+        }
+        if self.linklayer == super::psched::LinkLayer::Atm {
+            w.pair("linklayer", "atm");
         }
         w.fmt(f)
     }

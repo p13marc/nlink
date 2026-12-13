@@ -20,8 +20,9 @@ use super::QdiscSpec;
 use crate::{
     netlink::{
         tc::{
-            DrrConfig, FqCodelConfig, HfscConfig, HtbQdiscConfig, NetemConfig, NetemSlot,
-            PrioConfig, QfqConfig, SfqConfig, TbfConfig,
+            CakeAckFilter, CakeAtmMode, CakeConfig, CakeDiffserv, CakeFlowMode, CodelConfig,
+            DrrConfig, FqCodelConfig, FqConfig, FqPieConfig, HfscConfig, HtbQdiscConfig,
+            NetemConfig, NetemSlot, PrioConfig, QfqConfig, SfqConfig, TbfConfig,
         },
         tc_options::NetemLossModel,
     },
@@ -48,6 +49,10 @@ pub(super) enum Repr {
     Hfsc(HfscRepr),
     Drr,
     Qfq,
+    Codel(CodelRepr),
+    Fq(FqRepr),
+    FqPie(FqPieRepr),
+    Cake(CakeRepr),
     Ingress,
     Clsact,
     KernelDefault,
@@ -603,6 +608,397 @@ pub(super) struct HfscRepr {
     default_class: Option<u16>,
 }
 
+/// codel (#1000).
+#[derive(Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct CodelRepr {
+    /// Packets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<Packets>,
+    #[serde(with = "option_duration", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::util::serde_units::HumanDuration>")
+    )]
+    target: Option<Duration>,
+    #[serde(with = "option_duration", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::util::serde_units::HumanDuration>")
+    )]
+    interval: Option<Duration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ecn: Option<bool>,
+    #[serde(with = "option_duration", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::util::serde_units::HumanDuration>")
+    )]
+    ce_threshold: Option<Duration>,
+}
+
+impl From<&CodelConfig> for CodelRepr {
+    fn from(c: &CodelConfig) -> Self {
+        CodelRepr {
+            limit: c.limit,
+            target: c.target,
+            interval: c.interval,
+            ecn: c.ecn,
+            ce_threshold: c.ce_threshold,
+        }
+    }
+}
+
+impl From<CodelRepr> for CodelConfig {
+    fn from(r: CodelRepr) -> Self {
+        CodelConfig {
+            limit: r.limit,
+            target: r.target,
+            interval: r.interval,
+            ecn: r.ecn,
+            ce_threshold: r.ce_threshold,
+        }
+    }
+}
+
+/// fq (#1000).
+#[derive(Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct FqRepr {
+    /// Packets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<Packets>,
+    /// Packets a flow may queue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flow_limit: Option<Packets>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quantum: Option<Bytes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_quantum: Option<Bytes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maxrate: Option<Rate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    low_rate_threshold: Option<Rate>,
+    /// Kept in jiffies: 30ms is 32ms at HZ=250.
+    #[serde(with = "option_duration", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::util::serde_units::HumanDuration>")
+    )]
+    refill_delay: Option<Duration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    orphan_mask: Option<u32>,
+    #[serde(with = "option_duration", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::util::serde_units::HumanDuration>")
+    )]
+    ce_threshold: Option<Duration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pacing: Option<bool>,
+    /// Rounded up to a power of two.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buckets: Option<u32>,
+    #[serde(with = "option_duration", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::util::serde_units::HumanDuration>")
+    )]
+    horizon: Option<Duration>,
+    /// Beyond the horizon: drop (`true`) or cap (`false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    horizon_drop: Option<bool>,
+    #[serde(with = "option_duration", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::util::serde_units::HumanDuration>")
+    )]
+    timer_slack: Option<Duration>,
+}
+
+impl From<&FqConfig> for FqRepr {
+    fn from(c: &FqConfig) -> Self {
+        let bytes = |v: u32| Bytes::new(u64::from(v));
+        FqRepr {
+            limit: c.limit,
+            flow_limit: c.flow_limit,
+            quantum: c.quantum.map(bytes),
+            initial_quantum: c.initial_quantum.map(bytes),
+            maxrate: c.maxrate,
+            low_rate_threshold: c.low_rate_threshold,
+            refill_delay: c.refill_delay,
+            orphan_mask: c.orphan_mask,
+            ce_threshold: c.ce_threshold,
+            pacing: c.pacing,
+            buckets: c.buckets,
+            horizon: c.horizon,
+            horizon_drop: c.horizon_drop,
+            timer_slack: c.timer_slack,
+        }
+    }
+}
+
+impl From<FqRepr> for FqConfig {
+    fn from(r: FqRepr) -> Self {
+        FqConfig {
+            limit: r.limit,
+            flow_limit: r.flow_limit,
+            quantum: r.quantum.map(Bytes::as_u32_saturating),
+            initial_quantum: r.initial_quantum.map(Bytes::as_u32_saturating),
+            maxrate: r.maxrate,
+            low_rate_threshold: r.low_rate_threshold,
+            refill_delay: r.refill_delay,
+            orphan_mask: r.orphan_mask,
+            ce_threshold: r.ce_threshold,
+            pacing: r.pacing,
+            buckets: r.buckets,
+            horizon: r.horizon,
+            horizon_drop: r.horizon_drop,
+            timer_slack: r.timer_slack,
+        }
+    }
+}
+
+/// fq_pie (#1000).
+#[derive(Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct FqPieRepr {
+    /// Packets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<Packets>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flows: Option<u32>,
+    #[serde(with = "option_duration", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::util::serde_units::HumanDuration>")
+    )]
+    target: Option<Duration>,
+    /// Kept in jiffies: 30ms is 32ms at HZ=250.
+    #[serde(with = "option_duration", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::util::serde_units::HumanDuration>")
+    )]
+    tupdate: Option<Duration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alpha: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    beta: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quantum: Option<Bytes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_limit: Option<Bytes>,
+    /// A whole percentage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ecn_prob: Option<Percent>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ecn: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    bytemode: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    dq_rate_estimator: bool,
+}
+
+impl From<&FqPieConfig> for FqPieRepr {
+    fn from(c: &FqPieConfig) -> Self {
+        FqPieRepr {
+            limit: c.limit,
+            flows: c.flows,
+            target: c.target,
+            tupdate: c.tupdate,
+            alpha: c.alpha,
+            beta: c.beta,
+            quantum: c.quantum,
+            memory_limit: c.memory_limit,
+            ecn_prob: c.ecn_prob,
+            ecn: c.ecn,
+            bytemode: c.bytemode,
+            dq_rate_estimator: c.dq_rate_estimator,
+        }
+    }
+}
+
+impl From<FqPieRepr> for FqPieConfig {
+    fn from(r: FqPieRepr) -> Self {
+        FqPieConfig {
+            limit: r.limit,
+            flows: r.flows,
+            target: r.target,
+            tupdate: r.tupdate,
+            alpha: r.alpha,
+            beta: r.beta,
+            quantum: r.quantum,
+            memory_limit: r.memory_limit,
+            ecn_prob: r.ecn_prob,
+            ecn: r.ecn,
+            bytemode: r.bytemode,
+            dq_rate_estimator: r.dq_rate_estimator,
+        }
+    }
+}
+
+/// A cake mode under the word tc-cake(8) has for it, and its conversion
+/// to and from the config's enum.
+macro_rules! cake_words {
+    ($repr:ident for $ty:ident { $($variant:ident => $word:literal),* $(,)? }) => {
+        #[derive(Serialize, Deserialize, Clone, Copy)]
+        #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+        pub(super) enum $repr {
+            $(#[serde(rename = $word)] $variant,)*
+        }
+
+        impl From<$ty> for $repr {
+            fn from(v: $ty) -> Self {
+                match v {
+                    $($ty::$variant => Self::$variant,)*
+                }
+            }
+        }
+
+        impl From<$repr> for $ty {
+            fn from(v: $repr) -> Self {
+                match v {
+                    $($repr::$variant => Self::$variant,)*
+                }
+            }
+        }
+    };
+}
+cake_words!(CakeDiffservRepr for CakeDiffserv {
+    Diffserv3 => "diffserv3",
+    Diffserv4 => "diffserv4",
+    Diffserv8 => "diffserv8",
+    Besteffort => "besteffort",
+    Precedence => "precedence",
+});
+cake_words!(CakeFlowRepr for CakeFlowMode {
+    Flowblind => "flowblind",
+    Srchost => "srchost",
+    Dsthost => "dsthost",
+    Hosts => "hosts",
+    Flows => "flows",
+    DualSrchost => "dual-srchost",
+    DualDsthost => "dual-dsthost",
+    Triple => "triple-isolate",
+});
+cake_words!(CakeAtmRepr for CakeAtmMode {
+    None => "noatm",
+    Atm => "atm",
+    Ptm => "ptm",
+});
+cake_words!(CakeAckRepr for CakeAckFilter {
+    Disabled => "no-ack-filter",
+    Filter => "ack-filter",
+    Aggressive => "ack-filter-aggressive",
+});
+
+/// cake (#1000), its modes under tc-cake(8)'s words. What is left out is
+/// the kernel's default, and is compared as that.
+#[derive(Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct CakeRepr {
+    /// Left out: no shaping.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bandwidth: Option<Rate>,
+    #[serde(with = "option_duration", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::util::serde_units::HumanDuration>")
+    )]
+    rtt: Option<Duration>,
+    /// Left out: a twentieth of `rtt`.
+    #[serde(with = "option_duration", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(with = "Option<crate::util::serde_units::HumanDuration>")
+    )]
+    target: Option<Duration>,
+    /// Left out: raw mode, no overhead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overhead: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mpu: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_limit: Option<Bytes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fwmark: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diffserv: Option<CakeDiffservRepr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flow_mode: Option<CakeFlowRepr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    atm: Option<CakeAtmRepr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ack_filter: Option<CakeAckRepr>,
+    /// `autorate-ingress`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    autorate: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    nat: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    raw: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    wash: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ingress: bool,
+    /// Left out: on, as in the kernel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    split_gso: Option<bool>,
+}
+
+impl From<&CakeConfig> for CakeRepr {
+    fn from(c: &CakeConfig) -> Self {
+        CakeRepr {
+            bandwidth: c.bandwidth,
+            rtt: c.rtt,
+            target: c.target,
+            overhead: c.overhead,
+            mpu: c.mpu,
+            memory_limit: c.memory_limit,
+            fwmark: c.fwmark,
+            diffserv: c.diffserv_mode.map(Into::into),
+            flow_mode: c.flow_mode.map(Into::into),
+            atm: c.atm_mode.map(Into::into),
+            ack_filter: c.ack_filter.map(Into::into),
+            autorate: c.autorate,
+            nat: c.nat,
+            raw: c.raw,
+            wash: c.wash,
+            ingress: c.ingress,
+            split_gso: (!c.split_gso).then_some(false),
+        }
+    }
+}
+
+impl From<CakeRepr> for CakeConfig {
+    fn from(r: CakeRepr) -> Self {
+        CakeConfig {
+            bandwidth: r.bandwidth,
+            rtt: r.rtt,
+            target: r.target,
+            overhead: r.overhead,
+            mpu: r.mpu,
+            memory_limit: r.memory_limit,
+            fwmark: r.fwmark,
+            diffserv_mode: r.diffserv.map(Into::into),
+            flow_mode: r.flow_mode.map(Into::into),
+            atm_mode: r.atm.map(Into::into),
+            ack_filter: r.ack_filter.map(Into::into),
+            autorate: r.autorate,
+            nat: r.nat,
+            raw: r.raw,
+            wash: r.wash,
+            ingress: r.ingress,
+            split_gso: r.split_gso.unwrap_or(true),
+        }
+    }
+}
+
 impl From<&QdiscSpec> for Repr {
     fn from(s: &QdiscSpec) -> Self {
         match s {
@@ -617,6 +1013,10 @@ impl From<&QdiscSpec> for Repr {
             }),
             QdiscSpec::Drr(_) => Repr::Drr,
             QdiscSpec::Qfq(_) => Repr::Qfq,
+            QdiscSpec::Codel(c) => Repr::Codel(c.into()),
+            QdiscSpec::Fq(c) => Repr::Fq(c.into()),
+            QdiscSpec::FqPie(c) => Repr::FqPie(c.into()),
+            QdiscSpec::Cake(c) => Repr::Cake(c.into()),
             QdiscSpec::Ingress => Repr::Ingress,
             QdiscSpec::Clsact => Repr::Clsact,
             QdiscSpec::KernelDefault => Repr::KernelDefault,
@@ -637,6 +1037,10 @@ impl TryFrom<Repr> for QdiscSpec {
             Repr::Hfsc(r) => QdiscSpec::Hfsc(HfscConfig::new().default_class(r.default_class.unwrap_or(0))),
             Repr::Drr => QdiscSpec::Drr(DrrConfig::new()),
             Repr::Qfq => QdiscSpec::Qfq(QfqConfig::new()),
+            Repr::Codel(r) => QdiscSpec::Codel(r.into()),
+            Repr::Fq(r) => QdiscSpec::Fq(r.into()),
+            Repr::FqPie(r) => QdiscSpec::FqPie(r.into()),
+            Repr::Cake(r) => QdiscSpec::Cake(r.into()),
             Repr::Ingress => QdiscSpec::Ingress,
             Repr::Clsact => QdiscSpec::Clsact,
             Repr::KernelDefault => QdiscSpec::KernelDefault,
