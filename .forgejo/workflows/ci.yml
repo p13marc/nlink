@@ -63,7 +63,6 @@ jobs:
       docs: ${{ steps.classify.outputs.docs }}
       deny: ${{ steps.classify.outputs.deny }}
       semver: ${{ steps.classify.outputs.semver }}
-      machete: ${{ steps.classify.outputs.machete }}
       big_endian: ${{ steps.classify.outputs.big_endian }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
@@ -220,6 +219,15 @@ jobs:
       # A public async fn that no integration test names is in the baseline,
       # or the build fails; the baseline only shrinks.
       - run: python3 scripts/audit_test_coverage.py
+      # No unused dependency. cargo-machete reads the manifests and greps
+      # the sources, with no toolchain and no build, so it is a step here:
+      # as a job of its own it was 40 s of setup for a second's work. A
+      # prebuilt binary, run directly: `cargo install` compiled it on every
+      # run, and `cargo machete` needs cargo on the PATH.
+      - uses: https://github.com/taiki-e/install-action@v2.87.7
+        with:
+          tool: cargo-machete
+      - run: cargo-machete
 
   # Supply-chain lint (fleet standard, myserver#33): advisories, licenses,
   # bans, sources — config in deny.toml.
@@ -245,20 +253,6 @@ jobs:
       - uses: https://github.com/obi1kenobi/cargo-semver-checks-action@v2.9
         with:
           package: nlink
-
-  machete:
-    needs: changes
-    if: always() && needs.changes.outputs.machete != 'false'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@stable
-      # A prebuilt binary, as for cargo-deny: `cargo install` compiled it
-      # from source on every run.
-      - uses: https://github.com/taiki-e/install-action@v2.87.7
-        with:
-          tool: cargo-machete
-      - run: cargo machete
 
   big-endian-check:
     needs: changes

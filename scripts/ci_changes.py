@@ -28,6 +28,15 @@ What a rule may leave out is decided by what the job reads:
   doctest                    the Markdown that src/recipe_doctests.rs
                              compiles (read from that file, so a new recipe
                              is covered when it is registered)
+
+`semver` is also left out, whatever the change, once the workspace version
+is a breaking bump over the last release (the first `## [X.Y.Z]` in
+CHANGELOG.md): cargo-semver-checks infers the release type from the two
+versions, so for the rest of the cycle it allows every change and can only
+pass. It was seven minutes of runner time on every pull request for that.
+It runs between a release and the cycle's first breaking bump, where an
+accidental break is what it catches; `publish-crates.yml` gates the release
+itself.
 """
 import argparse
 import fnmatch
@@ -39,12 +48,12 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 JOBS = [
     "clippy", "test", "test_all_features", "doctest", "msrv", "docs",
-    "deny", "semver", "machete", "big_endian", "integration",
+    "deny", "semver", "big_endian", "integration",
 ]
 ALL = frozenset(JOBS)
 NONE = frozenset()
 # Everything that compiles the workspace's own targets.
-BUILD = frozenset({"clippy", "test", "test_all_features", "doctest", "msrv", "machete"})
+BUILD = frozenset({"clippy", "test", "test_all_features", "doctest", "msrv"})
 
 # First match wins. A pattern's `*` does not cross a `/`; `**` does.
 RULES = [
@@ -205,6 +214,37 @@ SELF_TEST = [
 ]
 
 
+def workspace_version():
+    """`version` in the root Cargo.toml's `[workspace.package]`."""
+    text = (ROOT / "Cargo.toml").read_text()
+    section = re.search(r"^\[workspace\.package\]$(.*?)(?=^\[|\Z)", text, re.M | re.S)
+    found = section and re.search(r'^version\s*=\s*"([^"]+)"', section.group(1), re.M)
+    return found.group(1) if found else None
+
+
+def released_version():
+    """The last release: CHANGELOG.md's first `## [X.Y.Z]` heading."""
+    try:
+        text = (ROOT / "CHANGELOG.md").read_text()
+    except OSError:
+        return None
+    found = re.search(r"^## \[(\d+\.\d+\.\d+)\]", text, re.M)
+    return found.group(1) if found else None
+
+
+def breaking_bump(version, released):
+    """Is `version` a breaking release after `released`, by Cargo's rules
+    (for 0.y.z the y is the major)? Then cargo-semver-checks allows every
+    change. Anything unreadable is not."""
+    def parts(v):
+        found = v and re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+].*)?", v)
+        return tuple(int(x) for x in found.groups()) if found else None
+    new, old = parts(version), parts(released)
+    if not new or not old or new <= old:
+        return False
+    return new[0] > old[0] or (new[0] == 0 and new[1] > old[1])
+
+
 def self_test():
     doctest = frozenset({"doctest"})
     docs = {"README.md": doctest, "docs/recipes/bridge-vlan.md": doctest, "docs/intro.md": ALL}
@@ -219,6 +259,19 @@ def self_test():
     if not real or real.get("README.md") != doctest or not any(d.startswith("docs/recipes/") for d in real):
         failed += 1
         print(f"FAIL compiled_docs(): {real}")
+    # semver is settled by a breaking bump, and only by one.
+    for version, released, expected in [
+        ("0.34.0", "0.33.0", True), ("0.33.1", "0.33.0", False), ("0.33.0", "0.33.0", False),
+        ("1.0.0", "0.33.0", True), ("1.2.0", "1.1.0", False), ("2.0.0", "1.1.0", True),
+        ("0.32.0", "0.33.0", False), ("0.34.0-rc.1", "0.33.0", True), (None, "0.33.0", False),
+        ("0.34.0", None, False),
+    ]:
+        if breaking_bump(version, released) != expected:
+            failed += 1
+            print(f"FAIL breaking_bump({version}, {released}) is not {expected}")
+    if not workspace_version() or not released_version():
+        failed += 1
+        print(f"FAIL: workspace {workspace_version()}, released {released_version()}")
     # With no list of compiled docs, Markdown is not assumed to be prose.
     if classify(["docs/recipes/x.md"], None)[0] != set(ALL):
         failed += 1
@@ -280,7 +333,7 @@ def self_test():
             print(f"FAIL: no workflow reads output `{job}`")
     if failed:
         sys.exit(f"ci_changes self-test: {failed} failed")
-    print(f"ci_changes self-test: {len(SELF_TEST) + 2} checks passed; {gated} gated outputs in {len(workflows)} workflows agree")
+    print(f"ci_changes self-test: {len(SELF_TEST) + 4} checks passed; {gated} gated outputs in {len(workflows)} workflows agree")
 
 
 def main():
@@ -305,6 +358,11 @@ def main():
         print("ci_changes: no base to compare with: every job runs", file=sys.stderr)
     else:
         needed, why = classify(paths, compiled_docs())
+    version, released = workspace_version(), released_version()
+    if "semver" in needed and breaking_bump(version, released):
+        needed.discard("semver")
+        print(f"ci_changes: semver: {version} is a breaking release after {released}, "
+              "so every change passes it; skipped", file=sys.stderr)
     if paths is not None:
         for path, rule, jobs in why:
             label = "everything" if jobs == ALL else (", ".join(j for j in JOBS if j in jobs) or "audits only")
