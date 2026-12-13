@@ -1766,10 +1766,10 @@ mod tests {
             other => panic!("message 23 is a pause change, not {other:?}"),
         }
 
-        // The user→kernel GET ids are not notifications: 11 and 15 are
-        // FEATURES_GET_REPLY and PRIVFLAGS_NTF on this side, and neither
-        // has an event of its own.
-        for cmd in [11u8, 15] {
+        // The user→kernel GET ids are not notifications: 11 is
+        // FEATURES_GET_REPLY on this side, with no event of its own, and so
+        // is 43, MM_NTF (15, PRIVFLAGS_NTF, has one since #1012).
+        for cmd in [11u8, 43] {
             assert!(matches!(one(cmd, &[]), E::Unknown { cmd: c } if c == cmd));
         }
         // A bit set cut short is not fatal and not `Unknown`: the getter's

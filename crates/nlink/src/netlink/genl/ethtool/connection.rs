@@ -10,7 +10,7 @@ use super::{
     EthtoolLinkstateAttr, EthtoolModuleEepromAttr, EthtoolPauseAttr, EthtoolRingsAttr,
     EthtoolRssAttr, EthtoolStatsAttr, EthtoolStatsGrpAttr, EthtoolStringAttr,
     EthtoolPhyAttr, EthtoolStringSet, EthtoolStringsetAttr, EthtoolStrsetAttr, EthtoolTsinfoAttr,
-    EthtoolWolAttr,
+    EthtoolWolAttr, EthtoolModuleAttr, EthtoolPlcaAttr, EthtoolDebugAttr, EthtoolPrivflagsAttr,
     WOL_MODE_NAMES,
     bitset::EthtoolBitset,
     stats_group, types::*,
@@ -71,6 +71,14 @@ const ETHTOOL_MSG_RINGS_NTF: u8 = 17;
 const ETHTOOL_MSG_CHANNELS_NTF: u8 = 19;
 const ETHTOOL_MSG_COALESCE_NTF: u8 = 21;
 const ETHTOOL_MSG_PAUSE_NTF: u8 = 23;
+const ETHTOOL_MSG_DEBUG_NTF: u8 = 8;
+const ETHTOOL_MSG_WOL_NTF: u8 = 10;
+const ETHTOOL_MSG_PRIVFLAGS_NTF: u8 = 15;
+const ETHTOOL_MSG_EEE_NTF: u8 = 25;
+const ETHTOOL_MSG_FEC_NTF: u8 = 31;
+const ETHTOOL_MSG_MODULE_NTF: u8 = 36;
+const ETHTOOL_MSG_PLCA_NTF: u8 = 41;
+const ETHTOOL_MSG_PHY_NTF: u8 = 46;
 
 impl AsyncProtocolInit for Ethtool {
     async fn resolve_async(socket: &NetlinkSocket) -> Result<Self> {
@@ -1546,7 +1554,7 @@ impl Connection<Ethtool> {
         if response.len() < GENL_HDRLEN {
             return Ok(wol);
         }
-        self.parse_wol(&response[GENL_HDRLEN..], &mut wol)?;
+        Self::parse_wol(&response[GENL_HDRLEN..], &mut wol)?;
         Ok(wol)
     }
 
@@ -1623,7 +1631,7 @@ impl Connection<Ethtool> {
         .await
     }
 
-    fn parse_wol(&self, data: &[u8], wol: &mut Wol) -> Result<()> {
+    pub(crate) fn parse_wol(data: &[u8], wol: &mut Wol) -> Result<()> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolWolAttr::Header as u16 => {
@@ -1631,14 +1639,25 @@ impl Connection<Ethtool> {
                 }
                 t if t == EthtoolWolAttr::Modes as u16 => {
                     let bitset = EthtoolBitset::parse(payload)?;
-                    // `all_names` = supported (present in the mask),
-                    // `active_names` = currently enabled (value set).
-                    wol.supported = bitset.all_names().into_iter().map(String::from).collect();
-                    wol.active = bitset
-                        .active_names()
-                        .into_iter()
-                        .map(String::from)
-                        .collect();
+                    if bitset.all_names().is_empty() {
+                        // Compact, as in a notification (#1012): no names,
+                        // but WOL's bits are fixed, `wol_mode_names` by
+                        // `WAKE_*` bit.
+                        let mut bits: Vec<(u32, bool)> = bitset.bits().collect();
+                        bits.sort_unstable();
+                        let name = |i: u32| WOL_MODE_NAMES.get(i as usize).map(|n| n.to_string());
+                        wol.supported = bits.iter().filter_map(|&(i, _)| name(i)).collect();
+                        wol.active = bits.iter().filter(|b| b.1).filter_map(|&(i, _)| name(i)).collect();
+                    } else {
+                        // `all_names` = supported (present in the mask),
+                        // `active_names` = currently enabled (value set).
+                        wol.supported = bitset.all_names().into_iter().map(String::from).collect();
+                        wol.active = bitset
+                            .active_names()
+                            .into_iter()
+                            .map(String::from)
+                            .collect();
+                    }
                 }
                 t if t == EthtoolWolAttr::Sopass as u16 && payload.len() >= 6 => {
                     let mut pass = [0u8; 6];
@@ -1677,7 +1696,7 @@ impl Connection<Ethtool> {
         if response.len() < GENL_HDRLEN {
             return Ok(eee);
         }
-        self.parse_eee(&response[GENL_HDRLEN..], &mut eee)?;
+        Self::parse_eee(&response[GENL_HDRLEN..], &mut eee)?;
         Ok(eee)
     }
 
@@ -1734,7 +1753,7 @@ impl Connection<Ethtool> {
         .await
     }
 
-    fn parse_eee(&self, data: &[u8], eee: &mut Eee) -> Result<()> {
+    pub(crate) fn parse_eee(data: &[u8], eee: &mut Eee) -> Result<()> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolEeeAttr::Header as u16 => {
@@ -1795,11 +1814,11 @@ impl Connection<Ethtool> {
         if response.len() < GENL_HDRLEN {
             return Ok(fec);
         }
-        self.parse_fec(&response[GENL_HDRLEN..], &mut fec)?;
+        Self::parse_fec(&response[GENL_HDRLEN..], &mut fec)?;
         Ok(fec)
     }
 
-    fn parse_fec(&self, data: &[u8], fec: &mut Fec) -> Result<()> {
+    pub(crate) fn parse_fec(data: &[u8], fec: &mut Fec) -> Result<()> {
         for (attr_type, payload) in AttrIter::new(data) {
             match attr_type {
                 t if t == EthtoolFecAttr::Header as u16 => {
@@ -2194,8 +2213,129 @@ impl Connection<Ethtool> {
                     pause,
                 }
             }
+            ETHTOOL_MSG_WOL_NTF => {
+                let mut wol = Wol::default();
+                skipped(cmd, Self::parse_wol(attrs, &mut wol))?;
+                EthtoolEvent::WolChanged {
+                    ifname: wol.ifname.clone(),
+                    wol,
+                }
+            }
+            ETHTOOL_MSG_EEE_NTF => {
+                let mut eee = Eee::default();
+                skipped(cmd, Self::parse_eee(attrs, &mut eee))?;
+                EthtoolEvent::EeeChanged {
+                    ifname: eee.ifname.clone(),
+                    eee,
+                }
+            }
+            ETHTOOL_MSG_FEC_NTF => {
+                let mut fec = Fec::default();
+                skipped(cmd, Self::parse_fec(attrs, &mut fec))?;
+                EthtoolEvent::FecChanged {
+                    ifname: fec.ifname.clone(),
+                    fec,
+                }
+            }
+            ETHTOOL_MSG_MODULE_NTF => {
+                let mut module = ModulePower::default();
+                skipped(cmd, Self::parse_module_power(attrs, &mut module))?;
+                EthtoolEvent::ModuleChanged {
+                    ifname: module.ifname.clone(),
+                    module,
+                }
+            }
+            ETHTOOL_MSG_PLCA_NTF => {
+                let mut plca = Plca::default();
+                skipped(cmd, Self::parse_plca(attrs, &mut plca))?;
+                EthtoolEvent::PlcaChanged {
+                    ifname: plca.ifname.clone(),
+                    plca,
+                }
+            }
+            ETHTOOL_MSG_DEBUG_NTF | ETHTOOL_MSG_PRIVFLAGS_NTF => {
+                // Both are a header and one bit set, attribute 2.
+                let mut ifname = None;
+                let mut bits = None;
+                for (attr_type, payload) in AttrIter::new(attrs) {
+                    if attr_type == EthtoolDebugAttr::Header as u16 {
+                        skipped(cmd, Self::parse_header(payload, &mut ifname, &mut None))?;
+                    } else if attr_type & !NLA_F_NESTED == EthtoolDebugAttr::Msgmask as u16 {
+                        match EthtoolBitset::parse(payload) {
+                            Ok(parsed) => bits = Some(parsed),
+                            Err(e) => skipped(cmd, Err(e))?,
+                        }
+                    }
+                }
+                let bits = bits?;
+                if cmd == ETHTOOL_MSG_DEBUG_NTF {
+                    EthtoolEvent::DebugChanged { ifname, msg_mask: bits }
+                } else {
+                    debug_assert_eq!(EthtoolPrivflagsAttr::Flags as u16, EthtoolDebugAttr::Msgmask as u16);
+                    EthtoolEvent::PrivFlagsChanged { ifname, flags: bits }
+                }
+            }
+            ETHTOOL_MSG_PHY_NTF => EthtoolEvent::PhyChanged {
+                phy: phy_from_reply(attrs),
+            },
             cmd => EthtoolEvent::Unknown { cmd },
         })
+    }
+
+    /// `ETHTOOL_MSG_MODULE_GET_REPLY` and `MODULE_NTF`.
+    pub(crate) fn parse_module_power(data: &[u8], module: &mut ModulePower) -> Result<()> {
+        for (attr_type, payload) in AttrIter::new(data) {
+            match attr_type & !NLA_F_NESTED {
+                t if t == EthtoolModuleAttr::Header as u16 => {
+                    Self::parse_header(payload, &mut module.ifname, &mut module.ifindex)?;
+                }
+                t if t == EthtoolModuleAttr::PowerModePolicy as u16 && !payload.is_empty() => {
+                    module.policy = match payload[0] {
+                        1 => Some(ModulePowerModePolicy::High),
+                        2 => Some(ModulePowerModePolicy::Auto),
+                        _ => None,
+                    };
+                }
+                t if t == EthtoolModuleAttr::PowerMode as u16 && !payload.is_empty() => {
+                    module.mode = match payload[0] {
+                        1 => Some(ModulePowerMode::Low),
+                        2 => Some(ModulePowerMode::High),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `ETHTOOL_MSG_PLCA_GET_CFG_REPLY`, `PLCA_GET_STATUS_REPLY` and
+    /// `PLCA_NTF`.
+    pub(crate) fn parse_plca(data: &[u8], plca: &mut Plca) -> Result<()> {
+        let u32_of = |p: &[u8]| p.get(..4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()));
+        for (attr_type, payload) in AttrIter::new(data) {
+            match attr_type & !NLA_F_NESTED {
+                t if t == EthtoolPlcaAttr::Header as u16 => {
+                    Self::parse_header(payload, &mut plca.ifname, &mut plca.ifindex)?;
+                }
+                t if t == EthtoolPlcaAttr::Version as u16 => {
+                    plca.version = payload.get(..2).map(|b| u16::from_ne_bytes([b[0], b[1]]));
+                }
+                t if t == EthtoolPlcaAttr::Enabled as u16 => {
+                    plca.enabled = payload.first().map(|&b| b != 0);
+                }
+                t if t == EthtoolPlcaAttr::Status as u16 => {
+                    plca.status = payload.first().map(|&b| b != 0);
+                }
+                t if t == EthtoolPlcaAttr::NodeCnt as u16 => plca.node_count = u32_of(payload),
+                t if t == EthtoolPlcaAttr::NodeId as u16 => plca.node_id = u32_of(payload),
+                t if t == EthtoolPlcaAttr::ToTmr as u16 => plca.to_timer = u32_of(payload),
+                t if t == EthtoolPlcaAttr::BurstCnt as u16 => plca.burst_count = u32_of(payload),
+                t if t == EthtoolPlcaAttr::BurstTmr as u16 => plca.burst_timer = u32_of(payload),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Parse the common header (interface name and index).
@@ -2662,5 +2802,144 @@ mod stats_parse_tests {
         let (gid, group) = found.expect("group");
         assert_eq!(gid, stats_group::RMON);
         assert_eq!(group.get(stats_index::RMON_FRAG), Some(7));
+    }
+}
+
+/// The notifications no device on the test host can send (#1012): bytes
+/// written by hand from `include/uapi/linux/ethtool_netlink.h` and
+/// `third_party/ynl-specs/ethtool.yaml`, attribute ids as numbers, bit sets
+/// compact as the kernel sends them in a notification.
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+
+    const NESTED: u16 = 1 << 15;
+
+    fn nla(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+        out.extend_from_slice(&kind.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+
+    /// `ETHTOOL_A_*_HEADER` (1): `HEADER_DEV_INDEX` (1), `HEADER_DEV_NAME` (2).
+    fn header() -> Vec<u8> {
+        let inner = [nla(1, &7u32.to_ne_bytes()), nla(2, b"sfp0\0")].concat();
+        nla(1 | NESTED, &inner)
+    }
+
+    /// A compact bit set: `BITSET_SIZE` (2), `BITSET_VALUE` (4) and
+    /// `BITSET_MASK` (5), as u32 words.
+    fn compact(kind: u16, size: u32, value: u32, mask: u32) -> Vec<u8> {
+        let inner = [
+            nla(2, &size.to_ne_bytes()),
+            nla(4, &value.to_ne_bytes()),
+            nla(5, &mask.to_ne_bytes()),
+        ]
+        .concat();
+        nla(kind | NESTED, &inner)
+    }
+
+    fn parse(cmd: u8, attrs: &[u8]) -> Option<EthtoolEvent> {
+        Connection::<Ethtool>::parse_notification(cmd, attrs)
+    }
+
+    #[test]
+    fn a_wol_notification_names_its_compact_bits() {
+        // WOL_NTF (10): MODES (2), SOPASS (3). Supported phy and magic
+        // (bits 0, 5), magic on.
+        let attrs =
+            [header(), compact(2, 8, 1 << 5, 1 | 1 << 5), nla(3, &[1, 2, 3, 4, 5, 6])].concat();
+        let Some(EthtoolEvent::WolChanged { ifname, wol }) = parse(10, &attrs) else {
+            panic!("a WolChanged");
+        };
+        assert_eq!((ifname.as_deref(), wol.ifindex), (Some("sfp0"), Some(7)));
+        assert_eq!(wol.supported, ["phy", "magic"]);
+        assert_eq!(wol.active, ["magic"]);
+        assert_eq!(wol.sopass, Some([1, 2, 3, 4, 5, 6]));
+    }
+
+    #[test]
+    fn eee_and_fec_notifications_carry_their_values() {
+        // EEE_NTF (25): ACTIVE (4), ENABLED (5), TX_LPI_ENABLED (6) u8,
+        // TX_LPI_TIMER (7) u32.
+        let attrs =
+            [header(), nla(4, &[1]), nla(5, &[1]), nla(6, &[0]), nla(7, &250u32.to_ne_bytes())]
+                .concat();
+        let Some(EthtoolEvent::EeeChanged { eee, .. }) = parse(25, &attrs) else {
+            panic!("an EeeChanged");
+        };
+        assert_eq!((eee.active, eee.enabled, eee.tx_lpi_enabled), (Some(true), Some(true), Some(false)));
+        assert_eq!(eee.tx_lpi_timer, Some(250));
+        // FEC_NTF (31): AUTO (3) u8, ACTIVE (4) u32.
+        let attrs = [header(), nla(3, &[1]), nla(4, &50u32.to_ne_bytes())].concat();
+        let Some(EthtoolEvent::FecChanged { fec, .. }) = parse(31, &attrs) else {
+            panic!("a FecChanged");
+        };
+        assert_eq!((fec.auto, fec.active), (Some(true), Some(50)));
+    }
+
+    #[test]
+    fn module_and_plca_notifications_read_as_the_header_lays_them_out() {
+        // MODULE_NTF (36): POWER_MODE_POLICY (2) = AUTO (2), POWER_MODE (3)
+        // = LOW (1).
+        let attrs = [header(), nla(2, &[2]), nla(3, &[1])].concat();
+        let Some(EthtoolEvent::ModuleChanged { module, .. }) = parse(36, &attrs) else {
+            panic!("a ModuleChanged");
+        };
+        assert_eq!(module.policy, Some(ModulePowerModePolicy::Auto));
+        assert_eq!(module.mode, Some(ModulePowerMode::Low));
+        // PLCA_NTF (41): VERSION (2) u16, ENABLED (3) u8, NODE_CNT (5),
+        // NODE_ID (6), TO_TMR (7), BURST_CNT (8), BURST_TMR (9) u32.
+        let attrs = [
+            header(),
+            nla(2, &0x0a10u16.to_ne_bytes()),
+            nla(3, &[1]),
+            nla(5, &8u32.to_ne_bytes()),
+            nla(6, &3u32.to_ne_bytes()),
+            nla(7, &32u32.to_ne_bytes()),
+            nla(8, &1u32.to_ne_bytes()),
+            nla(9, &128u32.to_ne_bytes()),
+        ]
+        .concat();
+        let Some(EthtoolEvent::PlcaChanged { plca, .. }) = parse(41, &attrs) else {
+            panic!("a PlcaChanged");
+        };
+        assert_eq!((plca.version, plca.enabled, plca.status), (Some(0x0a10), Some(true), None));
+        assert_eq!((plca.node_count, plca.node_id, plca.to_timer), (Some(8), Some(3), Some(32)));
+        assert_eq!((plca.burst_count, plca.burst_timer), (Some(1), Some(128)));
+    }
+
+    #[test]
+    fn debug_and_private_flag_notifications_carry_their_bit_sets() {
+        // DEBUG_NTF (8): MSGMASK (2); PRIVFLAGS_NTF (15): FLAGS (2).
+        let attrs = [header(), compact(2, 32, 0b101, u32::MAX)].concat();
+        let Some(EthtoolEvent::DebugChanged { ifname, msg_mask }) = parse(8, &attrs) else {
+            panic!("a DebugChanged");
+        };
+        assert_eq!(ifname.as_deref(), Some("sfp0"));
+        assert!(msg_mask.is_set_by_index(0) && !msg_mask.is_set_by_index(1));
+        assert!(msg_mask.is_set_by_index(2));
+        let attrs = [header(), compact(2, 2, 0b10, 0b11)].concat();
+        let Some(EthtoolEvent::PrivFlagsChanged { flags, .. }) = parse(15, &attrs) else {
+            panic!("a PrivFlagsChanged");
+        };
+        assert!(!flags.is_set_by_index(0) && flags.is_set_by_index(1));
+    }
+
+    #[test]
+    fn a_phy_notification_is_the_phy_and_the_rest_stay_unknown() {
+        // PHY_NTF (46): PHY_INDEX (2) u32.
+        let attrs = [header(), nla(2, &4u32.to_ne_bytes())].concat();
+        let Some(EthtoolEvent::PhyChanged { phy }) = parse(46, &attrs) else {
+            panic!("a PhyChanged");
+        };
+        assert_eq!((phy.ifindex, phy.index), (Some(7), 4));
+        // MM_NTF (43): no API for MAC merge yet.
+        assert!(matches!(parse(43, &header()), Some(EthtoolEvent::Unknown { cmd: 43 })));
+        // A message mask notification without its mask is skipped.
+        assert!(parse(8, &header()).is_none(), "{:?}", parse(8, &header()));
     }
 }

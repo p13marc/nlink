@@ -771,6 +771,72 @@ pub enum EthtoolFecAttr {
     Stats = 5,
 }
 
+/// Attributes for a transceiver module's power mode
+/// (`ETHTOOL_MSG_MODULE_{GET,SET}`, `MODULE_NTF`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolModuleAttr {
+    Unspec = 0,
+    /// Request header (nested).
+    Header = 1,
+    /// Power mode policy (u8, [`ModulePowerModePolicy`]).
+    PowerModePolicy = 2,
+    /// Power mode (u8, [`ModulePowerMode`]).
+    PowerMode = 3,
+}
+
+/// Attributes for PLCA, the 10BASE-T1S collision avoidance
+/// (`ETHTOOL_MSG_PLCA_GET_CFG`, `PLCA_GET_STATUS`, `PLCA_NTF`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolPlcaAttr {
+    Unspec = 0,
+    /// Request header (nested).
+    Header = 1,
+    /// The Open Alliance PLCA version (u16).
+    Version = 2,
+    /// Enabled (u8).
+    Enabled = 3,
+    /// Status: beacons seen or sent (u8).
+    Status = 4,
+    /// Nodes on the segment (u32).
+    NodeCnt = 5,
+    /// This node's id (u32).
+    NodeId = 6,
+    /// Transmit opportunity timer, in bit times (u32).
+    ToTmr = 7,
+    /// Extra frames per opportunity (u32).
+    BurstCnt = 8,
+    /// Wait for a burst's next frame, in bit times (u32).
+    BurstTmr = 9,
+}
+
+/// Attributes for the driver's message mask (`ETHTOOL_MSG_DEBUG_*`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolDebugAttr {
+    Unspec = 0,
+    /// Request header (nested).
+    Header = 1,
+    /// Message mask (bitset).
+    Msgmask = 2,
+}
+
+/// Attributes for a driver's private flags (`ETHTOOL_MSG_PRIVFLAGS_*`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolPrivflagsAttr {
+    Unspec = 0,
+    /// Request header (nested).
+    Header = 1,
+    /// The flags (bitset).
+    Flags = 2,
+}
+
 /// Attributes for SFP/QSFP module EEPROM reads
 /// (`ETHTOOL_MSG_MODULE_EEPROM_GET`).
 #[repr(u16)]

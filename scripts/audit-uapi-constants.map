@@ -212,6 +212,12 @@ EthtoolFeaturesAttr = ETHTOOL_A_FEATURES
     NoChange -> NOCHANGE
 EthtoolFecAttr = ETHTOOL_A_FEC
 EthtoolModuleEepromAttr = ETHTOOL_A_MODULE_EEPROM
+EthtoolModuleAttr = ETHTOOL_A_MODULE
+EthtoolPlcaAttr = ETHTOOL_A_PLCA
+EthtoolDebugAttr = ETHTOOL_A_DEBUG
+EthtoolPrivflagsAttr = ETHTOOL_A_PRIVFLAGS
+ModulePowerModePolicy = ETHTOOL_MODULE_POWER_MODE_POLICY
+ModulePowerMode = ETHTOOL_MODULE_POWER_MODE
 EthtoolPauseAttr = ETHTOOL_A_PAUSE
     StatsRxSrc -> STATS_SRC
 EthtoolRingsAttr = ETHTOOL_A_RINGS

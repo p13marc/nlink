@@ -1178,6 +1178,70 @@ impl StringSet {
 // Events
 // =============================================================================
 
+/// A transceiver module's power mode policy
+/// (`enum ethtool_module_power_mode_policy`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ModulePowerModePolicy {
+    /// Always in high power mode.
+    High = 1,
+    /// Moved between power modes by the host, as the link needs.
+    Auto = 2,
+}
+
+/// A transceiver module's power mode (`enum ethtool_module_power_mode`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ModulePowerMode {
+    /// Low power.
+    Low = 1,
+    /// High power.
+    High = 2,
+}
+
+/// A transceiver module's power settings (`ETHTOOL_MSG_MODULE_*`, #1012).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ModulePower {
+    /// Interface name.
+    pub ifname: Option<String>,
+    /// Interface index.
+    pub ifindex: Option<u32>,
+    /// The policy. A value this nlink does not know is `None`.
+    pub policy: Option<ModulePowerModePolicy>,
+    /// The mode the module is in, when one is plugged.
+    pub mode: Option<ModulePowerMode>,
+}
+
+/// A 10BASE-T1S PHY's PLCA configuration (`ETHTOOL_MSG_PLCA_*`, #1012).
+/// Timers are in bit times.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Plca {
+    /// Interface name.
+    pub ifname: Option<String>,
+    /// Interface index.
+    pub ifindex: Option<u32>,
+    /// The Open Alliance PLCA version the PHY implements.
+    pub version: Option<u16>,
+    /// Whether PLCA is enabled.
+    pub enabled: Option<bool>,
+    /// Whether PLCA is active (beacons seen or sent); in the status reply.
+    pub status: Option<bool>,
+    /// Nodes on the segment.
+    pub node_count: Option<u32>,
+    /// This node's id (0 is the coordinator).
+    pub node_id: Option<u32>,
+    /// The transmit opportunity timer.
+    pub to_timer: Option<u32>,
+    /// Extra frames a node may send per opportunity.
+    pub burst_count: Option<u32>,
+    /// How long to wait for a burst's next frame.
+    pub burst_timer: Option<u32>,
+}
+
 /// Ethtool event received from the monitor multicast group.
 ///
 /// Each carries what the matching getter returns, as the kernel sends it
@@ -1246,7 +1310,67 @@ pub enum EthtoolEvent {
         /// New pause settings.
         pause: Pause,
     },
-    /// Unknown or unhandled event.
+    /// Wake-on-LAN settings changed (#1012). WOL's bits have fixed names,
+    /// so `wol.supported` and `wol.active` are named even from the compact
+    /// bit set a notification carries.
+    WolChanged {
+        /// Interface name.
+        ifname: Option<String>,
+        /// What `get_wol` returns.
+        wol: Wol,
+    },
+    /// Energy-Efficient Ethernet settings changed (#1012). A notification's
+    /// bit sets are compact, without names, so `eee.advertised` and
+    /// `eee.peer` are empty here; `get_eee` reads them by name.
+    EeeChanged {
+        /// Interface name.
+        ifname: Option<String>,
+        /// What `get_eee` returns.
+        eee: Eee,
+    },
+    /// FEC settings changed (#1012). `fec.modes` is empty here, as for
+    /// EEE: `get_fec` reads it by name.
+    FecChanged {
+        /// Interface name.
+        ifname: Option<String>,
+        /// What `get_fec` returns.
+        fec: Fec,
+    },
+    /// A transceiver module's power mode changed (#1012).
+    ModuleChanged {
+        /// Interface name.
+        ifname: Option<String>,
+        /// The module's power policy and mode.
+        module: ModulePower,
+    },
+    /// The PLCA configuration changed (#1012).
+    PlcaChanged {
+        /// Interface name.
+        ifname: Option<String>,
+        /// The configuration.
+        plca: Plca,
+    },
+    /// The driver's message mask changed (#1012).
+    DebugChanged {
+        /// Interface name.
+        ifname: Option<String>,
+        /// The mask (`ethtool -s … msglvl`).
+        msg_mask: EthtoolBitset,
+    },
+    /// The driver's private flags changed (#1012).
+    PrivFlagsChanged {
+        /// Interface name.
+        ifname: Option<String>,
+        /// The flags (`ethtool --set-priv-flags`).
+        flags: EthtoolBitset,
+    },
+    /// A PHY was attached or changed (#1012).
+    PhyChanged {
+        /// What `get_phys` returns for it.
+        phy: PhyInfo,
+    },
+    /// Unknown or unhandled event: the MAC merge (`MM_NTF`), cable test
+    /// and module firmware flash notifications, which nlink has no API for.
     Unknown {
         /// Command that generated this event.
         cmd: u8,
