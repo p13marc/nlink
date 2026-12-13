@@ -3587,7 +3587,7 @@ pub(crate) fn route_text(route: &DeclaredRoute) -> String {
         }
     }
     for m in crate::netlink::route::RouteMetric::from_lock_mask(a.lock) {
-        out.push_str(&format!(" lock {m:?}").to_lowercase());
+        out.push_str(&format!(" lock {}", m.name()));
     }
     if let Some(c) = &a.congctl {
         out.push_str(&format!(" congctl {c}"));

@@ -250,6 +250,27 @@ impl RouteMetric {
         1 << id
     }
 
+    /// Its name as `ip route` writes it, and as it is in JSON: `rto_min`,
+    /// `initcwnd`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mtu => "mtu",
+            Self::Window => "window",
+            Self::Rtt => "rtt",
+            Self::Rttvar => "rttvar",
+            Self::Ssthresh => "ssthresh",
+            Self::Cwnd => "cwnd",
+            Self::Advmss => "advmss",
+            Self::Reordering => "reordering",
+            Self::Hoplimit => "hoplimit",
+            Self::Initcwnd => "initcwnd",
+            Self::Features => "features",
+            Self::RtoMin => "rto_min",
+            Self::Initrwnd => "initrwnd",
+            Self::Quickack => "quickack",
+        }
+    }
+
     /// The metrics a lock mask names; a bit that is no metric is left out.
     pub fn from_lock_mask(mask: u32) -> Vec<Self> {
         Self::ALL.into_iter().filter(|m| mask & m.lock_bit() != 0).collect()
@@ -2036,6 +2057,19 @@ impl Connection<Route> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A metric's name is its JSON spelling, which is ip(8)'s: the plan
+    /// text printed `rtomin` from the variant's name.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_route_metrics_name_is_its_json_spelling() {
+        for metric in RouteMetric::ALL {
+            let json = serde_json::to_string(&metric).unwrap();
+            assert_eq!(json, format!("\"{}\"", metric.name()));
+        }
+        assert_eq!(RouteMetric::RtoMin.name(), "rto_min");
+    }
+
 
     /// `(protocol, scope, type)` from the `rtmsg` after the 16-byte
     /// `nlmsghdr`: family, dst_len, src_len, tos, table, protocol, scope,
