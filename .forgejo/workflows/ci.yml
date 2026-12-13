@@ -244,6 +244,11 @@ jobs:
           tool: cargo-deny
       - run: cargo deny check
 
+  # cargo-semver-checks infers the release type from the workspace version
+  # and the last release, and `scripts/ci_changes.py` skips this job once
+  # that is a breaking bump, when every change passes (#1052). Setting
+  # `release-type` on the action would break that reasoning: the skip
+  # would then hide a real break. Change both together.
   semver:
     needs: changes
     if: always() && github.event_name == 'pull_request' && needs.changes.outputs.semver != 'false'
