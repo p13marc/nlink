@@ -124,7 +124,7 @@ jobs:
                    cls_bpf act_bpf sch_hfsc sch_drr sch_qfq act_gate act_ct nf_log_syslog \
                    nft_queue nfnetlink_queue nft_dup_ipv4 nft_dup_netdev nft_fwd_netdev nft_numgen nft_hash \
                    nft_tproxy nft_socket nft_synproxy nf_conntrack_ftp nf_conntrack_tftp \
-                   nft_osf apparmor act_tunnel_key \
+                   nft_osf apparmor act_tunnel_key nft_tunnel \
                    act_vlan act_mpls act_skbmod act_skbedit act_connmark act_csum act_nat act_pedit \
                    act_simple act_sample act_ctinfo act_ife \
                    sch_multiq sch_red sch_choke sch_gred sch_sfb sch_codel sch_fq sch_hhf sch_etf sch_cbs \
@@ -176,7 +176,7 @@ jobs:
             cls_bpf,act_bpf,sch_hfsc,sch_drr,sch_qfq,act_gate,act_ct,nf_log_syslog,
             nft_queue,nfnetlink_queue,nft_dup_ipv4,nft_dup_netdev,nft_fwd_netdev,nft_numgen,nft_hash,
             nft_tproxy,nft_socket,nft_synproxy,nf_conntrack_ftp,nf_conntrack_tftp,
-            nft_osf,apparmor,act_tunnel_key,
+            nft_osf,apparmor,act_tunnel_key,nft_tunnel,
             act_vlan,act_mpls,act_skbmod,act_skbedit,act_connmark,act_csum,act_nat,act_pedit,
             act_simple,act_sample,act_ctinfo,act_ife,
             sch_multiq,sch_red,sch_choke,sch_gred,sch_sfb,sch_codel,sch_fq,sch_hhf,sch_etf,sch_cbs,

@@ -165,6 +165,10 @@ impl RulesetSnapshot {
                         ObjectConfig::CtHelper(h) => ObjectState::CtHelper(h),
                         ObjectConfig::CtTimeout(t) => ObjectState::CtTimeout(t),
                         ObjectConfig::Secmark(c) => ObjectState::Secmark(c),
+                        ObjectConfig::Connlimit(c) => ObjectState::Connlimit(c),
+                        ObjectConfig::CtExpect(e) => ObjectState::CtExpect(e),
+                        ObjectConfig::Synproxy(s) => ObjectState::Synproxy(s),
+                        ObjectConfig::Tunnel(t) => ObjectState::Tunnel(t),
                     },
                     comment: None,
                     managed: true,
@@ -223,15 +227,17 @@ fn set_info(set: &DeclaredSet, table: &str, family: Family, handle: u64) -> SetI
         name: set.name().to_string(),
         family,
         flags: set.wire_flags(),
-        key_type: set.key_type().type_id(),
+        key_type: set.key_type().clone(),
+        key_type_id: set.key_type().type_id(),
         key_len: set.key_type().len(),
         handle,
         size: set.size(),
         timeout: set.timeout(),
         gc_interval: set.gc_interval(),
-        data_type: data_type.and_then(|d| d.type_id()),
+        data_type: data_type.cloned(),
+        data_type_id: data_type.and_then(|d| d.type_id()),
         data_len: data_type.and_then(|d| d.len()),
-        object_type: data_type.and_then(|d| match d {
+        object_type_id: data_type.and_then(|d| match d {
             SetDataType::Object(t) => Some(*t as u32),
             _ => None,
         }),
@@ -300,6 +306,27 @@ impl NftablesConfig {
                     snapshot
                         .elements
                         .insert((family, name.to_string(), set.name().to_string()), elements);
+                }
+            }
+            // A verdict map the config does not manage, a rule's anonymous
+            // one included, holds the chains its elements jump to: the
+            // diff refuses to recreate one rather than send a delete the
+            // kernel refuses (#989).
+            for set in &sets {
+                let managed = !set.flags.contains(SetFlags::ANONYMOUS)
+                    && declared.sets().iter().any(|d| d.name() == set.name);
+                if set.data_type == Some(super::super::SetDataType::Verdict) && !managed {
+                    // Another tool can replace a rule, and the anonymous map
+                    // it carries, between the set dump and this one: a map
+                    // that is gone holds no chain.
+                    let elements = match conn.list_set_elements(name, &set.name, family).await {
+                        Ok(elements) => elements,
+                        Err(e) if e.is_not_found() => Vec::new(),
+                        Err(e) => return Err(e),
+                    };
+                    snapshot
+                        .elements
+                        .insert((family, name.to_string(), set.name.clone()), elements);
                 }
             }
             snapshot.sets.extend(sets);
@@ -488,6 +515,38 @@ mod tests {
         );
     }
 
+    /// #1013: an object of a kind nlink cannot name — every kind up to
+    /// 6.12's has a name now, so a later kernel's — is kept and said, and
+    /// one of a kind it names is deleted when undeclared. Before #1013 a
+    /// synproxy, a connection limit, an expectation or a tunnel was the
+    /// first.
+    #[test]
+    fn an_undeclared_object_nlink_cannot_name_is_kept_and_said() {
+        use crate::netlink::nftables::config::Blocked;
+        use crate::netlink::nftables::{ObjectState, SynproxyExpr};
+        let declared = NftablesConfig::new().table("f", Family::Ip, |t| t.chain("input", |c| c));
+        let held = NftablesConfig::new().table("f", Family::Ip, |t| {
+            t.chain("input", |c| c)
+                .object("syn", ObjectConfig::Synproxy(SynproxyExpr::new().mss(1460).wscale(7)))
+                .object("later", ObjectConfig::Counter)
+        });
+        let mut snapshot = RulesetSnapshot::from_config(&held);
+        for o in snapshot.objects.iter_mut().filter(|o| o.name == "later") {
+            o.state = ObjectState::Other {
+                object_type: 11,
+                data: Vec::new(),
+            };
+        }
+        let diff = declared.diff_snapshot(&snapshot, &NftDiffOptions::default()).unwrap();
+        let deleted: Vec<_> = diff.objects_to_delete.iter().map(|(_, _, o, ty)| (o.as_str(), *ty)).collect();
+        assert_eq!(deleted, [("syn", crate::netlink::nftables::ObjectType::Synproxy)], "{diff}");
+        let [Blocked::UnmodelledObject { name, object_type, .. }] = diff.blocked.as_slice() else {
+            panic!("one unmodelled object: {diff}");
+        };
+        assert_eq!((name.as_str(), *object_type), ("later", 11), "{diff}");
+        assert!(diff.to_string().contains("object Ip f/later kept: nlink does not model its type (11)"), "{diff}");
+    }
+
     /// #708 — a rule in the diff's JSON is what nft would list, so a
     /// `--check --json` says what changes.
     #[cfg(feature = "serde")]
@@ -660,8 +719,8 @@ mod tests {
             Blocked::TableFlags {
                 family: Family::Ip,
                 table: "theirs".into(),
-                from: 0,
-                to: 2,
+                from: crate::netlink::nftables::TableFlags::empty(),
+                to: crate::netlink::nftables::TableFlags::OWNER,
             },
             Blocked::TableRecreate {
                 family,

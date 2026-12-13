@@ -119,6 +119,7 @@ DynsetOp = NFT_DYNSET_OP
 ObjectType = NFT_OBJECT
 TcpTimeout = CTA_TIMEOUT_TCP
 UdpTimeout = CTA_TIMEOUT_UDP
+RejectType = NFT_REJECT
 SetPolicy = NFT_SET_POL
 MetaKey = NFT_META
     IifName -> IIFNAME

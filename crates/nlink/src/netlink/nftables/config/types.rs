@@ -5,7 +5,7 @@ use super::super::{
     expr::{ElementStatement, Expr},
     types::{
         BaseChain, ChainKind, ChainType, Family, Hook, Policy, Priority, Rule, Set, SetDataType,
-        SetElement, SetFlags, SetKeyType, SetPolicy,
+        SetElement, SetFlags, SetKeyType, SetPolicy, TableFlags,
     },
     spec::RuleSpec,
     object::{Object, ObjectConfig},
@@ -112,7 +112,7 @@ pub enum TableMode {
 pub struct DeclaredTable {
     pub(crate) name: String,
     pub(crate) family: Family,
-    pub(crate) flags: u32,
+    pub(crate) flags: TableFlags,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub(crate) comment: Option<String>,
     pub(crate) mode: TableMode,
@@ -142,9 +142,8 @@ impl DeclaredTable {
     pub fn family(&self) -> Family {
         self.family
     }
-    /// Flags bitmask (combine `NFT_TABLE_F_*` constants from
-    /// [`super::super`][crate::netlink::nftables]).
-    pub fn flags(&self) -> u32 {
+    /// Its flags.
+    pub fn flags(&self) -> TableFlags {
         self.flags
     }
     pub fn chains(&self) -> &[DeclaredChain] {
@@ -207,7 +206,7 @@ impl DeclaredObject {
 pub struct DeclaredTableBuilder {
     name: String,
     family: Family,
-    flags: u32,
+    flags: TableFlags,
     comment: Option<String>,
     mode: TableMode,
     chains: Vec<DeclaredChain>,
@@ -222,7 +221,7 @@ impl DeclaredTableBuilder {
         Self {
             name,
             family,
-            flags: 0,
+            flags: TableFlags::empty(),
             comment: None,
             mode: TableMode::Owned,
             chains: Vec::new(),
@@ -233,12 +232,10 @@ impl DeclaredTableBuilder {
         }
     }
 
-    /// Set the table's flags bitmask. Use the `NFT_TABLE_F_*`
-    /// constants from [`crate::netlink::nftables`]
-    /// (e.g. `NFT_TABLE_F_PERSIST` for kernel-6.9+ persistent
-    /// tables).
-    pub fn flags(mut self, flags: u32) -> Self {
-        self.flags = flags;
+    /// Set the table's flags (e.g. `TableFlags::PERSIST` for kernel-6.9+
+    /// persistent tables).
+    pub fn flags(mut self, flags: impl Into<TableFlags>) -> Self {
+        self.flags = flags.into();
         self
     }
 
@@ -259,9 +256,9 @@ impl DeclaredTableBuilder {
     /// Convenience: enable `NFT_TABLE_F_PERSIST`.
     pub fn persist(mut self, on: bool) -> Self {
         if on {
-            self.flags |= super::super::NFT_TABLE_F_PERSIST;
+            self.flags = self.flags | TableFlags::PERSIST;
         } else {
-            self.flags &= !super::super::NFT_TABLE_F_PERSIST;
+            self.flags = self.flags & !TableFlags::PERSIST;
         }
         self
     }
@@ -1232,7 +1229,7 @@ impl DeclaredFlowtableBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::netlink::nftables::{FilterHook, NFT_TABLE_F_PERSIST, NatHook};
+    use crate::netlink::nftables::{FilterHook, NatHook, TableFlags};
 
     #[test]
     fn empty_config_has_no_tables() {
@@ -1259,7 +1256,7 @@ mod tests {
         let t = &cfg.tables()[0];
         assert_eq!(t.name(), "filter");
         assert_eq!(t.family(), Family::Inet);
-        assert!(t.flags() & NFT_TABLE_F_PERSIST != 0);
+        assert!(t.flags().contains(TableFlags::PERSIST));
 
         assert_eq!(t.chains().len(), 1);
         let c = &t.chains()[0];
@@ -1295,7 +1292,7 @@ mod tests {
         let cfg = NftablesConfig::new().table("filter", Family::Inet, |t| {
             t.persist(true).persist(false)
         });
-        assert_eq!(cfg.tables()[0].flags() & NFT_TABLE_F_PERSIST, 0);
+        assert!(!cfg.tables()[0].flags().contains(TableFlags::PERSIST));
     }
 
     // ---- Plan 180: chain_type + device on DeclaredChain ----

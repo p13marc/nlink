@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use super::super::expr::{ElementStatement, RuleExpr};
 use super::super::object::{ObjectConfig, ObjectType};
 use super::super::types::{
-    ChainInfo, Family, RuleInfo, Set, SetElement, SetFlags, SetInfo, Verdict,
+    ChainInfo, Family, RuleInfo, Set, SetElement, SetFlags, SetInfo, TableFlags, Verdict,
 };
 use super::change::{
     Blocked, Change, NftChain, NftChange, NftElements, NftFlowtable, NftItem, NftObject, NftRule,
@@ -487,7 +487,7 @@ pub struct NftablesDiff {
     /// produced an empty diff and a no-op apply (#208).
     #[cfg_attr(feature = "serde", serde(skip))]
     #[cfg_attr(feature = "schemars", schemars(skip))]
-    pub(crate) tables_to_modify: Vec<(Family, String, u32)>,
+    pub(crate) tables_to_modify: Vec<(Family, String, TableFlags)>,
     /// Tables to delete (family, name).
     #[cfg_attr(feature = "serde", serde(skip))]
     #[cfg_attr(feature = "schemars", schemars(skip))]
@@ -917,16 +917,11 @@ enum ChainChange {
 /// also discards its elements. They are re-added from the declaration
 /// in the same transaction.
 fn set_drift(declared: &DeclaredSet, current: &SetInfo) -> Vec<String> {
-    use super::super::types::SetKeyType;
     let mut why = Vec::new();
-    if declared.key_type().type_id() != current.key_type
+    if declared.key_type().type_id() != current.key_type_id
         || declared.key_type().len() != current.key_len
     {
-        why.push(format!(
-            "key {:?} -> {:?}",
-            SetKeyType::from_kernel(current.key_type, current.key_len),
-            declared.key_type()
-        ));
+        why.push(format!("key {:?} -> {:?}", current.key_type, declared.key_type()));
     }
     if declared.wire_flags() != current.flags {
         why.push(format!(
@@ -941,8 +936,8 @@ fn set_drift(declared: &DeclaredSet, current: &SetInfo) -> Vec<String> {
     });
     // The kernel sizes a verdict itself; only a value's length is ours.
     let data_len = declared.data_type().and_then(|d| d.len());
-    if declared.data_type().and_then(|d| d.type_id()) != current.data_type
-        || object_type != current.object_type
+    if declared.data_type().and_then(|d| d.type_id()) != current.data_type_id
+        || object_type != current.object_type_id
         || data_len.is_some_and(|len| current.data_len != Some(len))
     {
         why.push(format!("data -> {:?}", declared.data_type()));
@@ -1019,6 +1014,7 @@ fn keep_what_staying_rules_use(
     diff: &mut NftablesDiff,
     declared: &DeclaredTable,
     current_rules: &[RuleInfo],
+    snapshot: &super::RulesetSnapshot,
 ) {
     let (table, family) = (declared.name(), declared.family());
     let here = |t: &str, f: Family| t == table && f == family;
@@ -1219,16 +1215,64 @@ fn keep_what_staying_rules_use(
             }
         }
     }
-    // A recreated chain a staying rule jumps to: the rules nlink wrote
-    // were moved out of its way, so this one is somebody else's (#985).
+    // Whether a map the config does not manage jumps or goes to `chain`:
+    // the snapshot read the elements of every such verdict map (#989).
+    let jumps = |set: &str, chain: &str| {
+        snapshot
+            .elements
+            .get(&(family, table.to_string(), set.to_string()))
+            .is_some_and(|elements| elements.iter().any(|e| element_jumps_to(e, chain)))
+    };
+    let unmanaged: Vec<&SetInfo> = snapshot
+        .sets
+        .iter()
+        .filter(|s| here(&s.table, s.family))
+        .filter(|s| {
+            s.flags.contains(SetFlags::ANONYMOUS)
+                || !declared.sets().iter().any(|d| d.name() == s.name)
+        })
+        .collect();
+    // A recreated chain a staying rule jumps to, itself or through its
+    // anonymous map (#989): the rules nlink wrote were moved out of its
+    // way, so this one is somebody else's (#985).
     for r in diff
         .chains_to_recreate
         .iter()
         .filter(|r| here(&r.table, r.family))
     {
+        let chain = r.chain.name();
         let rules = users(&staying, &|rule| {
-            rule.chain != r.chain.name() && references_chain(rule, r.chain.name())
+            rule.chain != chain
+                && (references_chain(rule, chain)
+                    || unmanaged.iter().any(|s| {
+                        s.flags.contains(SetFlags::ANONYMOUS)
+                            && references_set(rule, &s.name)
+                            && jumps(&s.name, chain)
+                    }))
         });
+        // And a named map the apply leaves in place, jumping to it: one
+        // nobody declared in a shared table, or one a staying rule keeps.
+        let maps: Vec<String> = unmanaged
+            .iter()
+            .filter(|s| !s.flags.contains(SetFlags::ANONYMOUS) && jumps(&s.name, chain))
+            .filter(|s| {
+                !diff
+                    .sets_to_delete
+                    .iter()
+                    .any(|(t, f, n)| here(t, *f) && *n == s.name)
+            })
+            .map(|s| s.name.clone())
+            .collect();
+        if !maps.is_empty() {
+            bound.push(Blocked::HeldByMap {
+                item: NftItem::Chain {
+                    table: r.table.clone(),
+                    family: r.family,
+                    name: chain.to_string(),
+                },
+                maps,
+            });
+        }
         if !rules.is_empty() {
             bound.push(Blocked::Bound {
                 item: NftItem::Chain {
@@ -1262,6 +1306,15 @@ fn keep_what_staying_rules_use(
     diff.blocked.extend(bound);
 }
 
+/// Does a map's element jump or go to `chain`?
+fn element_jumps_to(element: &SetElement, chain: &str) -> bool {
+    use super::super::types::SetElementData;
+    matches!(
+        element.data(),
+        Some(SetElementData::Verdict(Verdict::JumpTo(c) | Verdict::GotoTo(c))) if c.as_str() == chain
+    )
+}
+
 /// Does `rule` offload to the flowtable `name`?
 pub(super) fn references_flowtable(rule: &RuleInfo, name: &str) -> bool {
     rule.expressions()
@@ -1283,7 +1336,7 @@ pub(super) fn references_chain(rule: &RuleInfo, chain: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 enum ObjectChange {
     Nothing,
-    /// Update in place (a quota).
+    /// Update in place (a quota, a synproxy).
     Update,
     /// Delete and create (a limit, or a state nlink cannot read).
     Recreate,
@@ -1299,7 +1352,12 @@ fn object_change(
 ) -> ObjectChange {
     match current {
         Some(current) if declared.echoed(family).is_met_by(&current) => ObjectChange::Nothing,
+        // The kinds with an update operation: a quota keeps its
+        // consumption, a synproxy takes its new options (#1013).
         Some(ObjectConfig::Quota(_)) => ObjectChange::Update,
+        Some(ObjectConfig::Synproxy(_)) if matches!(declared, ObjectConfig::Synproxy(_)) => {
+            ObjectChange::Update
+        }
         _ => ObjectChange::Recreate,
     }
 }
@@ -1707,7 +1765,7 @@ impl NftablesConfig {
                     // change with EOPNOTSUPP (#479).
                     let changed = current.flags ^ declared.flags();
                     let at = (declared.family(), declared.name().to_string());
-                    if changed & !super::super::NFT_TABLE_F_DORMANT != 0 {
+                    if !(changed & !TableFlags::DORMANT).is_empty() {
                         diff.blocked.push(Blocked::TableFlags {
                             family: at.0,
                             table: at.1,
@@ -2322,9 +2380,9 @@ impl NftablesConfig {
                     // deleted only after the rules that use it: emptied
                     // first, it lets go of them (#985, #989). A constant
                     // set bound to a rule cannot be emptied.
-                    let holds_chains = s.data_type == Some(super::super::NFT_DATA_VERDICT)
+                    let holds_chains = s.data_type == Some(super::super::SetDataType::Verdict)
                         && !recreated_chains.is_empty();
-                    let holds_objects = s.object_type.is_some() && !recreated_objects.is_empty();
+                    let holds_objects = s.object_type_id.is_some() && !recreated_objects.is_empty();
                     if (holds_chains || holds_objects) && !s.flags.contains(SetFlags::CONSTANT) {
                         diff.sets_to_empty_first.push((
                             declared.name().to_string(),
@@ -2496,7 +2554,7 @@ impl NftablesConfig {
             // is EBUSY, failing every apply (#459). Repeated until nothing
             // changes, because a kept chain keeps its rules, which can use
             // more.
-            keep_what_staying_rules_use(&mut diff, declared, &current_rules);
+            keep_what_staying_rules_use(&mut diff, declared, &current_rules, snapshot);
 
             // The rules of a chain this diff deletes go explicitly, in the
             // apply's first phase. DELCHAIN would take them too, but only at
@@ -3067,15 +3125,17 @@ mod tests {
             name: "s".to_string(),
             family: Family::Inet,
             flags,
-            key_type: key_type.type_id(),
+            key_type: key_type.clone(),
+            key_type_id: key_type.type_id(),
             key_len: key_type.len(),
             handle: 1,
             size: None,
             timeout: None,
             gc_interval: None,
             data_type: None,
+            data_type_id: None,
             data_len: None,
-            object_type: None,
+            object_type_id: None,
             comment: None,
             managed: true,
             policy: Default::default(),
@@ -3152,13 +3212,13 @@ mod tests {
         assert_eq!(element_changes(&declared, &declared.elements.clone()), (vec![], vec![]));
 
         let mut current = set_info(&SetKeyType::Ipv4Addr, crate::netlink::nftables::NFT_SET_MAP);
-        current.data_type = Some(crate::netlink::nftables::NFT_DATA_VERDICT);
+        current.data_type_id = Some(crate::netlink::nftables::NFT_DATA_VERDICT);
         current.data_len = Some(16);
         assert!(
             set_drift(&declared, &current).is_empty(),
             "the kernel sizes a verdict"
         );
-        current.data_type = Some(19);
+        current.data_type_id = Some(19);
         assert!(!set_drift(&declared, &current).is_empty());
     }
 
@@ -3193,19 +3253,19 @@ mod tests {
         let kernel = |unreplied| {
             ObjectConfig::CtTimeout(udp(&[(UdpTimeout::Unreplied, unreplied), (UdpTimeout::Replied, 120)]))
         };
-        for declared in [declared.clone(), declared.clone().family(2)] {
+        for declared in [declared.clone(), declared.clone().family(Family::Ip)] {
             let declared = ObjectConfig::CtTimeout(declared);
             assert_eq!(change(&declared, Some(kernel(60))), Nothing, "{declared:?}");
             assert_eq!(change(&declared, Some(kernel(30))), Recreate, "{declared:?}");
         }
-        let ip6_only = ObjectConfig::CtTimeout(declared.family(10));
+        let ip6_only = ObjectConfig::CtTimeout(declared.family(Family::Ip6));
         assert_eq!(change(&ip6_only, Some(kernel(60))), Recreate);
-        let helper = |l3: Option<u8>| {
+        let helper = |l3: Option<Family>| {
             let helper = CtHelperObject::new("ftp", 6);
             ObjectConfig::CtHelper(l3.map_or(helper.clone(), |l3| helper.family(l3)))
         };
-        assert_eq!(change(&helper(Some(2)), Some(helper(None))), Nothing);
-        assert_eq!(change(&helper(Some(10)), Some(helper(None))), Recreate);
+        assert_eq!(change(&helper(Some(Family::Ip)), Some(helper(None))), Nothing);
+        assert_eq!(change(&helper(Some(Family::Ip6)), Some(helper(None))), Recreate);
     }
 
     #[test]
@@ -3314,8 +3374,8 @@ mod tests {
         d.blocked.push(Blocked::TableFlags {
             family: Family::Ip,
             table: "t".into(),
-            from: 0,
-            to: crate::netlink::nftables::NFT_TABLE_F_PERSIST,
+            from: TableFlags::empty(),
+            to: TableFlags::PERSIST,
         });
         assert!(!d.is_empty());
         assert_eq!(d.change_count(), 1);

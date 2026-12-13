@@ -43,9 +43,9 @@ impl Connection<Nftables> {
         self.add_table_with_flags(name, family, 0).await
     }
 
-    /// Add a table with the given `flags` bitmask. Combine the
-    /// `NFT_TABLE_F_*` constants from [`super::NFT_TABLE_F_DORMANT`],
-    /// [`super::NFT_TABLE_F_OWNER`], and [`super::NFT_TABLE_F_PERSIST`].
+    /// Add a table with the given [`TableFlags`]: `TableFlags::DORMANT`,
+    /// `OWNER`, `PERSIST`, combined with `|`. A raw `NFT_TABLE_F_*` mask
+    /// converts with `TableFlags::from`.
     ///
     /// Most callers want plain [`Self::add_table`] (flags = 0); use
     /// this method when you need a dormant table, owner-locked table,
@@ -56,11 +56,11 @@ impl Connection<Nftables> {
     /// ```no_run
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// use nlink::{Connection, Nftables};
-    /// use nlink::netlink::nftables::{Family, NFT_TABLE_F_PERSIST};
+    /// use nlink::netlink::nftables::{Family, TableFlags};
     ///
     /// let conn = Connection::<Nftables>::new()?;
     /// // Create a table that survives `nft flush ruleset`.
-    /// conn.add_table_with_flags("filter", Family::Inet, NFT_TABLE_F_PERSIST).await?;
+    /// conn.add_table_with_flags("filter", Family::Inet, TableFlags::PERSIST).await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -73,7 +73,7 @@ impl Connection<Nftables> {
         &self,
         name: N,
         family: Family,
-        flags: u32,
+        flags: impl Into<TableFlags>,
     ) -> Result<()>
     where
         N: TryInto<TableName>,
@@ -90,7 +90,7 @@ impl Connection<Nftables> {
         &self,
         name: N,
         family: Family,
-        flags: u32,
+        flags: impl Into<TableFlags>,
         comment: Option<&str>,
     ) -> Result<()>
     where
@@ -106,6 +106,7 @@ impl Connection<Nftables> {
         let nfgenmsg = NfGenMsg::new(family);
         builder.append(&nfgenmsg);
         builder.append_attr_str(NFTA_TABLE_NAME, name.as_str());
+        let flags = flags.into().bits();
         if flags != 0 {
             // NFTA_TABLE_FLAGS is big-endian per kernel convention
             // (matches the existing list_tables parser at
@@ -873,7 +874,7 @@ impl Connection<Nftables> {
             // Paired in network order, read in host order (#703).
             let host_order = [SetKeyType::Mark, SetKeyType::IfIndex, SetKeyType::ClassId]
                 .iter()
-                .any(|t| info.is_some_and(|s| s.key_type == t.type_id()));
+                .any(|t| info.is_some_and(|s| s.key_type_id == t.type_id()));
             if host_order {
                 elements = elements.iter().map(SetElement::wire_to_host).collect();
             }
@@ -1850,7 +1851,7 @@ pub(crate) fn parse_table(data: &[u8], family: Family) -> Option<Table> {
     let mut table = Table {
         name: String::new(),
         family,
-        flags: 0,
+        flags: TableFlags::empty(),
         use_count: 0,
         handle: 0,
         comment: None,
@@ -1862,7 +1863,7 @@ pub(crate) fn parse_table(data: &[u8], family: Family) -> Option<Table> {
                 table.name = attr_str(payload)?;
             }
             NFTA_TABLE_FLAGS if payload.len() >= 4 => {
-                table.flags = u32::from_be_bytes(payload[..4].try_into().unwrap());
+                table.flags = TableFlags(u32::from_be_bytes(payload[..4].try_into().unwrap()));
             }
             NFTA_TABLE_USE if payload.len() >= 4 => {
                 table.use_count = u32::from_be_bytes(payload[..4].try_into().unwrap());
@@ -2010,15 +2011,17 @@ pub(crate) fn parse_set(data: &[u8], family: Family) -> Option<SetInfo> {
         name: String::new(),
         family,
         flags: SetFlags::empty(),
-        key_type: 0,
+        key_type: SetKeyType::Other { type_id: 0, len: 0 },
+        key_type_id: 0,
         key_len: 0,
         handle: 0,
         size: None,
         timeout: None,
         gc_interval: None,
         data_type: None,
+        data_type_id: None,
         data_len: None,
-        object_type: None,
+        object_type_id: None,
         comment: None,
         managed: false,
         policy: SetPolicy::Performance,
@@ -2039,13 +2042,13 @@ pub(crate) fn parse_set(data: &[u8], family: Family) -> Option<SetInfo> {
                 set.managed = super::userdata::is_owned(payload);
             }
             NFTA_SET_DATA_TYPE if payload.len() >= 4 => {
-                set.data_type = Some(u32::from_be_bytes(payload[..4].try_into().unwrap()));
+                set.data_type_id = Some(u32::from_be_bytes(payload[..4].try_into().unwrap()));
             }
             NFTA_SET_DATA_LEN if payload.len() >= 4 => {
                 set.data_len = Some(u32::from_be_bytes(payload[..4].try_into().unwrap()));
             }
             NFTA_SET_OBJ_TYPE if payload.len() >= 4 => {
-                set.object_type = Some(u32::from_be_bytes(payload[..4].try_into().unwrap()));
+                set.object_type_id = Some(u32::from_be_bytes(payload[..4].try_into().unwrap()));
             }
             NFTA_SET_TIMEOUT if payload.len() >= 8 => {
                 let ms = u64::from_be_bytes(payload[..8].try_into().unwrap());
@@ -2074,7 +2077,7 @@ pub(crate) fn parse_set(data: &[u8], family: Family) -> Option<SetInfo> {
                 set.flags = SetFlags(u32::from_be_bytes(payload[..4].try_into().unwrap()));
             }
             NFTA_SET_KEY_TYPE if payload.len() >= 4 => {
-                set.key_type = u32::from_be_bytes(payload[..4].try_into().unwrap());
+                set.key_type_id = u32::from_be_bytes(payload[..4].try_into().unwrap());
             }
             NFTA_SET_KEY_LEN if payload.len() >= 4 => {
                 set.key_len = u32::from_be_bytes(payload[..4].try_into().unwrap());
@@ -2085,6 +2088,12 @@ pub(crate) fn parse_set(data: &[u8], family: Family) -> Option<SetInfo> {
             _ => {}
         }
     }
+    // Typed once every attribute is in: the attributes come in any order.
+    set.key_type = SetKeyType::from_kernel(set.key_type_id, set.key_len);
+    set.data_type =
+        SetDataType::from_kernel(set.flags, set.data_type_id, set.data_len, set.object_type_id)
+            .ok()
+            .flatten();
 
     if set.name.is_empty() { None } else { Some(set) }
 }
@@ -2475,7 +2484,7 @@ impl Transaction {
     /// batch. Mirrors the imperative
     /// [`Connection::<Nftables>::add_table_with_flags`](Connection).
     /// Use [`Self::add_table`] when no flags are needed.
-    pub fn add_table_with_flags(self, name: &str, family: Family, flags: u32) -> Self {
+    pub fn add_table_with_flags(self, name: &str, family: Family, flags: impl Into<TableFlags>) -> Self {
         self.add_table_with_comment(name, family, flags, None)
     }
 
@@ -2485,7 +2494,7 @@ impl Transaction {
         mut self,
         name: &str,
         family: Family,
-        flags: u32,
+        flags: impl Into<TableFlags>,
         comment: Option<&str>,
     ) -> Self {
         let mut builder = MessageBuilder::new(
@@ -2495,6 +2504,7 @@ impl Transaction {
         let nfgenmsg = NfGenMsg::new(family);
         builder.append(&nfgenmsg);
         builder.append_attr_str(NFTA_TABLE_NAME, name);
+        let flags = flags.into().bits();
         if flags != 0 {
             // NFTA_TABLE_FLAGS is big-endian per kernel convention
             // (matches the existing list_tables parser at
@@ -2514,12 +2524,12 @@ impl Transaction {
     /// nothing when the attribute is absent, so clearing a flag that way
     /// was a silent no-op (#479). Only `NFT_TABLE_F_DORMANT` can change on
     /// a live table; a persist or owner change is `EOPNOTSUPP`.
-    pub fn update_table(mut self, name: &str, family: Family, flags: u32) -> Self {
+    pub fn update_table(mut self, name: &str, family: Family, flags: impl Into<TableFlags>) -> Self {
         let mut builder = MessageBuilder::new(nft_msg_type(NFT_MSG_NEWTABLE), NLM_F_REQUEST);
         let nfgenmsg = NfGenMsg::new(family);
         builder.append(&nfgenmsg);
         builder.append_attr_str(NFTA_TABLE_NAME, name);
-        builder.append_attr_u32_be(NFTA_TABLE_FLAGS, flags);
+        builder.append_attr_u32_be(NFTA_TABLE_FLAGS, flags.into().bits());
         self.push(builder);
         self
     }
@@ -2830,10 +2840,11 @@ impl Transaction {
     }
 
     /// Update an existing object in place: `NFT_MSG_NEWOBJ` without
-    /// `NLM_F_EXCL`. Only a quota can be updated — its size and `over`
-    /// change and its consumption stays. For a counter or a limit the
-    /// kernel accepts the message and changes **nothing** (they have no
-    /// update operation), so a changed limit must be deleted and created.
+    /// `NLM_F_EXCL`. Only a quota and a synproxy can be updated — a quota's
+    /// size and `over` change and its consumption stays; a synproxy takes
+    /// its new options. For the other kinds the kernel accepts the message
+    /// and changes **nothing** (they have no update operation), so a
+    /// changed limit must be deleted and created.
     pub fn update_object(mut self, object: &Object) -> Self {
         let mut builder = MessageBuilder::new(nft_msg_type(NFT_MSG_NEWOBJ), NLM_F_REQUEST);
         if let Err(e) = append_object(&mut builder, object) {
@@ -2950,8 +2961,11 @@ impl RawMessage {
 
 /// Append an object's table, name, type and data: a NEWOBJ's attributes.
 fn append_object(builder: &mut MessageBuilder, object: &Object) -> Result<()> {
-    if let super::object::ObjectConfig::CtTimeout(timeout) = &object.config {
-        timeout.check()?;
+    match &object.config {
+        super::object::ObjectConfig::CtTimeout(timeout) => timeout.check()?,
+        super::object::ObjectConfig::CtExpect(expect) => expect.check(object.family)?,
+        super::object::ObjectConfig::Tunnel(tunnel) => tunnel.check()?,
+        _ => {}
     }
     append_object_key(
         builder,
@@ -4154,7 +4168,8 @@ mod transaction_tests {
         assert_eq!(be(find_attr(marks, NFTA_SET_DATA_TYPE).unwrap()), 19); // TYPE_MARK
         assert_eq!(be(find_attr(marks, NFTA_SET_DATA_LEN).unwrap()), 4);
         let info = parse_set(marks, Family::Inet).unwrap();
-        assert_eq!((info.data_type, info.data_len), (Some(19), Some(4)));
+        assert_eq!((info.data_type_id, info.data_len), (Some(19), Some(4)));
+        assert_eq!(info.data_type, Some(SetDataType::Value(SetKeyType::Mark)));
 
         // A verdict map's type is NFT_DATA_VERDICT; the kernel sizes it.
         let vm = body_after_nfgenmsg(&tx.messages[1]);

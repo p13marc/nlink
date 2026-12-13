@@ -45,6 +45,12 @@ pub enum Expr {
     /// Load an extension header / option field into a register
     /// (`tcp option maxseg size`). The rule stops matching when the
     /// header or option is absent.
+    ///
+    /// With `present`, load whether the header or option is there instead
+    /// (`NFT_EXTHDR_F_PRESENT`, `tcp option sack-perm exists`): one byte, 1
+    /// or 0, which nft reads with `offset` 0 and `len` 1 (#1014).
+    /// [`Rule::match_exthdr_exists`](super::Rule::match_exthdr_exists)
+    /// writes it as nft does.
     Exthdr {
         dreg: Register,
         op: ExthdrOp,
@@ -54,6 +60,8 @@ pub enum Expr {
         offset: u32,
         /// Number of bytes loaded.
         len: u32,
+        /// Load whether it is there, not its bytes.
+        present: bool,
     },
     /// Overwrite an extension header / option field from a register
     /// (`tcp option maxseg size set ...`). The kernel fixes up the
@@ -103,9 +111,8 @@ pub enum Expr {
     ///
     /// [`Rule::reject`]: super::types::Rule::reject
     Reject {
-        /// `NFT_REJECT_ICMP_UNREACH` / `NFT_REJECT_TCP_RST` /
-        /// `NFT_REJECT_ICMPX_UNREACH`.
-        reject_type: u32,
+        /// What it answers with.
+        reject_type: RejectType,
         /// ICMP code to send. Ignored for `NFT_REJECT_TCP_RST`.
         icmp_code: u8,
     },
@@ -116,8 +123,9 @@ pub enum Expr {
     /// Hand the packet to a local socket at the address and port in the
     /// registers, keeping its destination (#703). See [`Rule::tproxy`].
     Tproxy {
-        /// `NFPROTO_IPV4`, `NFPROTO_IPV6`, or 0 (an inet table, either).
-        family: u8,
+        /// [`Family::Ip`] or [`Family::Ip6`]; `None`, either (an inet
+        /// table's, sent as 0).
+        family: Option<Family>,
         sreg_addr: Option<Register>,
         sreg_port: Option<Register>,
     },
@@ -126,6 +134,9 @@ pub enum Expr {
     Socket {
         dreg: Register,
         key: SocketKey,
+        /// `socket cgroupv2 level <level>`: the cgroup's depth (#989).
+        /// Sent only with [`SocketKey::Cgroupv2`]; 0 for the other keys.
+        level: u8,
     },
     /// Answer a SYN for the server with a SYN cookie (#703) — see
     /// [`SynproxyExpr`].
@@ -934,10 +945,9 @@ pub enum SocketKey {
     /// `socket wildcard`: the socket is bound to the wildcard address
     /// (1 byte).
     Wildcard = 2,
-    /// `socket cgroupv2 level N`: the socket's cgroup at a level. Not
-    /// modelled: neither [`Expr::Socket`] nor a match carries the level
-    /// the kernel requires, so a rule with it is refused when it is
-    /// lowered, and one read back stays an unknown expression (#989).
+    /// `socket cgroupv2 level N`: the id of the socket's cgroup's
+    /// ancestor at level `N` (8 bytes, host order), with the level in
+    /// [`Expr::Socket`]'s `level` (#989).
     Cgroupv2 = 3,
 }
 
@@ -960,6 +970,8 @@ pub enum OsfTtl {
 /// connection to it once the client's ACK proves the address (#703).
 /// Allowed in `input` and `forward` filter chains; the SYN must come
 /// untracked (`notrack` in a raw chain) or `ct state invalid`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SynproxyExpr {
@@ -1317,7 +1329,7 @@ fn rejects_for_family(exprs: &[Expr], family: Family) -> std::borrow::Cow<'_, [E
     };
     let icmpx = |e: &Expr| {
         matches!(e, Expr::Reject { reject_type, icmp_code }
-            if *reject_type == NFT_REJECT_ICMPX_UNREACH && usize::from(*icmp_code) < table.len())
+            if *reject_type == RejectType::IcmpxUnreach && usize::from(*icmp_code) < table.len())
     };
     if !exprs.iter().any(icmpx) {
         return std::borrow::Cow::Borrowed(exprs);
@@ -1327,7 +1339,7 @@ fn rejects_for_family(exprs: &[Expr], family: Family) -> std::borrow::Cow<'_, [E
             .iter()
             .map(|e| match e {
                 Expr::Reject { icmp_code, .. } if icmpx(e) => Expr::Reject {
-                    reject_type: NFT_REJECT_ICMP_UNREACH,
+                    reject_type: RejectType::IcmpUnreach,
                     icmp_code: table[usize::from(*icmp_code)],
                 },
                 other => other.clone(),
@@ -1376,11 +1388,13 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
             exthdr_type,
             offset,
             len,
+            present,
         } => {
             builder.append_attr_str(NFTA_EXPR_NAME, "exthdr");
             let data = builder.nest_start(NFTA_EXPR_DATA | 0x8000);
             builder.append_attr_u32_be(NFTA_EXTHDR_DREG, dreg.wire());
-            write_exthdr_common(builder, *op, *exthdr_type, *offset, *len, true);
+            let flags = if *present { NFT_EXTHDR_F_PRESENT } else { 0 };
+            write_exthdr_common(builder, *op, *exthdr_type, *offset, *len, Some(flags));
             builder.nest_end(data);
         }
         Expr::ExthdrSet {
@@ -1400,7 +1414,7 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
                 *exthdr_type,
                 *offset,
                 *len,
-                form == WireForm::Echo,
+                (form == WireForm::Echo).then_some(0),
             );
             builder.nest_end(data);
         }
@@ -1609,14 +1623,14 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
         } => {
             builder.append_attr_str(NFTA_EXPR_NAME, "reject");
             let data = builder.nest_start(NFTA_EXPR_DATA | 0x8000);
-            builder.append_attr_u32_be(NFTA_REJECT_TYPE, *reject_type);
+            builder.append_attr_u32_be(NFTA_REJECT_TYPE, reject_type.number());
             // NFTA_REJECT_ICMP_CODE is a u8 on the wire. `nft_reject_init`
             // requires it for the two ICMP types and ignores it for a TCP
             // reset, and `nft_reject_dump` only emits it for the ICMP types
             // — so a TCP_RST that sent it (as this used to, on the belief
             // that the kernel wanted it) never matched its own echo, and a
             // declared `reject with tcp reset` was replaced on every apply.
-            if *reject_type != NFT_REJECT_TCP_RST {
+            if *reject_type != RejectType::TcpRst {
                 builder.append_attr(NFTA_REJECT_ICMP_CODE, &[*icmp_code]);
             }
             builder.nest_end(data);
@@ -1695,7 +1709,7 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
         } => {
             builder.append_attr_str(NFTA_EXPR_NAME, "tproxy");
             let data = builder.nest_start(NFTA_EXPR_DATA | 0x8000);
-            builder.append_attr_u32_be(NFTA_TPROXY_FAMILY, u32::from(*family));
+            builder.append_attr_u32_be(NFTA_TPROXY_FAMILY, family.map_or(0, |f| f as u32));
             if let Some(r) = sreg_addr {
                 builder.append_attr_u32_be(NFTA_TPROXY_REG_ADDR, r.wire());
             }
@@ -1704,11 +1718,16 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
             }
             builder.nest_end(data);
         }
-        Expr::Socket { dreg, key } => {
+        // `nft_socket_init` requires a level with cgroupv2 and
+        // `nft_socket_dump` echoes one only with it.
+        Expr::Socket { dreg, key, level } => {
             builder.append_attr_str(NFTA_EXPR_NAME, "socket");
             let data = builder.nest_start(NFTA_EXPR_DATA | 0x8000);
             builder.append_attr_u32_be(NFTA_SOCKET_KEY, *key as u32);
             builder.append_attr_u32_be(NFTA_SOCKET_DREG, dreg.wire());
+            if *key == SocketKey::Cgroupv2 {
+                builder.append_attr_u32_be(NFTA_SOCKET_LEVEL, u32::from(*level));
+            }
             builder.nest_end(data);
         }
         // `nft_osf_dump` echoes all three; `nft_osf_init` refuses a FLAGS
@@ -1724,13 +1743,10 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
             }
             builder.nest_end(data);
         }
-        // What `nft_synproxy_dump` echoes: all three, always.
         Expr::Synproxy(s) => {
             builder.append_attr_str(NFTA_EXPR_NAME, "synproxy");
             let data = builder.nest_start(NFTA_EXPR_DATA | 0x8000);
-            builder.append_attr_u16_be(NFTA_SYNPROXY_MSS, s.mss.unwrap_or(0));
-            builder.append_attr(NFTA_SYNPROXY_WSCALE, &[s.wscale.unwrap_or(0)]);
-            builder.append_attr_u32_be(NFTA_SYNPROXY_FLAGS, s.flags());
+            write_synproxy_attrs(builder, s);
             builder.nest_end(data);
         }
         Expr::Dup { sreg_addr, sreg_dev } => {
@@ -1954,6 +1970,14 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
 }
 
 /// The attributes of a packet `limit`, as an expression or a limit object.
+/// A synproxy's attributes, the statement's and the object's alike: what
+/// `nft_synproxy_dump` echoes, all three always.
+pub(crate) fn write_synproxy_attrs(builder: &mut MessageBuilder, s: &SynproxyExpr) {
+    builder.append_attr_u16_be(NFTA_SYNPROXY_MSS, s.mss.unwrap_or(0));
+    builder.append_attr(NFTA_SYNPROXY_WSCALE, &[s.wscale.unwrap_or(0)]);
+    builder.append_attr_u32_be(NFTA_SYNPROXY_FLAGS, s.flags());
+}
+
 pub(crate) fn write_limit_attrs(builder: &mut MessageBuilder, limit: &LimitExpr) {
     builder.append_attr_u64_be(NFTA_LIMIT_RATE, limit.rate);
     builder.append_attr_u64_be(NFTA_LIMIT_UNIT, limit.unit.to_u64());
@@ -2044,23 +2068,22 @@ pub(crate) fn millis(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Attributes shared by the load and set forms of `exthdr`. `FLAGS` is
-/// 0 (no `NFT_EXTHDR_F_PRESENT`); the kernel always dumps it, so it is
-/// written whenever the kernel accepts it, to keep declared and dumped
-/// bodies byte-equal.
+/// Attributes shared by the load and set forms of `exthdr`. The kernel
+/// always dumps `FLAGS`, so it is written whenever the kernel accepts it
+/// (`Some`), to keep declared and dumped bodies byte-equal.
 fn write_exthdr_common(
     builder: &mut MessageBuilder,
     op: ExthdrOp,
     exthdr_type: u8,
     offset: u32,
     len: u32,
-    with_flags: bool,
+    flags: Option<u32>,
 ) {
     builder.append_attr_u8(NFTA_EXTHDR_TYPE, exthdr_type);
     builder.append_attr_u32_be(NFTA_EXTHDR_OFFSET, offset);
     builder.append_attr_u32_be(NFTA_EXTHDR_LEN, len);
-    if with_flags {
-        builder.append_attr_u32_be(NFTA_EXTHDR_FLAGS, 0);
+    if let Some(flags) = flags {
+        builder.append_attr_u32_be(NFTA_EXTHDR_FLAGS, flags);
     }
     builder.append_attr_u32_be(NFTA_EXTHDR_OP, op as u32);
 }
@@ -2150,7 +2173,8 @@ pub enum RuleExpr {
         /// Source register.
         sreg: Register,
     },
-    /// `exthdr` load of an extension header / option field.
+    /// `exthdr` load of an extension header / option field, or of whether
+    /// it is there.
     #[non_exhaustive]
     Exthdr {
         /// Destination register.
@@ -2163,6 +2187,8 @@ pub enum RuleExpr {
         offset: u32,
         /// Number of bytes loaded.
         len: u32,
+        /// `NFT_EXTHDR_F_PRESENT`: whether it is there (#1014).
+        present: bool,
     },
     /// `exthdr` set: overwrite an extension header / option field.
     #[non_exhaustive]
@@ -2383,8 +2409,8 @@ pub enum RuleExpr {
     /// `tproxy`.
     #[non_exhaustive]
     Tproxy {
-        /// `NFPROTO_IPV4`, `NFPROTO_IPV6`, or 0.
-        family: u8,
+        /// [`Family::Ip`] or [`Family::Ip6`]; `None` for either.
+        family: Option<Family>,
         /// The register with the address, if any.
         sreg_addr: Option<Register>,
         /// The register with the port, if any.
@@ -2397,6 +2423,8 @@ pub enum RuleExpr {
         dreg: Register,
         /// What is loaded.
         key: SocketKey,
+        /// A `cgroupv2` key's level; 0 for the other keys.
+        level: u8,
     },
     /// `synproxy`.
     Synproxy(SynproxyExpr),
@@ -2460,9 +2488,8 @@ pub enum RuleExpr {
     /// `reject`.
     #[non_exhaustive]
     Reject {
-        /// [`NFT_REJECT_ICMP_UNREACH`], [`NFT_REJECT_TCP_RST`] or
-        /// [`NFT_REJECT_ICMPX_UNREACH`].
-        reject_type: u32,
+        /// What it answers with.
+        reject_type: RejectType,
         /// The ICMP code; `None` for a TCP reset.
         icmp_code: Option<u8>,
     },
@@ -2542,12 +2569,14 @@ impl RuleExpr {
                 exthdr_type,
                 offset,
                 len,
+                present,
             } => Expr::Exthdr {
                 dreg,
                 op,
                 exthdr_type,
                 offset,
                 len,
+                present,
             },
             Self::ExthdrSet {
                 sreg,
@@ -2695,7 +2724,7 @@ impl RuleExpr {
                 sreg_addr,
                 sreg_port,
             },
-            Self::Socket { dreg, key } => Expr::Socket { dreg, key },
+            Self::Socket { dreg, key, level } => Expr::Socket { dreg, key, level },
             Self::Synproxy(s) => Expr::Synproxy(s),
             Self::Osf { dreg, ttl, version } => Expr::Osf { dreg, ttl, version },
             Self::Numgen {
@@ -2834,7 +2863,10 @@ fn parse_expr(name: &str, data: &[u8]) -> RuleExpr {
         "log" => parse_log(data),
         "queue" => parse_queue(data),
         "tproxy" => u32_attr(data, NFTA_TPROXY_FAMILY)
-            .and_then(|f| u8::try_from(f).ok())
+            .and_then(|f| match f {
+                0 => Some(None),
+                f => u8::try_from(f).ok().and_then(Family::from_u8).map(Some),
+            })
             .map(|family| RuleExpr::Tproxy {
                 family,
                 sreg_addr: reg_attr(data, NFTA_TPROXY_REG_ADDR),
@@ -2900,11 +2932,17 @@ fn parse_socket(data: &[u8]) -> Option<RuleExpr> {
         0 => SocketKey::Transparent,
         1 => SocketKey::Mark,
         2 => SocketKey::Wildcard,
+        3 => SocketKey::Cgroupv2,
         _ => return None,
+    };
+    let level = match key {
+        SocketKey::Cgroupv2 => u8::try_from(u32_attr(data, NFTA_SOCKET_LEVEL)?).ok()?,
+        _ => 0,
     };
     Some(RuleExpr::Socket {
         dreg: reg_attr(data, NFTA_SOCKET_DREG)?,
         key,
+        level,
     })
 }
 
@@ -2929,8 +2967,9 @@ fn parse_osf(data: &[u8]) -> Option<RuleExpr> {
     })
 }
 
-/// A `synproxy`: its announced options, by its flags.
-fn parse_synproxy(data: &[u8]) -> Option<RuleExpr> {
+/// A `synproxy`: its announced options, by its flags. The object's data
+/// is the statement's.
+pub(crate) fn parse_synproxy(data: &[u8]) -> Option<RuleExpr> {
     let flags = u32_attr(data, NFTA_SYNPROXY_FLAGS).unwrap_or(0);
     let known = NF_SYNPROXY_OPT_MSS
         | NF_SYNPROXY_OPT_WSCALE
@@ -2942,9 +2981,13 @@ fn parse_synproxy(data: &[u8]) -> Option<RuleExpr> {
     let attr = |id| AttrIter::new(data).find(|(t, _)| t & 0x7FFF == id).map(|(_, p)| p);
     let mss = attr(NFTA_SYNPROXY_MSS).and_then(|p| get::u16_be(p).ok());
     let wscale = attr(NFTA_SYNPROXY_WSCALE).and_then(|p| p.first().copied());
+    // An option its flags leave off needs no attribute: `then_some(mss?)`
+    // would demand one either way.
+    let mss = if flags & NF_SYNPROXY_OPT_MSS != 0 { Some(mss?) } else { None };
+    let wscale = if flags & NF_SYNPROXY_OPT_WSCALE != 0 { Some(wscale?) } else { None };
     Some(RuleExpr::Synproxy(SynproxyExpr {
-        mss: (flags & NF_SYNPROXY_OPT_MSS != 0).then_some(mss?),
-        wscale: (flags & NF_SYNPROXY_OPT_WSCALE != 0).then_some(wscale?),
+        mss,
+        wscale,
         timestamp: flags & NF_SYNPROXY_OPT_TIMESTAMP != 0,
         sack_perm: flags & NF_SYNPROXY_OPT_SACK_PERM != 0,
     }))
@@ -3048,6 +3091,7 @@ pub(crate) fn parse_limit_attrs(data: &[u8]) -> Option<LimitExpr> {
         60 => LimitUnit::Minute,
         3600 => LimitUnit::Hour,
         86400 => LimitUnit::Day,
+        604_800 => LimitUnit::Week,
         _ => return None,
     };
     let rate = u64_of(NFTA_LIMIT_RATE)?;
@@ -3117,7 +3161,9 @@ fn parse_reject(data: &[u8]) -> Option<RuleExpr> {
     let mut icmp_code = None;
     for (attr, payload) in AttrIter::new(data) {
         match attr & 0x7FFF {
-            NFTA_REJECT_TYPE => reject_type = Some(get::u32_be(payload).ok()?),
+            NFTA_REJECT_TYPE => {
+                reject_type = Some(RejectType::from_u32(get::u32_be(payload).ok()?)?)
+            }
             NFTA_REJECT_ICMP_CODE => icmp_code = Some(*payload.first()?),
             _ => {}
         }
@@ -3278,10 +3324,13 @@ fn parse_exthdr(data: &[u8]) -> Option<RuleExpr> {
             _ => {}
         }
     }
-    // Flags (`NFT_EXTHDR_F_PRESENT`) are not modelled: never guess.
-    if flags != 0 {
-        return None;
-    }
+    // `NFT_EXTHDR_F_PRESENT` on a load is modelled; any other flag, or any
+    // flag on a set, is not: never guess.
+    let present = match (flags, dreg) {
+        (0, _) => false,
+        (NFT_EXTHDR_F_PRESENT, Some(_)) => true,
+        _ => return None,
+    };
     let (op, exthdr_type, offset, len) = (op?, exthdr_type?, offset?, len?);
     match (dreg, sreg) {
         (Some(dreg), None) => Some(RuleExpr::Exthdr {
@@ -3290,6 +3339,7 @@ fn parse_exthdr(data: &[u8]) -> Option<RuleExpr> {
             exthdr_type,
             offset,
             len,
+            present,
         }),
         (None, Some(sreg)) => Some(RuleExpr::ExthdrSet {
             sreg,
@@ -3852,7 +3902,7 @@ mod decode_tests {
     #[test]
     fn reject_emits_a_real_reject_expression() {
         let exprs = vec![Expr::Reject {
-            reject_type: NFT_REJECT_ICMPX_UNREACH,
+            reject_type: RejectType::IcmpxUnreach,
             icmp_code: 1,
         }];
 
@@ -3860,7 +3910,7 @@ mod decode_tests {
 
         assert_eq!(
             attrs.get(&NFTA_REJECT_TYPE).map(|v| v.as_slice()),
-            Some(NFT_REJECT_ICMPX_UNREACH.to_be_bytes().as_slice()),
+            Some(RejectType::IcmpxUnreach.number().to_be_bytes().as_slice()),
         );
         assert_eq!(
             attrs.get(&NFTA_REJECT_ICMP_CODE).map(|v| v.as_slice()),
@@ -4041,7 +4091,7 @@ mod decode_tests {
             .limit(10, LimitUnit::Minute)
             .log(Some("dropped: "))
             .expr(LogExpr::new().group(3))
-            .reject_with(NFT_REJECT_ICMPX_UNREACH, NFT_REJECT_ICMPX_PORT_UNREACH)
+            .reject_with(RejectType::IcmpxUnreach, NFT_REJECT_ICMPX_PORT_UNREACH)
             .dnat(Ipv4Addr::new(10, 0, 0, 1), Some(8080))
             .redirect(Some(3128))
             .masquerade()
@@ -4058,7 +4108,7 @@ mod decode_tests {
                 RuleExpr::Log(LogExpr::new().prefix("dropped: ")),
                 RuleExpr::Log(LogExpr::new().group(3)),
                 RuleExpr::Reject {
-                    reject_type: NFT_REJECT_ICMPX_UNREACH,
+                    reject_type: RejectType::IcmpxUnreach,
                     icmp_code: Some(NFT_REJECT_ICMPX_PORT_UNREACH),
                 },
                 RuleExpr::Nat {
@@ -4182,7 +4232,7 @@ mod decode_tests {
                 RuleExpr::Limit(LimitExpr::bytes(crate::Bytes::kib(10), LimitUnit::Second).burst(2048).over()),
                 RuleExpr::Limit(LimitExpr::bytes(crate::Bytes::new(500), LimitUnit::Minute)),
                 RuleExpr::Reject {
-                    reject_type: NFT_REJECT_ICMPX_UNREACH,
+                    reject_type: RejectType::IcmpxUnreach,
                     icmp_code: Some(IcmpxCode::HostUnreachable as u8),
                 },
             ]
@@ -4644,6 +4694,15 @@ mod decode_tests {
             exthdr_type: TCPOPT_MAXSEG,
             offset: 2,
             len: 2,
+            present: false,
+        };
+        let exists = Expr::Exthdr {
+            dreg: Register::R1,
+            op: ExthdrOp::Ipv6,
+            exthdr_type: 44,
+            offset: 0,
+            len: 1,
+            present: true,
         };
         let set = Expr::ExthdrSet {
             sreg: Register::R1,
@@ -4657,7 +4716,7 @@ mod decode_tests {
             sreg: Register::R2,
         };
         assert_eq!(
-            parse_expressions(&encode(&[load, set, meta_set])),
+            parse_expressions(&encode(&[load, exists, set, meta_set])),
             vec![
                 RuleExpr::Exthdr {
                     dreg: Register::R1,
@@ -4665,6 +4724,15 @@ mod decode_tests {
                     exthdr_type: TCPOPT_MAXSEG,
                     offset: 2,
                     len: 2,
+                    present: false,
+                },
+                RuleExpr::Exthdr {
+                    dreg: Register::R1,
+                    op: ExthdrOp::Ipv6,
+                    exthdr_type: 44,
+                    offset: 0,
+                    len: 1,
+                    present: true,
                 },
                 RuleExpr::ExthdrSet {
                     sreg: Register::R1,
@@ -4681,22 +4749,33 @@ mod decode_tests {
         );
     }
 
+    /// #1014: `tcp option maxseg exists` decodes with its presence flag; a
+    /// flag the kernel does not have, or one on a set, is not a guess.
     #[test]
-    fn exthdr_with_present_flag_decodes_as_unknown() {
-        // `tcp option maxseg exists`: NFT_EXTHDR_F_PRESENT is not modelled.
-        let data = build_attrs(|b| {
-            b.append_attr_u32_be(NFTA_EXTHDR_DREG, 1);
-            b.append_attr_u8(NFTA_EXTHDR_TYPE, TCPOPT_MAXSEG);
-            b.append_attr_u32_be(NFTA_EXTHDR_OFFSET, 0);
-            b.append_attr_u32_be(NFTA_EXTHDR_LEN, 1);
-            b.append_attr_u32_be(NFTA_EXTHDR_FLAGS, 1);
-            b.append_attr_u32_be(NFTA_EXTHDR_OP, 1);
-        });
-        let decoded = parse_expressions(&build_elem("exthdr", &data));
+    fn exthdr_with_present_flag_decodes_as_presence() {
+        let exthdr = |flags: u32, sreg: bool| {
+            let data = build_attrs(|b| {
+                let reg = if sreg { NFTA_EXTHDR_SREG } else { NFTA_EXTHDR_DREG };
+                b.append_attr_u32_be(reg, 1);
+                b.append_attr_u8(NFTA_EXTHDR_TYPE, TCPOPT_MAXSEG);
+                b.append_attr_u32_be(NFTA_EXTHDR_OFFSET, 0);
+                b.append_attr_u32_be(NFTA_EXTHDR_LEN, 1);
+                b.append_attr_u32_be(NFTA_EXTHDR_FLAGS, flags);
+                b.append_attr_u32_be(NFTA_EXTHDR_OP, 1);
+            });
+            parse_expressions(&build_elem("exthdr", &data))
+        };
         assert!(
-            matches!(decoded.as_slice(), [RuleExpr::Unknown { name, .. }] if name == "exthdr"),
-            "got {decoded:?}"
+            matches!(exthdr(1, false).as_slice(), [RuleExpr::Exthdr { present: true, len: 1, .. }]),
+            "got {:?}",
+            exthdr(1, false)
         );
+        for decoded in [exthdr(2, false), exthdr(1, true)] {
+            assert!(
+                matches!(decoded.as_slice(), [RuleExpr::Unknown { name, .. }] if name == "exthdr"),
+                "got {decoded:?}"
+            );
+        }
     }
 
     #[test]
@@ -4868,18 +4947,24 @@ mod decode_tests {
         let mss_only = SynproxyExpr::new().mss(1400);
         let exprs = [
             Expr::Tproxy {
-                family: 2,
+                family: Some(Family::Ip),
                 sreg_addr: Some(Register::R0),
                 sreg_port: Some(Register::R1),
             },
             Expr::Tproxy {
-                family: 0,
+                family: None,
                 sreg_addr: None,
                 sreg_port: Some(Register::R0),
             },
             Expr::Socket {
                 dreg: Register::R0,
                 key: SocketKey::Mark,
+                level: 0,
+            },
+            Expr::Socket {
+                dreg: Register::R1,
+                key: SocketKey::Cgroupv2,
+                level: 2,
             },
             full.clone().into(),
             mss_only.clone().into(),
@@ -4888,18 +4973,24 @@ mod decode_tests {
             parse_expressions(&encode(&exprs)),
             [
                 RuleExpr::Tproxy {
-                    family: 2,
+                    family: Some(Family::Ip),
                     sreg_addr: Some(Register::R0),
                     sreg_port: Some(Register::R1),
                 },
                 RuleExpr::Tproxy {
-                    family: 0,
+                    family: None,
                     sreg_addr: None,
                     sreg_port: Some(Register::R0),
                 },
                 RuleExpr::Socket {
                     dreg: Register::R0,
                     key: SocketKey::Mark,
+                    level: 0,
+                },
+                RuleExpr::Socket {
+                    dreg: Register::R1,
+                    key: SocketKey::Cgroupv2,
+                    level: 2,
                 },
                 RuleExpr::Synproxy(full),
                 RuleExpr::Synproxy(mss_only),
@@ -5016,13 +5107,13 @@ mod decode_tests {
     #[test]
     fn tcp_reset_reject_omits_the_icmp_code() {
         let rst = data_attrs(&[Expr::Reject {
-            reject_type: NFT_REJECT_TCP_RST,
+            reject_type: RejectType::TcpRst,
             icmp_code: 0,
         }]);
         assert_eq!(rst.keys().copied().collect::<Vec<_>>(), [NFTA_REJECT_TYPE]);
 
         // The ICMP types require it.
-        for reject_type in [NFT_REJECT_ICMP_UNREACH, NFT_REJECT_ICMPX_UNREACH] {
+        for reject_type in [RejectType::IcmpUnreach, RejectType::IcmpxUnreach] {
             let icmp = data_attrs(&[Expr::Reject {
                 reject_type,
                 icmp_code: 1,
@@ -5458,23 +5549,23 @@ mod decode_tests {
             other => panic!("{other:?}"),
         };
         let port = [reject(
-            NFT_REJECT_ICMPX_UNREACH,
+            RejectType::IcmpxUnreach,
             NFT_REJECT_ICMPX_PORT_UNREACH,
         )];
-        assert_eq!(sent(&port, Family::Ip), (NFT_REJECT_ICMP_UNREACH, 3));
-        assert_eq!(sent(&port, Family::Ip6), (NFT_REJECT_ICMP_UNREACH, 4));
+        assert_eq!(sent(&port, Family::Ip), (RejectType::IcmpUnreach, 3));
+        assert_eq!(sent(&port, Family::Ip6), (RejectType::IcmpUnreach, 4));
         for family in [Family::Inet, Family::Bridge, Family::Netdev] {
-            assert_eq!(sent(&port, family), (NFT_REJECT_ICMPX_UNREACH, 1));
+            assert_eq!(sent(&port, family), (RejectType::IcmpxUnreach, 1));
         }
         let admin = [reject(
-            NFT_REJECT_ICMPX_UNREACH,
+            RejectType::IcmpxUnreach,
             NFT_REJECT_ICMPX_ADMIN_PROHIBITED,
         )];
-        assert_eq!(sent(&admin, Family::Ip), (NFT_REJECT_ICMP_UNREACH, 13));
-        assert_eq!(sent(&admin, Family::Ip6), (NFT_REJECT_ICMP_UNREACH, 1));
+        assert_eq!(sent(&admin, Family::Ip), (RejectType::IcmpUnreach, 13));
+        assert_eq!(sent(&admin, Family::Ip6), (RejectType::IcmpUnreach, 1));
         // Not an ICMPX reject: untouched.
-        let rst = [reject(NFT_REJECT_TCP_RST, 0)];
-        assert_eq!(sent(&rst, Family::Ip), (NFT_REJECT_TCP_RST, 0));
+        let rst = [reject(RejectType::TcpRst, 0)];
+        assert_eq!(sent(&rst, Family::Ip), (RejectType::TcpRst, 0));
     }
 
     /// A TCP reset gets one `meta l4proto tcp` guard — not a second one
@@ -5498,7 +5589,7 @@ mod decode_tests {
         let bare = Rule::new("t", "c").reject_tcp_reset();
         assert_eq!(l4(&bare), 1);
         assert!(
-            matches!(bare.exprs().last(), Some(Expr::Reject { reject_type, .. }) if *reject_type == NFT_REJECT_TCP_RST)
+            matches!(bare.exprs().last(), Some(Expr::Reject { reject_type, .. }) if *reject_type == RejectType::TcpRst)
         );
         let after_port = Rule::new("t", "c").match_tcp_dport(22).reject_tcp_reset();
         assert_eq!(l4(&after_port), 1);

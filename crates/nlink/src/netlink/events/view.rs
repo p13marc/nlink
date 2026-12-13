@@ -695,7 +695,7 @@ mod tests {
         let table = crate::netlink::nftables::types::Table {
             name: "filter".into(),
             family: crate::netlink::nftables::Family::Inet,
-            flags: 0,
+            flags: crate::netlink::nftables::TableFlags::empty(),
             use_count: 0,
             handle: 3,
             comment: None,

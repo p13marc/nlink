@@ -6,6 +6,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use super::expr::{Expr, SocketKey};
 use super::spec::{Field, Item, Match, Reject, RuleSpec, Stmt, Value};
 use crate::netlink::error::{Error, Result};
+pub use crate::netlink::netfilter::IpProtocol;
 use crate::netlink::tc_handle::TcHandle;
 
 /// nftables address family.
@@ -1373,6 +1374,8 @@ pub enum LimitUnit {
     Minute,
     Hour,
     Day,
+    /// `/week`: 604800 s (#1014).
+    Week,
 }
 
 impl LimitUnit {
@@ -1382,6 +1385,7 @@ impl LimitUnit {
             Self::Minute => 60,
             Self::Hour => 3600,
             Self::Day => 86400,
+            Self::Week => 604_800,
         }
     }
 }
@@ -1642,6 +1646,18 @@ pub enum SocketMatch {
     Wildcard(bool),
     /// `socket mark <mark>`.
     Mark(u32),
+    /// `socket cgroupv2 level <level> <cgroup>` (#989): the socket's
+    /// cgroup is `id` or below it, `level` deep. `id` is the inode number
+    /// of the cgroup's directory in the cgroup2 filesystem
+    /// (`std::os::unix::fs::MetadataExt::ino`), as nft resolves a path;
+    /// `level` counts from the root of the hierarchy, `/sys/fs/cgroup`
+    /// on the host, not from a cgroup namespace's root.
+    Cgroupv2 {
+        /// The cgroup's depth: 1 for `/sys/fs/cgroup/user.slice`.
+        level: u8,
+        /// The cgroup's id.
+        id: u64,
+    },
 }
 
 /// A value a rule computes into its first register (#703): a `numgen`,
@@ -1742,14 +1758,75 @@ pub enum ExthdrOp {
     /// SCTP chunk (`sctp chunk`), kernel 5.14+.
     Sctp = 3,
     /// DCCP option (`dccp option`), kernel 6.5+. The kernel only accepts
-    /// it as an existence test (`NFT_EXTHDR_F_PRESENT`), which
-    /// [`Expr::Exthdr`] does not model, so a
-    /// load built from it is rejected. Upstream has scheduled DCCP option
+    /// it as an existence test ([`Expr::Exthdr`] with `present`); a load
+    /// of its bytes is rejected. Upstream has scheduled DCCP option
     /// matching for removal in 2027.
     Dccp = 4,
 }
 
 impl ExthdrOp {
+    /// The header or option `kind` as nft names it in an existence match,
+    /// `tcp option sack-perm` (#1014): nft 1.1.3's names, a number where it
+    /// prints one (a TCP option or a DCCP option it has no name for), and
+    /// `None` where nlink does not know what it prints.
+    pub(crate) fn exists_text(self, kind: u8) -> Option<String> {
+        let name = |names: &[(u8, &'static str)]| {
+            names.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n)
+        };
+        Some(match self {
+            Self::TcpOpt => {
+                let names = [
+                    (0, "eol"),
+                    (1, "nop"),
+                    (2, "maxseg"),
+                    (3, "window"),
+                    (4, "sack-perm"),
+                    (5, "sack"),
+                    (8, "timestamp"),
+                    (19, "md5sig"),
+                    (30, "mptcp"),
+                    (34, "fastopen"),
+                ];
+                match name(&names) {
+                    Some(n) => format!("tcp option {n}"),
+                    None => format!("tcp option {kind}"),
+                }
+            }
+            Self::Ipv6 => {
+                let names = [(0, "hbh"), (43, "rt"), (44, "frag"), (60, "dst"), (135, "mh")];
+                format!("exthdr {}", name(&names)?)
+            }
+            Self::Ipv4 => {
+                let names = [(7, "rr"), (131, "lsrr"), (137, "ssrr"), (148, "ra")];
+                format!("ip option {}", name(&names)?)
+            }
+            Self::Sctp => {
+                let names = [
+                    (0, "data"),
+                    (1, "init"),
+                    (2, "init-ack"),
+                    (3, "sack"),
+                    (4, "heartbeat"),
+                    (5, "heartbeat-ack"),
+                    (6, "abort"),
+                    (7, "shutdown"),
+                    (8, "shutdown-ack"),
+                    (9, "error"),
+                    (10, "cookie-echo"),
+                    (11, "cookie-ack"),
+                    (12, "ecne"),
+                    (13, "cwr"),
+                    (14, "shutdown-complete"),
+                    (128, "asconf-ack"),
+                    (192, "forward-tsn"),
+                    (193, "asconf"),
+                ];
+                format!("sctp chunk {}", name(&names)?)
+            }
+            Self::Dccp => format!("dccp option {kind}"),
+        })
+    }
+
     /// Reverse mapping for the expression decoder. `None` for ops the
     /// typed enum doesn't model yet.
     pub(crate) fn from_u32(v: u32) -> Option<Self> {
@@ -2494,7 +2571,7 @@ pub struct Table {
     /// Address family.
     pub family: Family,
     /// Flags.
-    pub flags: u32,
+    pub flags: TableFlags,
     /// Number of chains using this table.
     pub use_count: u32,
     /// Kernel handle.
@@ -2946,13 +3023,16 @@ impl Rule {
     }
 
     /// Match the packet's local socket (#703): `socket transparent 1`,
-    /// `socket wildcard 0`, `socket mark 7`. A packet with no local
-    /// socket does not match.
+    /// `socket wildcard 0`, `socket mark 7`, `socket cgroupv2 level 1
+    /// "user.slice"` (#989). A packet with no local socket does not match.
     pub fn match_socket(self, m: SocketMatch) -> Self {
         let (key, value) = match m {
             SocketMatch::Transparent(on) => (SocketKey::Transparent, Value::Bool(on)),
             SocketMatch::Wildcard(on) => (SocketKey::Wildcard, Value::Bool(on)),
             SocketMatch::Mark(mark) => (SocketKey::Mark, Value::from(mark)),
+            SocketMatch::Cgroupv2 { level, id } => {
+                return self.then(Match::eq(Field::SocketCgroupv2 { level }, Value::Int(id)));
+            }
         };
         self.then(Match::eq(Field::Socket(key), value))
     }
@@ -3419,6 +3499,37 @@ impl Rule {
         self.objref(super::object::ObjectType::CtTimeout, name)
     }
 
+    /// `ct expectation set "<name>"`: have the packet's connection expect
+    /// the one the named [`CtExpectObject`](super::CtExpectObject)
+    /// describes (#1013). The kernel adds it only while the connection is
+    /// unconfirmed, on its first packet, and drops a packet whose
+    /// expectation clashes with one already there.
+    pub fn set_ct_expectation(self, name: &str) -> Self {
+        self.objref(super::object::ObjectType::CtExpect, name)
+    }
+
+    /// Check against the named connection limit
+    /// ([`ConnlimitObject`](super::ConnlimitObject), #1013): the rule goes
+    /// on while it matches. nft has no syntax for it.
+    pub fn connlimit_named(self, name: &str) -> Self {
+        self.objref(super::object::ObjectType::Connlimit, name)
+    }
+
+    /// `synproxy name "<name>"`: answer the SYN with the named SYN proxy's
+    /// options ([`ObjectConfig::Synproxy`](super::ObjectConfig::Synproxy),
+    /// #1013). Like the statement, in an input or forward chain only.
+    pub fn synproxy_named(self, name: &str) -> Self {
+        self.objref(super::object::ObjectType::Synproxy, name)
+    }
+
+    /// Give the packet the named tunnel's metadata
+    /// ([`TunnelObject`](super::TunnelObject), #1013), for a
+    /// collect-metadata device to encapsulate it with. nft (1.1.3) has no
+    /// syntax for it.
+    pub fn set_tunnel(self, name: &str) -> Self {
+        self.objref(super::object::ObjectType::Tunnel, name)
+    }
+
     /// `counter name <field> map @<map>` (and the same for quotas and
     /// limits): use the object the object map holds for `field` — one
     /// counter per address, ipset's per-element `counters`. A packet whose
@@ -3519,8 +3630,8 @@ impl Rule {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn match_l4proto(self, proto: u8) -> Self {
-        self.then(Match::eq(Field::L4Proto, proto))
+    pub fn match_l4proto(self, proto: impl Into<IpProtocol>) -> Self {
+        self.then(Match::eq(Field::L4Proto, proto.into().number()))
     }
 
     /// Match `field` within `first..=last`, both included, as `nft`'s
@@ -3680,6 +3791,20 @@ impl Rule {
         ))
     }
 
+    /// Match a packet that carries the extension header, option or chunk
+    /// `kind` (#1014): `tcp option sack-perm exists` is
+    /// `match_exthdr_exists(ExthdrOp::TcpOpt, 4)`, `exthdr frag exists`
+    /// `match_exthdr_exists(ExthdrOp::Ipv6, 44)`. Written as nft writes it,
+    /// behind `meta nfproto` for an IPv6 header or an IP option.
+    pub fn match_exthdr_exists(self, op: ExthdrOp, kind: u8) -> Self {
+        self.then(Match::eq(Field::Exthdr { op, kind }, true))
+    }
+
+    /// Match a packet without it: `tcp option sack-perm missing`.
+    pub fn match_exthdr_missing(self, op: ExthdrOp, kind: u8) -> Self {
+        self.then(Match::eq(Field::Exthdr { op, kind }, false))
+    }
+
     /// Match a packet whose address, as `flags` looks it up, is of
     /// `addr_type`: `fib daddr type local` is
     /// `match_fib_type(FibFlags::DADDR, RouteType::Local)`.
@@ -3720,8 +3845,8 @@ impl Rule {
     }
 
     /// Match a layer-4 protocol other than `proto`: `meta l4proto != <proto>`.
-    pub fn match_l4proto_not(self, proto: u8) -> Self {
-        self.then(Match::ne(Field::L4Proto, proto))
+    pub fn match_l4proto_not(self, proto: impl Into<IpProtocol>) -> Self {
+        self.then(Match::ne(Field::L4Proto, proto.into().number()))
     }
 
     /// Match TCP source port.
@@ -3983,21 +4108,14 @@ impl Rule {
     }
 
     /// Reject the packet with an explicit reject type and ICMP code.
-    ///
-    /// `reject_type` is one of [`NFT_REJECT_ICMP_UNREACH`],
-    /// [`NFT_REJECT_TCP_RST`] or [`NFT_REJECT_ICMPX_UNREACH`]. `icmp_code` is
-    /// ignored for a TCP reset.
-    ///
-    /// [`NFT_REJECT_ICMP_UNREACH`]: super::NFT_REJECT_ICMP_UNREACH
-    /// [`NFT_REJECT_TCP_RST`]: super::NFT_REJECT_TCP_RST
-    /// [`NFT_REJECT_ICMPX_UNREACH`]: super::NFT_REJECT_ICMPX_UNREACH
+    /// `icmp_code` is ignored for a TCP reset.
     ///
     /// A TCP reset gets a `meta l4proto tcp` guard unless the rule already
-    /// has one (#480). `NFT_REJECT_ICMP_UNREACH` gets no guard here: in an
+    /// has one (#480). [`RejectType::IcmpUnreach`] gets no guard here: in an
     /// `inet` chain it sends the code to IPv4 and IPv6 packets alike, so
     /// prefer [`reject_icmp`](Self::reject_icmp) /
     /// [`reject_icmpv6`](Self::reject_icmpv6) there.
-    pub fn reject_with(self, reject_type: u32, icmp_code: u8) -> Self {
+    pub fn reject_with(self, reject_type: RejectType, icmp_code: u8) -> Self {
         self.then(Stmt::Reject(Reject::With {
             reject_type,
             code: icmp_code,
@@ -4412,6 +4530,139 @@ impl SetPolicy {
             1 => Some(Self::Memory),
             _ => None,
         }
+    }
+}
+
+/// What a `reject` answers with: `NFTA_REJECT_TYPE`, the `NFT_REJECT_*`
+/// numbers (#1016). The kernel refuses any other (`EINVAL`).
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+#[non_exhaustive]
+pub enum RejectType {
+    /// `NFT_REJECT_ICMP_UNREACH`: an ICMP destination unreachable to an
+    /// IPv4 packet, an ICMPv6 one to an IPv6 packet, with the rule's code.
+    IcmpUnreach = 0,
+    /// `NFT_REJECT_TCP_RST`: a TCP reset.
+    TcpRst = 1,
+    /// `NFT_REJECT_ICMPX_UNREACH`: the unreachable of the packet's family,
+    /// with an [`IcmpxCode`].
+    IcmpxUnreach = 2,
+}
+
+impl RejectType {
+    /// The type the kernel numbers `n`, if it has one.
+    pub fn from_u32(n: u32) -> Option<Self> {
+        match n {
+            0 => Some(Self::IcmpUnreach),
+            1 => Some(Self::TcpRst),
+            2 => Some(Self::IcmpxUnreach),
+            _ => None,
+        }
+    }
+
+    /// Its number, `NFT_REJECT_*`.
+    pub fn number(self) -> u32 {
+        self as u32
+    }
+}
+
+impl From<RejectType> for u32 {
+    fn from(reject: RejectType) -> Self {
+        reject.number()
+    }
+}
+
+impl TryFrom<u32> for RejectType {
+    type Error = crate::netlink::Error;
+    fn try_from(n: u32) -> Result<Self> {
+        Self::from_u32(n).ok_or_else(|| {
+            crate::netlink::Error::invalid_message(format!("reject: no reject type {n}"))
+        })
+    }
+}
+
+/// Table flags: `NFTA_TABLE_FLAGS`, the `NFT_TABLE_F_*` bits (#1016), in
+/// the shape of [`SetFlags`]. Combine with `|`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TableFlags(pub u32);
+
+impl TableFlags {
+    /// `NFT_TABLE_F_DORMANT`: the table's base chains are not hooked.
+    pub const DORMANT: Self = Self(super::NFT_TABLE_F_DORMANT);
+    /// `NFT_TABLE_F_OWNER`: the table goes with the socket that made it.
+    pub const OWNER: Self = Self(super::NFT_TABLE_F_OWNER);
+    /// `NFT_TABLE_F_PERSIST`: an owned table outlives its owner (6.9+).
+    pub const PERSIST: Self = Self(super::NFT_TABLE_F_PERSIST);
+
+    /// No flags.
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// The bits.
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether no bit is set.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every bit of `other` is set.
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl std::ops::BitOr for TableFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitAnd for TableFlags {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl std::ops::BitXor for TableFlags {
+    type Output = Self;
+    fn bitxor(self, rhs: Self) -> Self {
+        Self(self.0 ^ rhs.0)
+    }
+}
+
+impl std::ops::Not for TableFlags {
+    type Output = Self;
+    fn not(self) -> Self {
+        Self(!self.0)
+    }
+}
+
+impl fmt::LowerHex for TableFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
+impl From<u32> for TableFlags {
+    fn from(bits: u32) -> Self {
+        Self(bits)
+    }
+}
+
+impl From<TableFlags> for u32 {
+    fn from(flags: TableFlags) -> Self {
+        flags.0
     }
 }
 
@@ -5275,8 +5526,12 @@ pub struct SetInfo {
     pub family: Family,
     /// Flags.
     pub flags: SetFlags,
-    /// Key type ID.
-    pub key_type: u32,
+    /// Its key type (#1016): a type nlink has no name for, or a
+    /// concatenation whose lengths do not add up, is
+    /// [`SetKeyType::Other`] with the kernel's numbers.
+    pub key_type: SetKeyType,
+    /// `NFTA_SET_KEY_TYPE`, as the kernel stores it.
+    pub(crate) key_type_id: u32,
     /// Key length.
     pub key_len: u32,
     /// Kernel handle.
@@ -5290,13 +5545,18 @@ pub struct SetInfo {
     pub timeout: Option<std::time::Duration>,
     /// Garbage-collection interval (`NFTA_SET_GC_INTERVAL`), if set.
     pub gc_interval: Option<std::time::Duration>,
-    /// A map's data type (`NFTA_SET_DATA_TYPE`): `NFT_DATA_VERDICT` for a
-    /// verdict map, else an nft datatype id.
-    pub data_type: Option<u32>,
+    /// What a map maps to (#1016): a verdict, a value of a type, or an
+    /// object of a type. `None` for a plain set, and for an object map of
+    /// a type nlink has no name for, which [`NftSet`] lists as unread.
+    ///
+    /// [`NftSet`]: super::config::NftSet
+    pub data_type: Option<SetDataType>,
+    /// `NFTA_SET_DATA_TYPE`, as the kernel stores it.
+    pub(crate) data_type_id: Option<u32>,
     /// A map's data length in bytes (`NFTA_SET_DATA_LEN`).
     pub data_len: Option<u32>,
-    /// An object map's object type (`NFTA_SET_OBJ_TYPE`, `NFT_OBJECT_*`).
-    pub object_type: Option<u32>,
+    /// `NFTA_SET_OBJ_TYPE`, as the kernel stores it.
+    pub(crate) object_type_id: Option<u32>,
     /// Its comment (#528).
     pub comment: Option<String>,
     /// Created by nlink's declarative apply: it carries nlink's
@@ -5982,6 +6242,34 @@ mod tests {
 /// read-modify-write, and the payload write with its checksums.
 #[cfg(test)]
 mod header_write_tests {
+
+    /// #1016: a reject type and a table's flags are typed, and convert
+    /// from and to the kernel's numbers.
+    #[test]
+    fn reject_types_and_table_flags_convert() {
+        for (n, reject) in [
+            (super::super::NFT_REJECT_ICMP_UNREACH, RejectType::IcmpUnreach),
+            (super::super::NFT_REJECT_TCP_RST, RejectType::TcpRst),
+            (super::super::NFT_REJECT_ICMPX_UNREACH, RejectType::IcmpxUnreach),
+        ] {
+            assert_eq!(RejectType::from_u32(n), Some(reject));
+            assert_eq!(u32::from(reject), n);
+            assert_eq!(RejectType::try_from(n).ok(), Some(reject));
+        }
+        assert!(RejectType::try_from(3).is_err());
+        let flags = TableFlags::DORMANT | TableFlags::PERSIST;
+        assert_eq!(flags.bits(), super::super::NFT_TABLE_F_DORMANT | super::super::NFT_TABLE_F_PERSIST);
+        assert!(flags.contains(TableFlags::PERSIST) && !flags.contains(TableFlags::OWNER));
+        assert_eq!(flags & !TableFlags::DORMANT, TableFlags::PERSIST);
+        assert_eq!(TableFlags::from(4), TableFlags::PERSIST);
+        assert!(TableFlags::default().is_empty());
+        assert_eq!(format!("{:#x}", TableFlags::OWNER), "0x2");
+        // `match_l4proto` takes a protocol, or its number.
+        assert_eq!(
+            Rule::new("t", "c").match_l4proto(IpProtocol::Udp).exprs(),
+            Rule::new("t", "c").match_l4proto(17).exprs()
+        );
+    }
     use super::*;
     use crate::netlink::nftables::{RuleExpr, expr::Expr};
 

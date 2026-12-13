@@ -22,10 +22,9 @@ use super::spec::{Field, Item, Match, MatchOp, Reject, RuleSpec, Stmt, Value};
 use super::types::{
     ByteorderOp, CmpOp, CtDirection, CtKey, CtState, CtStatus, ExthdrOp, Family, FibFlags,
     FibResult, Generated, HeaderWrite, IcmpxCode, MetaKey, NatKind, NatRegs, NatStatement, NatType,
-    PacketField, PayloadBase, PktType, RangeOp, RangeValue, Register, RtKey, TCPOPT_MAXSEG,
+    PacketField, PayloadBase, PktType, RangeOp, RangeValue, Register, RejectType, RtKey, TCPOPT_MAXSEG,
     TcpFlags, ct_label_mask,
 };
-use super::{NFT_REJECT_ICMP_UNREACH, NFT_REJECT_TCP_RST};
 use crate::netlink::tc_handle::TcHandle;
 use crate::netlink::types::route::RouteType;
 
@@ -81,15 +80,29 @@ pub(crate) fn lift(exprs: &[RuleExpr], bytes: Option<&[u8]>, family: Family) -> 
             .candidates(i)
             .into_iter()
             .find_map(|item| lifter.fits(i, &item).map(|n| (item, n)));
+        // A load nft merged from several fields' matches (#1014) is those
+        // matches, which lower to it together.
+        let merged = || {
+            lifter
+                .split_candidates(i)
+                .into_iter()
+                .find_map(|group| lifter.fits_group(i, &group).map(|n| (group, n)))
+        };
         match typed {
             Some((item, n)) => {
                 lifter.take(item);
                 i += n;
             }
-            None => {
-                lifter.take(Item::Expr(kernel[i].clone()));
-                i += 1;
-            }
+            None => match merged() {
+                Some((group, n)) => {
+                    lifter.take_group(group);
+                    i += n;
+                }
+                None => {
+                    lifter.take(Item::Expr(kernel[i].clone()));
+                    i += 1;
+                }
+            },
         }
     }
     let items = lifter.items;
@@ -178,6 +191,92 @@ impl Lifter<'_> {
         self.items.push(item);
     }
 
+    /// [`fits`](Self::fits) for matches that lower together, merged.
+    fn fits_group(&self, i: usize, group: &[Item]) -> Option<usize> {
+        let spec: RuleSpec = group.iter().cloned().collect();
+        let mut all = self.raw.clone();
+        all.extend(spec.lower_items().ok()?);
+        let sent = exprs_for_family(&all, self.family);
+        let new = sent.get(self.sent..)?;
+        let there = self.canonical.get(i..i + new.len())?;
+        (!new.is_empty() && new.iter().zip(there).all(|(e, k)| canonical(e) == *k))
+            .then_some(new.len())
+    }
+
+    /// [`take`](Self::take) for matches that lower together, merged.
+    fn take_group(&mut self, group: Vec<Item>) {
+        let spec: RuleSpec = group.iter().cloned().collect();
+        if let Ok(lowered) = spec.lower_items() {
+            self.raw.extend(lowered);
+        }
+        self.sent = exprs_for_family(&self.raw, self.family).len();
+        self.items.extend(group);
+    }
+
+    /// The matches a merged load and its equality at `i` may be, past its
+    /// guards: each way the header's fields tile the bytes it loads, one
+    /// equality per field, in order (#1014). nft merges adjacent fields
+    /// compared with values, and lists them apart again.
+    fn split_candidates(&self, i: usize) -> Vec<Vec<Item>> {
+        let rest = &self.kernel[i..];
+        let rest = &rest[self.guard_run(rest)..];
+        let (
+            Some(Expr::Payload {
+                dreg: Register::R0,
+                base,
+                offset,
+                len,
+            }),
+            Some(Expr::Cmp {
+                sreg: Register::R0,
+                op: CmpOp::Eq,
+                data,
+            }),
+        ) = (rest.first(), rest.get(1))
+        else {
+            return Vec::new();
+        };
+        if data.len() != *len as usize {
+            return Vec::new();
+        }
+        // The fields nlink names, where each sits: a field's own load.
+        let placed: Vec<(Field, PayloadBase, u32, u32)> = MERGEABLE
+            .iter()
+            .filter_map(|field| match field.load_any() {
+                Some(Expr::Payload {
+                    base, offset, len, ..
+                }) => Some((field.clone(), base, offset, len)),
+                _ => None,
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut stack: Vec<(u32, Vec<Item>)> = vec![(*offset, Vec::new())];
+        while let Some((at, items)) = stack.pop() {
+            if at == offset + len {
+                if items.len() > 1 {
+                    out.push(items);
+                }
+                continue;
+            }
+            for (field, b, o, l) in &placed {
+                if b != base || *o != at || at + l > offset + len {
+                    continue;
+                }
+                let from = (at - offset) as usize;
+                let slice = &data[from..from + *l as usize];
+                if let Some(value) = values(field, CmpOp::Eq, slice).into_iter().next() {
+                    let mut next = items.clone();
+                    next.push(Item::from(Match::new(field.clone(), MatchOp::Eq, value)));
+                    stack.push((at + l, next));
+                }
+            }
+            if out.len() >= MAX_CHOICES {
+                break;
+            }
+        }
+        out
+    }
+
     /// The items that could have written the expressions at `i`: past the
     /// guards in front of them first (a field's own, which it writes), then
     /// a guard as a match of its own.
@@ -239,6 +338,19 @@ impl Lifter<'_> {
         out
     }
 }
+
+/// The header fields nft merges loads of when they are compared equal side
+/// by side: ports and addresses.
+const MERGEABLE: [Field; 8] = [
+    Field::Ip4Saddr,
+    Field::Ip4Daddr,
+    Field::Ip6Saddr,
+    Field::Ip6Daddr,
+    Field::TcpSport,
+    Field::TcpDport,
+    Field::UdpSport,
+    Field::UdpDport,
+];
 
 /// Every packet field a set can hold.
 const PACKET_FIELDS: [PacketField; 12] = [
@@ -315,7 +427,23 @@ fn fields_of(expr: &Expr) -> Vec<Field> {
             ttl: *ttl,
             version: *version,
         }),
-        Expr::Socket { dreg, key } if *dreg == r0 => out.push(Field::Socket(*key)),
+        Expr::Socket {
+            dreg,
+            key: SocketKey::Cgroupv2,
+            level,
+        } if *dreg == r0 => out.push(Field::SocketCgroupv2 { level: *level }),
+        Expr::Socket { dreg, key, .. } if *dreg == r0 => out.push(Field::Socket(*key)),
+        Expr::Exthdr {
+            dreg,
+            op,
+            exthdr_type,
+            offset: 0,
+            len: 1,
+            present: true,
+        } if *dreg == r0 => out.push(Field::Exthdr {
+            op: *op,
+            kind: *exthdr_type,
+        }),
         _ => {}
     }
     out
@@ -442,6 +570,11 @@ fn values(field: &Field, op: CmpOp, data: &[u8]) -> Vec<Value> {
                 .and_then(|n| u8::try_from(n).ok())
                 .map(|n| Value::RouteType(RouteType::from(n))),
         ),
+        Field::Exthdr { .. } => {
+            if let [there @ (0 | 1)] = data {
+                out.push(Value::Bool(*there == 1));
+            }
+        }
         Field::Socket(SocketKey::Transparent | SocketKey::Wildcard) => {
             out.extend(data.first().map(|b| Value::Bool(*b != 0)))
         }
@@ -718,7 +851,7 @@ fn statements_of(exprs: &[Expr], family: Family) -> Vec<Item> {
             icmp_code,
         } => {
             let (reject_type, code) = (*reject_type, *icmp_code);
-            if reject_type == NFT_REJECT_TCP_RST && code == 0 {
+            if reject_type == RejectType::TcpRst && code == 0 {
                 out.push(stmt(Stmt::Reject(Reject::TcpReset)));
             }
             for icmpx in [
@@ -729,7 +862,7 @@ fn statements_of(exprs: &[Expr], family: Family) -> Vec<Item> {
             ] {
                 out.push(stmt(Stmt::Reject(Reject::Icmpx(icmpx))));
             }
-            if reject_type == NFT_REJECT_ICMP_UNREACH {
+            if reject_type == RejectType::IcmpUnreach {
                 out.push(stmt(Stmt::Reject(Reject::Icmp(code))));
                 out.push(stmt(Stmt::Reject(Reject::Icmpv6(code))));
             }

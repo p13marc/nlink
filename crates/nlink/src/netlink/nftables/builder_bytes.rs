@@ -426,12 +426,12 @@ fn cases() -> Vec<(&'static str, Rule)> {
         ("reject_icmpv6", r().reject_icmpv6(3)),
         (
             "reject_with_icmp",
-            r().reject_with(NFT_REJECT_ICMP_UNREACH, 3),
+            r().reject_with(RejectType::IcmpUnreach, 3),
         ),
-        ("reject_with_rst", r().reject_with(NFT_REJECT_TCP_RST, 0)),
+        ("reject_with_rst", r().reject_with(RejectType::TcpRst, 0)),
         (
             "reject_with_icmpx_9",
-            r().reject_with(NFT_REJECT_ICMPX_UNREACH, 9),
+            r().reject_with(RejectType::IcmpxUnreach, 9),
         ),
         (
             "add_to_set",

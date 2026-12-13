@@ -16,7 +16,7 @@ use super::super::expr::ElementStatement;
 use super::super::object::{ObjectConfig, ObjectInfo, ObjectType};
 use super::super::types::{
     ChainInfo, ChainKind, Family, Flowtable, RuleInfo, SetDataType, SetElement, SetElementData,
-    SetFlags, SetInfo, SetKeyType, SetPolicy, Table, Verdict,
+    SetFlags, SetInfo, SetKeyType, SetPolicy, Table, TableFlags, Verdict,
 };
 use super::super::RuleSpec;
 use super::diff::{RuleHandle, RulePlacement};
@@ -32,8 +32,8 @@ pub struct NftTable {
     pub family: Family,
     /// Its name.
     pub name: String,
-    /// `NFT_TABLE_F_*`.
-    pub flags: u32,
+    /// Its flags.
+    pub flags: TableFlags,
     /// Its comment.
     pub comment: Option<String>,
 }
@@ -169,8 +169,12 @@ impl NftSet {
     pub fn from_kernel(set: &SetInfo) -> Self {
         let mut unread = Vec::new();
         let data =
-            match SetDataType::from_kernel(set.flags, set.data_type, set.data_len, set.object_type)
-            {
+            match SetDataType::from_kernel(
+                set.flags,
+                set.data_type_id,
+                set.data_len,
+                set.object_type_id,
+            ) {
                 Ok(data) => data,
                 Err(why) => {
                     unread.push(why);
@@ -188,7 +192,7 @@ impl NftSet {
             family: set.family,
             table: set.table.clone(),
             name: set.name.clone(),
-            key_type: SetKeyType::from_kernel(set.key_type, set.key_len),
+            key_type: set.key_type.clone(),
             flags: set.flags,
             data,
             size: set.size,
@@ -389,9 +393,9 @@ pub enum Blocked {
         /// The table.
         table: String,
         /// Its flags.
-        from: u32,
+        from: TableFlags,
         /// The declared flags.
-        to: u32,
+        to: TableFlags,
     },
     /// A table to recreate, holding rules nlink did not write: deleting it
     /// would delete them. Refuses.
@@ -429,6 +433,18 @@ pub enum Blocked {
         item: NftItem,
         /// The rules that use it.
         rules: Vec<NftRule>,
+    },
+    /// A chain to recreate that a verdict map the apply leaves in place
+    /// jumps to or goes to (#989): one nobody declared, in a
+    /// [shared](super::TableMode::Shared) table. The kernel counts each
+    /// such element as a use of the chain, and would refuse to delete it
+    /// (`EBUSY`). Refuses. (A rule nlink did not write whose anonymous map
+    /// jumps to the chain is a [`Bound`](Self::Bound).)
+    HeldByMap {
+        /// The chain.
+        item: NftItem,
+        /// The maps, in the chain's table.
+        maps: Vec<String>,
     },
     /// An undeclared chain, set, flowtable or object in a managed table,
     /// left in place because a rule that stays, one nlink does not manage,
@@ -476,6 +492,7 @@ impl Blocked {
                 | Self::TableRecreate { .. }
                 | Self::ChainRecreate { .. }
                 | Self::Bound { .. }
+                | Self::HeldByMap { .. }
         )
     }
 
@@ -561,6 +578,22 @@ impl Blocked {
                     }),
                 }
             }
+            Self::HeldByMap { item, maps } => {
+                let error = Error::not_supported(format!(
+                    "{item} is recreated, and maps nlink does not manage jump to it, so the \
+                     kernel would refuse to delete it: {}. Remove those elements and apply \
+                     again.",
+                    maps.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", ")
+                ));
+                match item {
+                    NftItem::Chain { table, family, name } => error.with_object(ErrorObject::NftChain {
+                        family: family.to_string(),
+                        table: table.clone(),
+                        name: name.clone(),
+                    }),
+                    _ => error,
+                }
+            }
             Self::InUse { .. } | Self::UnmodelledObject { .. } => return None,
         })
     }
@@ -606,6 +639,11 @@ impl std::fmt::Display for Blocked {
                 f,
                 "{item} (recreate refused: rules nlink did not write use it: {})",
                 rules_named(rules)
+            ),
+            Self::HeldByMap { item, maps } => write!(
+                f,
+                "{item} (recreate refused: maps nlink does not manage jump to it: {})",
+                maps.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", ")
             ),
             Self::InUse { item, .. } => {
                 write!(f, "{item} kept: a rule nlink does not manage uses it")

@@ -425,7 +425,7 @@ async fn ct_helpers_read_and_write_as_nft_does() -> nlink::Result<()> {
 
     let conn = ns.connection_for::<Nftables>()?;
     let ftp = CtHelperObject::new("ftp", 6);
-    let tftp4 = CtHelperObject::new("tftp", 17).family(2);
+    let tftp4 = CtHelperObject::new("tftp", 17).family(Family::Ip);
     conn.add_table("b", Family::Inet).await?;
     conn.add_object(&Object::ct_helper("b", "ftp-std", ftp.clone()).family(Family::Inet))
         .await?;
@@ -506,7 +506,7 @@ fn ftp_passive_exchange(ns: &TestNamespace) {
 
 /// An inet table whose output chain assigns the ftp helper `ftp-std`, for
 /// both families or for `l3proto`, and counts related packets.
-fn ftp_helper(l3proto: Option<u8>) -> NftablesConfig {
+fn ftp_helper(l3proto: Option<Family>) -> NftablesConfig {
     NftablesConfig::new().table("t", Family::Inet, move |t| {
         let helper = CtHelperObject::new("ftp", 6);
         let helper = match l3proto {
@@ -532,7 +532,7 @@ async fn a_declared_ct_helper_makes_ftp_data_related() -> nlink::Result<()> {
 
     let ns = TestNamespace::new("nft-cthelper-ftp")?;
     lo_up(&ns).await?;
-    let steps = [ftp_helper(None), ftp_helper(Some(2))];
+    let steps = [ftp_helper(None), ftp_helper(Some(Family::Ip))];
     assert_transition(&ns, &steps, false, async |i, conn| {
         let related = async || {
             rule_packets(conn, "t", Family::Inet, "out", 0)
@@ -689,7 +689,7 @@ async fn ct_timeouts_read_and_write_as_nft_does() -> nlink::Result<()> {
 
     let conn = ns.connection_for::<Nftables>()?;
     let tcp = CtTimeoutObject::tcp([(TcpTimeout::Established, 3600), (TcpTimeout::TimeWait, 60)]);
-    let udp4 = CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(2);
+    let udp4 = CtTimeoutObject::udp([(UdpTimeout::Unreplied, 60)]).family(Family::Ip);
     conn.add_table("b", Family::Inet).await?;
     conn.add_object(&Object::ct_timeout("b", "tcp-short", tcp.clone()).family(Family::Inet))
         .await?;
@@ -808,10 +808,10 @@ async fn an_l3proto_that_is_the_tables_own_family_converges() -> nlink::Result<(
     };
     let helper = |l3| ObjectConfig::CtHelper(CtHelperObject::new("ftp", 6).family(l3));
     let cases = vec![
-        case("timeout, l3proto ip in ip", vec![table(Family::Ip, timeout(2))]),
-        case("timeout, l3proto ip6 in ip6", vec![table(Family::Ip6, timeout(10))]),
-        case("helper, l3proto ip in ip", vec![table(Family::Ip, helper(2))]),
-        case("helper, l3proto ip6 in ip6", vec![table(Family::Ip6, helper(10))]),
+        case("timeout, l3proto ip in ip", vec![table(Family::Ip, timeout(Family::Ip))]),
+        case("timeout, l3proto ip6 in ip6", vec![table(Family::Ip6, timeout(Family::Ip6))]),
+        case("helper, l3proto ip in ip", vec![table(Family::Ip, helper(Family::Ip))]),
+        case("helper, l3proto ip6 in ip6", vec![table(Family::Ip6, helper(Family::Ip6))]),
     ];
     assert_converges("nft-l3proto", cases).await
 }
@@ -966,4 +966,355 @@ async fn a_byte_limits_burst_of_zero_is_not_five() -> nlink::Result<()> {
         assert!(again.is_empty(), "burst {declared} converges: {again}");
     }
     Ok(())
+}
+
+// ============================================================================
+// #1013 — connection limits, expectations, synproxies and tunnels
+// ============================================================================
+
+/// ct expectation and synproxy objects as nft writes them decode typed, and
+/// nlink installs the same objects and the rules that name them: `nft`
+/// lists the two tables alike, and nlink prints nft's rules as nft does.
+/// nft's `timeout 10m` is 600000 ms, which the kernel keeps as 600000 s, so
+/// the object reads back with what it does and nlink writes it as that.
+#[tokio::test]
+async fn ct_expectations_and_synproxies_read_and_write_as_nft_does() -> nlink::Result<()> {
+    use nlink::netlink::nftables::{CtExpectObject, SynproxyExpr};
+    use std::time::Duration;
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack", "nft_synproxy");
+
+    let ns = TestNamespace::new("nft-ctexpect")?;
+    let lines = ["udp dport 5060 ct expectation set \"sip\"", "tcp dport 80 synproxy name \"web\""];
+    let script = format!(
+        "table inet a {{
+ ct expectation sip {{ protocol udp; dport 5060; timeout 10m; size 8; l3proto ip; }}
+ synproxy web {{ mss 1460; wscale 7; timestamp sack-perm; }}
+ chain pre {{ type filter hook prerouting priority 0; {}; }}
+ chain in {{ type filter hook input priority 0; {}; }}
+}}
+",
+        lines[0], lines[1]
+    );
+    let file = std::env::temp_dir().join(format!("nlink-ctexpect-{}.nft", std::process::id()));
+    std::fs::write(&file, script).map_err(nlink::Error::from)?;
+    let installed = ns.exec("nft", &["-f", file.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&file);
+    installed?;
+
+    let conn = ns.connection_for::<Nftables>()?;
+    let sip = CtExpectObject::new(IpProtocol::Udp, 5060, Duration::from_secs(600_000), 8)
+        .family(Family::Ip);
+    let web = SynproxyExpr::new().mss(1460).wscale(7).timestamp().sack_perm();
+    conn.add_table("b", Family::Inet).await?;
+    conn.add_object(&Object::ct_expectation("b", "sip", sip.clone()).family(Family::Inet))
+        .await?;
+    conn.add_object(&Object::synproxy("b", "web", web.clone()).family(Family::Inet))
+        .await?;
+    for (chain, hook) in [("pre", FilterHook::Prerouting), ("in", FilterHook::Input)] {
+        conn.add_chain(
+            Chain::new("b", chain)?
+                .family(Family::Inet)
+                .base(BaseChain::filter(hook, Priority::Filter)),
+        )
+        .await?;
+    }
+    let rule = |chain| Rule::new("b", chain).family(Family::Inet);
+    conn.add_rule(rule("pre").match_udp_dport(5060).set_ct_expectation("sip"))
+        .await?;
+    conn.add_rule(rule("in").match_tcp_dport(80).synproxy_named("web"))
+        .await?;
+
+    let listed = |table: &str| -> nlink::Result<String> {
+        let out = ns.exec("nft", &["list", "table", "inet", table])?;
+        Ok(out.replacen(&format!("table inet {table}"), "table inet T", 1))
+    };
+    assert_eq!(listed("b")?, listed("a")?, "nlink's table b, nft's table a");
+
+    let read = conn.list_objects_in("a", Family::Inet).await?;
+    let state = |name: &str| read.iter().find(|o| o.name == name).map(|o| o.state.clone());
+    assert_eq!(state("sip"), Some(ObjectState::CtExpect(sip)));
+    assert_eq!(state("web"), Some(ObjectState::Synproxy(web)));
+    let printed: Vec<Option<String>> = conn
+        .list_rules("a", Family::Inet)
+        .await?
+        .iter()
+        .map(|r| r.nft_syntax())
+        .collect();
+    assert_eq!(printed, lines.map(|l| Some(l.to_string())));
+    Ok(())
+}
+
+/// An ip table whose output chain has every new UDP flow to port `trigger`
+/// expect one to `dport` within `timeout` seconds.
+fn udp_expectation(trigger: u16, dport: u16, timeout: u64) -> NftablesConfig {
+    use nlink::netlink::nftables::CtExpectObject;
+    use std::time::Duration;
+    let expect = CtExpectObject::new(IpProtocol::Udp, dport, Duration::from_secs(timeout), 4);
+    NftablesConfig::new().table("t", Family::Ip, move |t| {
+        t.chain("out", |c| {
+            c.base(BaseChain::filter(FilterHook::Output, Priority::Filter))
+        })
+        .object("e", ObjectConfig::CtExpect(expect))
+        .rule_keyed("out", "expect", move |r| {
+            r.match_udp_dport(trigger).set_ct_expectation("e")
+        })
+    })
+}
+
+/// A declared ct expectation converges, a UDP flow that reaches its rule
+/// expects the declared connection for the declared number of **seconds**
+/// (`/proc/net/nf_conntrack_expect` counts them down), and a changed one is
+/// recreated with its rule and applies to the next flow.
+#[tokio::test]
+async fn a_declared_ct_expectation_expects_a_connection_for_its_timeout() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_ct", "nf_conntrack");
+
+    let ns = TestNamespace::new("nft-ctexpect-udp")?;
+    lo_up(&ns).await?;
+    // (trigger port, expected port, seconds) per step.
+    let steps = [(5000, 9001, 300), (5001, 9002, 120)];
+    let configs = steps.map(|(trigger, dport, timeout)| udp_expectation(trigger, dport, timeout));
+    assert_transition(&ns, &configs, false, async |i, conn| {
+        if i == 1 {
+            let diff = configs[1].diff(conn).await.map_err(|e| e.to_string())?;
+            if !diff.is_empty() {
+                return Err(format!("step 2 did not converge: {diff}"));
+            }
+        }
+        let (trigger, dport, timeout) = steps[i];
+        if send_udp(&ns, &[(Ipv4Addr::LOCALHOST, trigger)], 1) != 1 {
+            return Err(format!("step {}: the trigger was dropped", i + 1));
+        }
+        let table = ns
+            .exec("cat", &["/proc/net/nf_conntrack_expect"])
+            .map_err(|e| e.to_string())?;
+        let line = table
+            .lines()
+            .find(|l| l.contains(&format!("dport={dport} ")))
+            .ok_or_else(|| format!("step {}: no expectation for {dport}: {table:?}", i + 1))?;
+        let left: u64 = line
+            .split_whitespace()
+            .next()
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(|| format!("unreadable: {line:?}"))?;
+        if !(timeout - 5..=timeout).contains(&left) || !line.contains("proto=17") {
+            return Err(format!("step {}: {line:?}, expected {timeout} s for udp", i + 1));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// An ip table whose output chain drops UDP once more than `count` flows
+/// have reached it, by a named connection limit.
+fn udp_connlimit(count: u32) -> NftablesConfig {
+    use nlink::netlink::nftables::ConnlimitObject;
+    NftablesConfig::new().table("t", Family::Ip, move |t| {
+        t.chain("out", |c| {
+            c.base(BaseChain::filter(FilterHook::Output, Priority::Filter))
+        })
+        .object("flows", ObjectConfig::Connlimit(ConnlimitObject::new(count).over()))
+        .rule_keyed("out", "cap", |r| {
+            r.match_l4proto(17).connlimit_named("flows").drop()
+        })
+    })
+}
+
+/// A declared connection limit converges and limits: of eight new UDP
+/// flows, the first `count` go out and the rest are dropped. Changed, it
+/// is recreated with its rule, counts afresh and lets the new count out.
+#[tokio::test]
+async fn a_declared_connlimit_limits_new_flows() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_connlimit", "nf_conntrack");
+
+    let ns = TestNamespace::new("nft-connlimit")?;
+    lo_up(&ns).await?;
+    let counts = [2, 4];
+    let steps = counts.map(udp_connlimit);
+    assert_transition(&ns, &steps, false, async |i, _conn| {
+        // Each target its own socket, so its own flow.
+        let base = 41000 + 100 * u16::try_from(i).expect("few steps");
+        let targets: Vec<_> = (0..8).map(|p| (Ipv4Addr::LOCALHOST, base + p)).collect();
+        let sent = send_udp(&ns, &targets, 1);
+        let expected = counts[i] as usize;
+        if sent == expected {
+            Ok(())
+        } else {
+            Err(format!("step {}: {sent} of 8 flows out, expected {expected}", i + 1))
+        }
+    })
+    .await
+}
+
+/// Connection limits and tunnels nlink creates read back typed, and delete.
+/// nft cannot be the oracle: 1.1.3 writes neither, and aborts listing a
+/// table that holds either (`obj_type_name: Assertion … failed`). A
+/// connection limit needs conntrack, which a netdev table does not have
+/// (`EPROTO`); a tunnel goes anywhere.
+#[tokio::test]
+async fn connlimits_and_tunnels_read_back_as_created() -> nlink::Result<()> {
+    use nlink::netlink::nftables::{
+        ConnlimitObject, ErspanOptions, GeneveOption, TunnelObject, TunnelOptions,
+    };
+    use std::net::Ipv6Addr;
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_connlimit", "nft_tunnel");
+
+    let ns = TestNamespace::new("nft-tunnel")?;
+    let conn = ns.connection_for::<Nftables>()?;
+    conn.add_table("t", Family::Netdev).await?;
+    conn.add_table("c", Family::Inet).await?;
+    let v4 = |id| TunnelObject::new(id, Ipv4Addr::new(192, 0, 2, 2));
+    let v6 = |id| TunnelObject::new(id, "2001:db8::2".parse::<Ipv6Addr>().unwrap());
+    let objects = [
+        ("limit", ObjectConfig::Connlimit(ConnlimitObject::new(5))),
+        ("over", ObjectConfig::Connlimit(ConnlimitObject::new(100).over())),
+        ("plain", ObjectConfig::Tunnel(v4(1))),
+        (
+            "vxlan",
+            ObjectConfig::Tunnel(
+                v4(42)
+                    .src(Ipv4Addr::new(192, 0, 2, 1))
+                    .ports(0, 4789)
+                    .tos(0x10)
+                    .ttl(64)
+                    .dont_fragment()
+                    .options(TunnelOptions::Vxlan { gbp: 0x800 }),
+            ),
+        ),
+        (
+            "erspan1",
+            ObjectConfig::Tunnel(v4(2).options(TunnelOptions::Erspan(ErspanOptions::V1 { index: 9 }))),
+        ),
+        (
+            "erspan2",
+            ObjectConfig::Tunnel(v4(3).seq_number().options(TunnelOptions::Erspan(
+                ErspanOptions::V2 { hwid: 0x2A, direction: 1 },
+            ))),
+        ),
+        (
+            "geneve6",
+            ObjectConfig::Tunnel(
+                v6(7)
+                    .src("2001:db8::1".parse::<Ipv6Addr>().unwrap())
+                    .flowlabel(0x12345)
+                    .zero_csum_tx()
+                    .options(TunnelOptions::Geneve(vec![
+                        GeneveOption::new(0x0102, 0x80, [1, 2, 3, 4]),
+                        GeneveOption::new(0xFFFF, 1, [5; 8]),
+                    ])),
+            ),
+        ),
+    ];
+    let table = |config: &ObjectConfig| match config {
+        ObjectConfig::Connlimit(_) => ("c", Family::Inet),
+        _ => ("t", Family::Netdev),
+    };
+    for (name, config) in &objects {
+        let (t, family) = table(config);
+        conn.add_object(&Object::new(t, name, config.clone()).family(family))
+            .await?;
+    }
+    for (name, config) in &objects {
+        let (t, family) = table(config);
+        let read = conn.list_objects_in(t, family).await?;
+        let state = read.iter().find(|o| o.name == *name).and_then(|o| o.state.config());
+        assert_eq!(state.as_ref(), Some(config), "{name}");
+    }
+    let refused = conn
+        .add_object(&Object::connlimit("t", "x", ConnlimitObject::new(1)).family(Family::Netdev))
+        .await
+        .expect_err("no conntrack in a netdev table");
+    assert!(refused.to_string().contains("errno 71"), "{refused}");
+    for (name, config) in &objects {
+        let (t, family) = table(config);
+        conn.del_object(t, name, config.object_type(), family).await?;
+    }
+    assert!(conn.list_objects_in("t", Family::Netdev).await?.is_empty());
+    assert!(conn.list_objects_in("c", Family::Inet).await?.is_empty());
+    Ok(())
+}
+
+/// Declared tunnels converge, before and after a change, which recreates
+/// them.
+#[tokio::test]
+async fn declared_tunnels_converge_and_recreate() -> nlink::Result<()> {
+    use crate::common::converge::{assert_converges, case};
+    use nlink::netlink::nftables::{ErspanOptions, TunnelObject, TunnelOptions};
+    use std::net::Ipv6Addr;
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_tunnel");
+
+    let table = |tunnel: TunnelObject| {
+        NftablesConfig::new().table("t", Family::Netdev, move |t| {
+            t.object("tun", ObjectConfig::Tunnel(tunnel))
+        })
+    };
+    let v4 = || TunnelObject::new(10, Ipv4Addr::new(192, 0, 2, 2));
+    let v6 = || TunnelObject::new(10, "2001:db8::2".parse::<Ipv6Addr>().unwrap());
+    let cases = vec![
+        case("ttl", vec![table(v4()), table(v4().ttl(32))]),
+        case("id and source", vec![table(v4()), table(TunnelObject::new(11, Ipv4Addr::new(192, 0, 2, 2)).src(Ipv4Addr::new(192, 0, 2, 1)))]),
+        case("options", vec![
+            table(v4().options(TunnelOptions::Vxlan { gbp: 1 })),
+            table(v4().options(TunnelOptions::Erspan(ErspanOptions::V2 { hwid: 1, direction: 0 }))),
+            table(v4()),
+        ]),
+        case("family", vec![table(v4()), table(v6().flowlabel(7))]).purging(),
+    ];
+    assert_converges("nft-tunnel-decl", cases).await
+}
+
+/// A declared synproxy converges, and a change to it is an update in
+/// place: the object and the rule that names it stay, and the kernel
+/// holds the new options.
+#[tokio::test]
+async fn a_declared_synproxy_is_updated_in_place() -> nlink::Result<()> {
+    use nlink::netlink::nftables::SynproxyExpr;
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_synproxy");
+
+    let declared = |synproxy: SynproxyExpr| {
+        NftablesConfig::new().table("t", Family::Ip, move |t| {
+            t.chain("in", |c| {
+                c.base(BaseChain::filter(FilterHook::Input, Priority::Filter))
+            })
+            .object("web", ObjectConfig::Synproxy(synproxy))
+            .rule_keyed("in", "web", |r| r.match_tcp_dport(80).synproxy_named("web"))
+        })
+    };
+    let ns = TestNamespace::new("nft-synproxy")?;
+    let conn = ns.connection_for::<Nftables>()?;
+    let first = SynproxyExpr::new().mss(1460).wscale(7);
+    let second = SynproxyExpr::new().mss(1400).wscale(5).timestamp().sack_perm();
+    with_timeout(async {
+        let cfg = declared(first);
+        cfg.diff(&conn).await?.apply(&conn).await?;
+        let again = cfg.diff(&conn).await?;
+        assert!(again.is_empty(), "second diff must be empty: {again}");
+        let handles = |objects: &[nlink::netlink::nftables::ObjectInfo]| -> Vec<u64> {
+            objects.iter().map(|o| o.handle).collect()
+        };
+        let before = handles(&conn.list_objects_in("t", Family::Ip).await?);
+        let rule_before: Vec<u64> = conn.list_rules("t", Family::Ip).await?.iter().map(|r| r.handle).collect();
+
+        let cfg = declared(second.clone());
+        let diff = cfg.diff(&conn).await?;
+        let objects: Vec<_> = diff.objects().collect();
+        assert!(matches!(objects[..], [Change::Update { .. }]), "{diff}");
+        assert_eq!(diff.change_count(), 1, "{diff}");
+        diff.apply(&conn).await?;
+        let after = conn.list_objects_in("t", Family::Ip).await?;
+        assert_eq!(handles(&after), before, "the same object");
+        assert_eq!(after[0].state, ObjectState::Synproxy(second));
+        let rule_after: Vec<u64> = conn.list_rules("t", Family::Ip).await?.iter().map(|r| r.handle).collect();
+        assert_eq!(rule_after, rule_before, "the same rule");
+        let again = cfg.diff(&conn).await?;
+        assert!(again.is_empty(), "second diff must be empty: {again}");
+        Ok(())
+    })
+    .await
 }

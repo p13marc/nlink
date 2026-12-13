@@ -54,8 +54,9 @@ pub use resync::{nftables_snapshot, BorrowedResyncStream, OwnedResyncStream};
 pub use expr::*;
 pub use spec::*;
 pub use object::{
-    CtHelperObject, CtTimeoutObject, Object, ObjectConfig, ObjectInfo, ObjectState, ObjectType,
-    TcpTimeout, UdpTimeout,
+    ConnlimitObject, CtExpectObject, CtHelperObject, CtTimeoutObject, ErspanOptions,
+    GeneveOption, Object, ObjectConfig, ObjectInfo, ObjectState, ObjectType, TcpTimeout,
+    TunnelObject, TunnelOptions, UdpTimeout,
 };
 pub use types::*;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -263,6 +264,9 @@ pub const NFTA_EXTHDR_OFFSET: u16 = 3;
 pub const NFTA_EXTHDR_LEN: u16 = 4;
 pub const NFTA_EXTHDR_FLAGS: u16 = 5;
 pub const NFTA_EXTHDR_OP: u16 = 6;
+/// `NFT_EXTHDR_F_PRESENT` — load whether the header or option is there (one
+/// byte, 0 or 1), not a field of it.
+pub const NFT_EXTHDR_F_PRESENT: u32 = 1;
 /// Source register of the set form (`tcp option ... set ...`).
 pub const NFTA_EXTHDR_SREG: u16 = 7;
 
@@ -549,6 +553,78 @@ pub const NFT_OSF_MAXGENRELEN: usize = 16;
 // Secmark object — `enum nft_secmark_attributes`.
 /// `NFTA_SECMARK_CTX` — the security context (string).
 pub const NFTA_SECMARK_CTX: u16 = 1;
+
+// Conntrack expectation object — `enum nft_ct_expectation_attributes`.
+/// `NFTA_CT_EXPECT_L3PROTO` — `NFPROTO_*` (be16); the table's when absent.
+pub const NFTA_CT_EXPECT_L3PROTO: u16 = 1;
+/// `NFTA_CT_EXPECT_L4PROTO` — `IPPROTO_*` (u8).
+pub const NFTA_CT_EXPECT_L4PROTO: u16 = 2;
+/// `NFTA_CT_EXPECT_DPORT` — the expected connection's port (be16).
+pub const NFTA_CT_EXPECT_DPORT: u16 = 3;
+/// `NFTA_CT_EXPECT_TIMEOUT` — host-order u32, which the kernel multiplies
+/// by `HZ`: seconds (nft writes milliseconds).
+pub const NFTA_CT_EXPECT_TIMEOUT: u16 = 4;
+/// `NFTA_CT_EXPECT_SIZE` — the most expectations at once (u8).
+pub const NFTA_CT_EXPECT_SIZE: u16 = 5;
+
+// Tunnel object — `enum nft_tunnel_key_attributes` and its nests.
+/// `NFTA_TUNNEL_KEY_ID` — the tunnel id, VNI or key (be32).
+pub const NFTA_TUNNEL_KEY_ID: u16 = 1;
+/// `NFTA_TUNNEL_KEY_IP` — nested `NFTA_TUNNEL_KEY_IP_*`.
+pub const NFTA_TUNNEL_KEY_IP: u16 = 2;
+/// `NFTA_TUNNEL_KEY_IP6` — nested `NFTA_TUNNEL_KEY_IP6_*`.
+pub const NFTA_TUNNEL_KEY_IP6: u16 = 3;
+/// `NFTA_TUNNEL_KEY_FLAGS` — `NFT_TUNNEL_F_*` (be32).
+pub const NFTA_TUNNEL_KEY_FLAGS: u16 = 4;
+/// `NFTA_TUNNEL_KEY_TOS` (u8).
+pub const NFTA_TUNNEL_KEY_TOS: u16 = 5;
+/// `NFTA_TUNNEL_KEY_TTL` (u8); 255 when absent.
+pub const NFTA_TUNNEL_KEY_TTL: u16 = 6;
+/// `NFTA_TUNNEL_KEY_SPORT` (be16).
+pub const NFTA_TUNNEL_KEY_SPORT: u16 = 7;
+/// `NFTA_TUNNEL_KEY_DPORT` (be16).
+pub const NFTA_TUNNEL_KEY_DPORT: u16 = 8;
+/// `NFTA_TUNNEL_KEY_OPTS` — nested `NFTA_TUNNEL_KEY_OPTS_*`.
+pub const NFTA_TUNNEL_KEY_OPTS: u16 = 9;
+/// `NFTA_TUNNEL_KEY_IP_SRC` (be32).
+pub const NFTA_TUNNEL_KEY_IP_SRC: u16 = 1;
+/// `NFTA_TUNNEL_KEY_IP_DST` (be32).
+pub const NFTA_TUNNEL_KEY_IP_DST: u16 = 2;
+/// `NFTA_TUNNEL_KEY_IP6_SRC` (16 bytes).
+pub const NFTA_TUNNEL_KEY_IP6_SRC: u16 = 1;
+/// `NFTA_TUNNEL_KEY_IP6_DST` (16 bytes).
+pub const NFTA_TUNNEL_KEY_IP6_DST: u16 = 2;
+/// `NFTA_TUNNEL_KEY_IP6_FLOWLABEL` (be32).
+pub const NFTA_TUNNEL_KEY_IP6_FLOWLABEL: u16 = 3;
+/// `NFTA_TUNNEL_KEY_OPTS_VXLAN` — nested `NFTA_TUNNEL_KEY_VXLAN_*`.
+pub const NFTA_TUNNEL_KEY_OPTS_VXLAN: u16 = 1;
+/// `NFTA_TUNNEL_KEY_OPTS_ERSPAN` — nested `NFTA_TUNNEL_KEY_ERSPAN_*`.
+pub const NFTA_TUNNEL_KEY_OPTS_ERSPAN: u16 = 2;
+/// `NFTA_TUNNEL_KEY_OPTS_GENEVE` — one nested `NFTA_TUNNEL_KEY_GENEVE_*`
+/// per option.
+pub const NFTA_TUNNEL_KEY_OPTS_GENEVE: u16 = 3;
+/// `NFTA_TUNNEL_KEY_VXLAN_GBP` — the group policy id (be32).
+pub const NFTA_TUNNEL_KEY_VXLAN_GBP: u16 = 1;
+/// `NFTA_TUNNEL_KEY_ERSPAN_VERSION` — 1 or 2 (be32).
+pub const NFTA_TUNNEL_KEY_ERSPAN_VERSION: u16 = 1;
+/// `NFTA_TUNNEL_KEY_ERSPAN_V1_INDEX` (be32).
+pub const NFTA_TUNNEL_KEY_ERSPAN_V1_INDEX: u16 = 2;
+/// `NFTA_TUNNEL_KEY_ERSPAN_V2_HWID` (u8, six bits).
+pub const NFTA_TUNNEL_KEY_ERSPAN_V2_HWID: u16 = 3;
+/// `NFTA_TUNNEL_KEY_ERSPAN_V2_DIR` (u8, one bit).
+pub const NFTA_TUNNEL_KEY_ERSPAN_V2_DIR: u16 = 4;
+/// `NFTA_TUNNEL_KEY_GENEVE_CLASS` (be16).
+pub const NFTA_TUNNEL_KEY_GENEVE_CLASS: u16 = 1;
+/// `NFTA_TUNNEL_KEY_GENEVE_TYPE` (u8).
+pub const NFTA_TUNNEL_KEY_GENEVE_TYPE: u16 = 2;
+/// `NFTA_TUNNEL_KEY_GENEVE_DATA` — a multiple of four bytes, at most 124.
+pub const NFTA_TUNNEL_KEY_GENEVE_DATA: u16 = 3;
+/// `NFT_TUNNEL_F_ZERO_CSUM_TX` — send without a UDP checksum.
+pub const NFT_TUNNEL_F_ZERO_CSUM_TX: u32 = 1 << 0;
+/// `NFT_TUNNEL_F_DONT_FRAGMENT` — set DF on the outer header.
+pub const NFT_TUNNEL_F_DONT_FRAGMENT: u32 = 1 << 1;
+/// `NFT_TUNNEL_F_SEQ_NUMBER` — GRE sequence numbers.
+pub const NFT_TUNNEL_F_SEQ_NUMBER: u32 = 1 << 2;
 
 // Synproxy — `enum nft_synproxy_attributes`.
 /// `NFTA_SYNPROXY_MSS` (be16).

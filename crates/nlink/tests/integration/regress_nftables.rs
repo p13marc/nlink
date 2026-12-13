@@ -610,6 +610,15 @@ async fn a_snapshot_survives_tables_deleted_under_it() -> nlink::Result<()> {
 /// go to the regular chain `svc`, and a verdict map whose element jumps to
 /// it. `comment` is `svc`'s comment; `jumping` whether `input` still jumps.
 fn jump_table(comment: &str, jumping: bool) -> nlink::netlink::nftables::config::NftablesConfig {
+    jump_table_in(comment, jumping, nlink::netlink::nftables::config::TableMode::Owned)
+}
+
+/// [`jump_table`], in a table of the given mode.
+fn jump_table_in(
+    comment: &str,
+    jumping: bool,
+    mode: nlink::netlink::nftables::config::TableMode,
+) -> nlink::netlink::nftables::config::NftablesConfig {
     use nlink::netlink::nftables::config::NftablesConfig;
     use nlink::netlink::nftables::types::PacketField;
     use nlink::netlink::nftables::{ChainName, FilterHook};
@@ -617,6 +626,7 @@ fn jump_table(comment: &str, jumping: bool) -> nlink::netlink::nftables::config:
     let svc = || ChainName::new("svc").expect("a chain name");
     NftablesConfig::new().table("t", Family::Inet, move |t| {
         let t = t
+            .mode(mode)
             .chain("input", |c| c.base(BaseChain::filter(FilterHook::Input, Priority::Filter)))
             .chain("svc", move |c| c.comment(comment))
             .set("ports", |s| {
@@ -771,6 +781,72 @@ async fn a_chain_recreate_says_what_holds_the_chain() -> nlink::Result<()> {
     );
     let listed = ns.exec("nft", &["list", "table", "inet", "t"])?;
     assert!(listed.contains("comment \"two\""), "nothing was changed:\n{listed}");
+    Ok(())
+}
+
+/// #985, #989: the two holders of a recreated chain the diff did not see,
+/// each said before anything is sent, where the kernel's answer was a bare
+/// `EBUSY` for the whole batch: the anonymous verdict map of a rule nlink
+/// did not write, and, in a shared table, a map nobody declared, which the
+/// apply leaves in place. The kernel counts each element that jumps to the
+/// chain as a use of it.
+#[tokio::test]
+async fn a_chain_recreate_sees_the_maps_that_jump_to_it() -> nlink::Result<()> {
+    use nlink::netlink::nftables::config::{Blocked, NftDiffOptions, NftItem, TableMode};
+    require_root!();
+    nlink::require_modules!("nf_tables");
+    let ns = TestNamespace::new("rg-nftjumpmaps")?;
+    let nft: Connection<Nftables> = Connection::new_in(ns.name())?;
+    let on = NftDiffOptions::default().recreate_on_comment_change(true);
+    let svc = |b: &Blocked| match b {
+        Blocked::Bound {
+            item: NftItem::Chain { name, .. },
+            rules,
+        } => name == "svc" && rules.len() == 1,
+        Blocked::HeldByMap {
+            item: NftItem::Chain { name, .. },
+            maps,
+        } => name == "svc" && maps == &["theirs"],
+        _ => false,
+    };
+    jump_table("one", true).diff(&nft).await?.apply(&nft).await?;
+
+    // A rule nlink did not write, whose anonymous map jumps to the chain.
+    let vmap = ["add", "rule", "inet", "t", "input", "udp", "dport", "vmap", "{ 98 : jump svc }"];
+    ns.exec("nft", &vmap)?;
+    let diff = jump_table("two", true).diff_with_options(&nft, &on).await?;
+    assert!(diff.blocked.iter().any(svc), "the foreign rule blocks it: {:?}\n{diff}", diff.blocked);
+    let refused = diff.apply(&nft).await.expect_err("a blocked diff does not apply");
+    assert!(
+        refused.is_not_supported() && refused.to_string().contains("svc") && !refused.is_busy(),
+        "refused before the kernel is asked, naming the chain: {refused}"
+    );
+    let listed = ns.exec("nft", &["list", "table", "inet", "t"])?;
+    assert!(listed.contains("comment \"one\""), "nothing was changed:\n{listed}");
+    // Without that rule, the recreate goes through.
+    ns.exec("nft", &["flush", "chain", "inet", "t", "input"])?;
+    jump_table("two", true).diff_with_options(&nft, &on).await?.apply(&nft).await?;
+
+    // In a shared table, a map nobody declared stays, and holds the chain.
+    let shared = |comment| jump_table_in(comment, true, TableMode::Shared);
+    shared("two").diff_with_options(&nft, &on).await?.apply(&nft).await?;
+    ns.exec("nft", &["add", "map", "inet", "t", "theirs", "{ type inet_service : verdict; }"])?;
+    ns.exec("nft", &["add", "element", "inet", "t", "theirs", "{ 99 : jump svc }"])?;
+    let diff = shared("three").diff_with_options(&nft, &on).await?;
+    assert!(diff.blocked.iter().any(svc), "the map blocks it: {:?}\n{diff}", diff.blocked);
+    let refused = diff.apply(&nft).await.expect_err("a blocked diff does not apply");
+    assert!(
+        refused.is_not_supported() && refused.to_string().contains("theirs") && !refused.is_busy(),
+        "refused before the kernel is asked, naming the map: {refused}"
+    );
+    // Its element gone, the map stays and the recreate goes through.
+    ns.exec("nft", &["delete", "element", "inet", "t", "theirs", "{ 99 }"])?;
+    let three = shared("three");
+    three.diff_with_options(&nft, &on).await?.apply(&nft).await?;
+    let again = three.diff_with_options(&nft, &on).await?;
+    assert!(again.is_empty(), "{again}");
+    let listed = ns.exec("nft", &["list", "table", "inet", "t"])?;
+    assert!(listed.contains("comment \"three\"") && listed.contains("theirs"), "{listed}");
     Ok(())
 }
 
@@ -1159,11 +1235,12 @@ async fn a_priority_name_is_its_familys_number() -> nlink::Result<()> {
 /// set is built into a message, with a reason, not sent as something else:
 /// a queue range of all 65536 queues (whose count wrapped to "queue 0"), a
 /// NAT expression for a family that has no addresses (a debug build
-/// panicked), a `socket cgroupv2` with no level, and a set's GC interval
-/// past the 32 bits of milliseconds it is sent in (sent as 49.7 days).
+/// panicked), and a set's GC interval past the 32 bits of milliseconds it
+/// is sent in (sent as 49.7 days). A `socket cgroupv2` carries its level
+/// since #989: `nftables_statements` installs one.
 #[tokio::test]
 async fn what_the_kernel_cannot_take_is_refused_with_a_reason() -> nlink::Result<()> {
-    use nlink::netlink::nftables::{Expr, NatExpr, QueueExpr, Register, SocketKey};
+    use nlink::netlink::nftables::{Expr, NatExpr, QueueExpr};
     use std::time::Duration;
     require_root!();
     nlink::require_modules!("nf_tables");
@@ -1179,11 +1256,6 @@ async fn what_the_kernel_cannot_take_is_refused_with_a_reason() -> nlink::Result
 
     refused(nft.add_rule(rule().expr(QueueExpr::range(0, 65535))).await, "queue");
     refused(nft.add_rule(rule().expr(Expr::Nat(NatExpr::snat(Family::Inet)))).await, "nat");
-    let cgroup = Expr::Socket {
-        dreg: Register::R1,
-        key: SocketKey::Cgroupv2,
-    };
-    refused(nft.add_rule(rule().expr(cgroup)).await, "cgroupv2");
     let days = |n: u64| Duration::from_secs(n * 86_400);
     let set = |gc| Set::new("t", "s").family(Family::Inet).timeout(days(1)).gc_interval(gc);
     refused(nft.add_set(set(days(50))).await, "gc interval");

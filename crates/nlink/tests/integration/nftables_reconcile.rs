@@ -1482,11 +1482,11 @@ async fn a_netdev_chain_moves_to_the_declared_device() -> nlink::Result<()> {
 /// changed on a live table, and the diff says so instead of trying.
 #[tokio::test]
 async fn table_flags_change_in_place() -> nlink::Result<()> {
-    use nlink::netlink::nftables::{NFT_TABLE_F_DORMANT, NFT_TABLE_F_PERSIST};
+    use nlink::netlink::nftables::TableFlags;
     require_root!();
     nlink::require_modules!("nf_tables");
 
-    let table = |flags: u32| {
+    let table = |flags: TableFlags| {
         NftablesConfig::new().table("t", Family::Inet, move |t| {
             t.flags(flags)
                 .chain("c", |c| c)
@@ -1494,14 +1494,18 @@ async fn table_flags_change_in_place() -> nlink::Result<()> {
         })
     };
     let ns = TestNamespace::new("nft-table-flags")?;
-    let steps = [table(0), table(NFT_TABLE_F_DORMANT), table(0)];
+    let steps = [
+        table(TableFlags::empty()),
+        table(TableFlags::DORMANT),
+        table(TableFlags::empty()),
+    ];
     assert_transition(&ns, &steps, false, async |i, nft_conn| {
         let tables = nft_conn.list_tables().await.map_err(|e| e.to_string())?;
         let t = tables
             .iter()
             .find(|t| t.name == "t")
             .ok_or("table t is gone")?;
-        let want = [0, NFT_TABLE_F_DORMANT, 0][i];
+        let want = [TableFlags::empty(), TableFlags::DORMANT, TableFlags::empty()][i];
         if t.flags != want {
             return Err(format!(
                 "want flags {want:#x}, the table has {:#x}",
@@ -1513,12 +1517,12 @@ async fn table_flags_change_in_place() -> nlink::Result<()> {
     .await?;
 
     let nft_conn = ns.connection_for::<Nftables>()?;
-    let diff = table(NFT_TABLE_F_PERSIST).diff(&nft_conn).await?;
+    let diff = table(TableFlags::PERSIST).diff(&nft_conn).await?;
     assert!(
         matches!(
             diff.blocked.as_slice(),
-            [nlink::netlink::nftables::config::Blocked::TableFlags { from: 0, to, .. }]
-                if *to == NFT_TABLE_F_PERSIST
+            [nlink::netlink::nftables::config::Blocked::TableFlags { from, to, .. }]
+                if from.is_empty() && *to == TableFlags::PERSIST
         ),
         "{diff}"
     );

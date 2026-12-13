@@ -124,6 +124,7 @@ fn count_mss(chain: &str, mss: u16) -> Rule {
                 exthdr_type: TCPOPT_MAXSEG,
                 offset: 2,
                 len: 2,
+                present: false,
             },
             Expr::Cmp {
                 sreg: Register::R0,
@@ -2072,5 +2073,102 @@ async fn osf_names_each_syn() -> nlink::Result<()> {
     send_tcp_syns(&ns, &["127.0.0.1:9"], 3, Duration::from_millis(200));
     assert_eq!(rule_packets(&nft, "t", Family::Inet, "in", 0).await?, 3);
     assert_eq!(rule_packets(&nft, "t", Family::Inet, "in", 1).await?, 0);
+    Ok(())
+}
+
+/// #989: `socket cgroupv2 level <n> <cgroup>`. The kernel refuses the key
+/// without its level, which nlink could not send; it carries it now. The
+/// rule installs, reads back with its level, lifts to the same match,
+/// lists in nft as `socket cgroupv2 level <n>`, and counts the packets of
+/// a socket in that cgroup. The cgroup is the test's own, and one rule per
+/// level shows that exactly one level counts: the cgroup's depth. That is
+/// the depth of its path in `/proc/self/cgroup` on the host; inside a
+/// cgroup namespace, as in CI's rootless lane, the path starts at the
+/// namespace's root and the kernel counts from the hierarchy's, so the
+/// level is at least that.
+#[tokio::test]
+async fn a_socket_cgroupv2_match_counts_its_cgroups_packets() -> nlink::Result<()> {
+    use nlink::netlink::nftables::{SocketKey, SocketMatch};
+    use std::os::unix::fs::MetadataExt;
+    require_root!();
+    nlink::require_modules!("nf_tables", "nft_socket");
+    let own = std::fs::read_to_string("/proc/self/cgroup").map_err(nlink::Error::from)?;
+    let path = own
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .expect("a cgroup2 hierarchy")
+        .trim_end_matches('/')
+        .to_string();
+    let id = std::fs::metadata(format!("/sys/fs/cgroup{path}"))
+        .map_err(nlink::Error::from)?
+        .ino();
+    // Its depth as the path shows it: from a cgroup namespace's root.
+    let depth = path.split('/').filter(|c| !c.is_empty()).count();
+
+    let ns = TestNamespace::new("nft-cgroupv2")?;
+    lo_up(&ns).await?;
+    let nft = ns.connection_for::<Nftables>()?;
+    nft.add_table("t", Family::Inet).await?;
+    nft.add_chain(
+        Chain::new("t", "out")?
+            .family(Family::Inet)
+            .base(BaseChain::filter(FilterHook::Output, Priority::Filter)),
+    )
+    .await?;
+    const LEVELS: u8 = 16;
+    for level in 0..LEVELS {
+        let rule = Rule::new("t", "out")
+            .family(Family::Inet)
+            .match_socket(SocketMatch::Cgroupv2 { level, id })
+            .counter();
+        nft.add_rule(rule).await?;
+    }
+    // Another cgroup's id at the right level counts nothing.
+    let other = Rule::new("t", "out")
+        .family(Family::Inet)
+        .match_socket(SocketMatch::Cgroupv2 {
+            level: depth as u8,
+            id: id ^ 1,
+        })
+        .counter();
+    nft.add_rule(other).await?;
+
+    let rules = nft.list_rules("t", Family::Inet).await?;
+    for (level, rule) in rules.iter().take(LEVELS.into()).enumerate() {
+        let read = rule.expressions().iter().find_map(|e| match e {
+            RuleExpr::Socket {
+                key: SocketKey::Cgroupv2,
+                level,
+                ..
+            } => Some(*level),
+            _ => None,
+        });
+        assert_eq!(read, Some(level as u8), "{:?}", rule.expressions());
+        let spec = rule.spec();
+        let relowered = Rule::from_spec("t", "out", spec.clone()).family(Family::Inet);
+        assert!(
+            spec.items().iter().all(|i| !matches!(i, nlink::netlink::nftables::Item::Expr(_))),
+            "lifts typed: {spec:?}"
+        );
+        assert_eq!(
+            relowered.nft_syntax(),
+            None,
+            "nft prints the cgroup's path, which nlink does not look up"
+        );
+    }
+    assert_eq!(send_udp(&ns, &["127.0.0.1:9"], 3), 3);
+    let mut counted = Vec::new();
+    for level in 0..=LEVELS as usize {
+        counted.push(rule_packets(&nft, "t", Family::Inet, "out", level).await?);
+    }
+    let matched: Vec<usize> = (0..LEVELS as usize).filter(|l| counted[*l] > 0).collect();
+    assert!(
+        matched.len() == 1 && matched[0] >= depth,
+        "packets per level: {counted:?}, own cgroup {path}"
+    );
+    assert_eq!(counted[LEVELS as usize], 0, "another cgroup's id matched");
+    let listed = ns.exec("nft", &["list", "chain", "inet", "t", "out"])?;
+    let level = format!("socket cgroupv2 level {} ", matched[0]);
+    assert!(listed.contains(&level), "{listed}");
     Ok(())
 }

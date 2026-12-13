@@ -227,3 +227,109 @@ async fn sets_nft_makes_read_back_as_the_kernel_says() -> nlink::Result<()> {
     );
     Ok(())
 }
+
+/// #1016: what nft installs reads back typed: a set's key and a map's data
+/// as types, a table's flags, a ct timeout and a ct helper's protocol and
+/// family, a timeout's states by name, a reject's type and a tproxy's
+/// family.
+#[tokio::test]
+async fn what_nft_installs_reads_back_typed() -> nlink::Result<()> {
+    use nlink::netlink::nftables::object::{CtTimeoutObject, TcpTimeout};
+    use nlink::netlink::nftables::types::{IpProtocol, RejectType, TableFlags};
+    use nlink::netlink::nftables::RuleExpr;
+    nlink::require_root!();
+    nlink::require_modules!(
+        "nf_tables",
+        "nft_ct",
+        "nf_conntrack",
+        "nf_conntrack_ftp",
+        "nft_reject_inet",
+        "nft_tproxy"
+    );
+    let ns = TestNamespace::new("nft-readback-typed")?;
+    let script = "table inet x {
+  flags dormant
+  set s4 { type ipv4_addr; }
+  set pairs { type ipv4_addr . inet_service; }
+  map vm { type inet_service : verdict; }
+  map mm { type ipv4_addr : mark; }
+  map cm { type ipv4_addr : counter; }
+  ct timeout to {
+    protocol tcp; l3proto ip; policy = { established: 100, close: 4 };
+  }
+  ct helper h {
+    type \"ftp\" protocol tcp; l3proto ip6;
+  }
+  chain pre { type filter hook prerouting priority -150;
+    meta l4proto tcp tproxy ip to 192.0.2.1:80
+  }
+  chain in { type filter hook input priority 0;
+    meta l4proto tcp reject with tcp reset
+    reject with icmpx host-unreachable
+  }
+}
+";
+    let file = std::env::temp_dir().join(format!("nlink-typed-{}.nft", std::process::id()));
+    std::fs::write(&file, script).map_err(nlink::Error::from)?;
+    let installed = ns.exec("nft", &["-f", file.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&file);
+    installed?;
+    let nft = ns.connection_for::<Nftables>()?;
+
+    let tables = nft.list_tables().await?;
+    let x = tables.iter().find(|t| t.name == "x").expect("table x");
+    assert_eq!(x.flags, TableFlags::DORMANT);
+    nft.add_table_with_flags("y", Family::Ip, TableFlags::DORMANT).await?;
+    let tables = nft.list_tables().await?;
+    let y = tables.iter().find(|t| t.name == "y").expect("table y");
+    assert!(y.flags.contains(TableFlags::DORMANT), "{:?}", y.flags);
+
+    let sets = nft.list_sets(Family::Inet).await?;
+    let set = |name: &str| sets.iter().find(|s| s.name == name).expect(name);
+    assert_eq!(set("s4").key_type, SetKeyType::Ipv4Addr);
+    assert_eq!(set("s4").data_type, None);
+    assert_eq!(
+        set("pairs").key_type,
+        SetKeyType::Concat(vec![SetKeyType::Ipv4Addr, SetKeyType::InetService])
+    );
+    assert_eq!(set("vm").data_type, Some(SetDataType::Verdict));
+    assert_eq!(set("mm").data_type, Some(SetDataType::Value(SetKeyType::Mark)));
+    assert_eq!(set("cm").data_type, Some(SetDataType::Object(ObjectType::Counter)));
+
+    let objects = nft.list_objects_in("x", Family::Inet).await?;
+    let config = |name: &str| {
+        objects
+            .iter()
+            .find(|o| o.name == name)
+            .and_then(|o| o.state.config())
+            .expect(name)
+    };
+    let ObjectConfig::CtTimeout(timeout) = config("to") else { panic!("{:?}", config("to")) };
+    assert_eq!((timeout.protocol, timeout.family), (IpProtocol::Tcp, Some(Family::Ip)));
+    assert_eq!(timeout.tcp_timeout(TcpTimeout::Established), Some(100));
+    assert_eq!(timeout.tcp_timeout(TcpTimeout::Close), Some(4));
+    let expected = CtTimeoutObject::tcp([(TcpTimeout::Established, 100), (TcpTimeout::Close, 4)])
+        .family(Family::Ip);
+    assert!(expected.is_met_by(&timeout), "{timeout:?}");
+    let ObjectConfig::CtHelper(helper) = config("h") else { panic!("{:?}", config("h")) };
+    assert_eq!(
+        helper,
+        CtHelperObject::new("ftp", IpProtocol::Tcp).family(Family::Ip6)
+    );
+
+    let rules = nft.list_rules("x", Family::Inet).await?;
+    let exprs: Vec<RuleExpr> = rules.iter().flat_map(|r| r.expressions().to_vec()).collect();
+    assert!(
+        exprs.iter().any(|e| matches!(e, RuleExpr::Tproxy { family: Some(Family::Ip), .. })),
+        "{exprs:?}"
+    );
+    let rejects: Vec<RejectType> = exprs
+        .iter()
+        .filter_map(|e| match e {
+            RuleExpr::Reject { reject_type, .. } => Some(*reject_type),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rejects, [RejectType::TcpRst, RejectType::IcmpxUnreach]);
+    Ok(())
+}

@@ -132,8 +132,13 @@ const CTA_COUNTERS_BYTES: u16 = 2;
 // Netlink header size
 const NLMSG_HDRLEN: usize = 16;
 
-/// IP protocol numbers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// IP protocol numbers. Build one from a number with `From<u8>`, which
+/// names the protocols that have a variant, and get the number back with
+/// [`number`](Self::number) or `u8::from`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum IpProtocol {
     /// TCP (6)
@@ -146,6 +151,18 @@ pub enum IpProtocol {
     Icmpv6,
     /// Other protocol
     Other(u8),
+}
+
+impl From<u8> for IpProtocol {
+    fn from(val: u8) -> Self {
+        Self::from_u8(val)
+    }
+}
+
+impl From<IpProtocol> for u8 {
+    fn from(proto: IpProtocol) -> Self {
+        proto.number()
+    }
 }
 
 impl IpProtocol {

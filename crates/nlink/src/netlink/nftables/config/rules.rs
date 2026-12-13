@@ -62,7 +62,46 @@ pub(crate) fn canonical_body(
     family: crate::netlink::nftables::Family,
 ) -> Vec<u8> {
     let normalized = super::diff::normalize_expressions(bytes);
-    canonicalize_for_compare(drop_redundant_guards(normalized, family))
+    canonicalize_for_compare(merge_payload_matches(drop_redundant_guards(normalized, family)))
+}
+
+/// The expression list with every run of header fields compared equal
+/// merged as nft merges them (#1014): `tcp sport 1 tcp dport 2` as nft
+/// writes it, one 4-byte load, is the rule an older nlink installed with
+/// two. nlink lowers a rule merged since #1014, so the diff replaces
+/// neither.
+fn merge_payload_matches(bytes: Vec<u8>) -> Vec<u8> {
+    use crate::netlink::nftables::spec::{Merged, merge_plan};
+    use crate::netlink::nftables::{Expr, NFTA_LIST_ELEM, parse_expressions};
+    let spans: Vec<std::ops::Range<usize>> = tlvs(&bytes, 0, bytes.len())
+        .into_iter()
+        .filter(|(ty, _, _)| *ty == NFTA_LIST_ELEM)
+        .map(|(_, at, len)| at - 4..(at + len).next_multiple_of(4).min(bytes.len()))
+        .collect();
+    // An element that does not decode as one expression stands in place as
+    // something that is neither load nor comparison, and goes back as its
+    // own bytes.
+    let exprs: Vec<Expr> = spans
+        .iter()
+        .map(|span| match &parse_expressions(&bytes[span.clone()])[..] {
+            [one] => one.to_expr(),
+            _ => Expr::Verdict(crate::netlink::nftables::Verdict::Continue),
+        })
+        .collect();
+    let plan = merge_plan(&exprs, None);
+    if plan.iter().all(|piece| matches!(piece, Merged::Kept(_))) {
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    for piece in plan {
+        match piece {
+            Merged::Kept(i) => out.extend_from_slice(&bytes[spans[i].clone()]),
+            Merged::Load(load, cmp) => out.extend(super::diff::normalize_expressions(
+                &super::diff::expression_bytes(&[load, cmp]),
+            )),
+        }
+    }
+    out
 }
 
 /// The expression list without the protocol guards a rule says twice, or
@@ -696,6 +735,45 @@ mod tests {
         assert_ne!(
             canonical_body(&bytes(&old), Family::Inet),
             canonical_body(&bytes(&lowered), Family::Inet)
+        );
+    }
+
+    /// #1014: a rule an older nlink installed with a load for each port is,
+    /// to the diff, the rule nlink now merges as nft does; ports that are
+    /// not adjacent, or a statement between them, stay apart on both sides.
+    #[test]
+    fn unmerged_ports_compare_as_merged() {
+        use crate::netlink::nftables::Family;
+        use crate::netlink::nftables::expr::{Expr, write_expressions};
+        use crate::netlink::nftables::types::{CmpOp, MetaKey, PayloadBase, Register, Rule};
+        let bytes = |exprs: &[Expr]| {
+            let mut b = crate::netlink::builder::MessageBuilder::new(0, 0);
+            write_expressions(&mut b, exprs);
+            b.as_bytes()[20..].to_vec()
+        };
+        let port = |offset: u32, value: u16| {
+            [
+                Expr::Payload { dreg: Register::R0, base: PayloadBase::Transport, offset, len: 2 },
+                Expr::Cmp { sreg: Register::R0, op: CmpOp::Eq, data: value.to_be_bytes().to_vec() },
+            ]
+        };
+        let mut old = vec![
+            Expr::Meta { dreg: Register::R0, key: MetaKey::L4Proto },
+            Expr::Cmp { sreg: Register::R0, op: CmpOp::Eq, data: vec![6] },
+        ];
+        old.extend(port(0, 1));
+        old.extend(port(2, 2));
+        let lowered = Rule::new("t", "c").match_tcp_sport(1).match_tcp_dport(2).lowered().unwrap();
+        assert_eq!(lowered.len(), 4, "{lowered:?}");
+        assert_eq!(
+            canonical_body(&bytes(&old), Family::Inet),
+            canonical_body(&bytes(&lowered), Family::Inet)
+        );
+        let apart = Rule::new("t", "c").match_tcp_sport(1).counter().match_tcp_dport(2);
+        let apart = apart.lowered().unwrap();
+        assert_ne!(
+            canonical_body(&bytes(&old), Family::Inet),
+            canonical_body(&bytes(&apart), Family::Inet)
         );
     }
 

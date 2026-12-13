@@ -43,11 +43,9 @@ use super::types::{
     ByteorderOp, CmpOp, CtDirection, CtKey, CtState, CtStatus, ExthdrOp, Family, FibFlags,
     FibResult, Generated, HeaderWrite, IcmpxCode, MetaKey, NFPROTO_IPV4, NFPROTO_IPV6, NatAddr,
     NatExpr, NatRegs, NatStatement, NatType, PacketField, PayloadBase, PayloadCsum, PktType,
-    RangeOp, RangeValue, Register, RtKey, TCPOPT_MAXSEG, Verdict, ct_label_mask, prefix_to_mask,
+    RangeOp, RangeValue, Register, RejectType, RtKey, TCPOPT_MAXSEG, Verdict, ct_label_mask, prefix_to_mask,
 };
-use super::{
-    NFT_OSF_MAXGENRELEN, NFT_REJECT_ICMP_UNREACH, NFT_REJECT_ICMPX_UNREACH, NFT_REJECT_TCP_RST,
-};
+use super::NFT_OSF_MAXGENRELEN;
 use crate::netlink::error::{Error, Result};
 use crate::netlink::tc_handle::TcHandle;
 use crate::netlink::types::route::RouteType;
@@ -128,7 +126,7 @@ impl RuleSpec {
         for item in &self.items {
             lowering.item(item)?;
         }
-        Ok(lowering.out)
+        Ok(merge_payload_matches(lowering.out, Some(&lowering.mergeable)))
     }
 
     /// A rule's expressions as a spec (#708): the typed inverse of
@@ -420,6 +418,19 @@ pub enum Field {
         /// What the lookup answers.
         result: FibResult,
     },
+    /// Whether an extension header or option is there (#1014), a
+    /// [`Value::Bool`]: `tcp option sack-perm exists` is `Exthdr { op:
+    /// ExthdrOp::TcpOpt, kind: 4 }` and `true`, `exthdr frag missing` is
+    /// `Exthdr { op: ExthdrOp::Ipv6, kind: 44 }` and `false`. An IPv6
+    /// extension header goes behind `meta nfproto ipv6` and an IP option
+    /// behind `meta nfproto ipv4`; a TCP option or an SCTP chunk behind
+    /// nothing, as nft writes them (the kernel checks the protocol).
+    Exthdr {
+        /// The header family.
+        op: ExthdrOp,
+        /// The extension header type, option kind or chunk type.
+        kind: u8,
+    },
     /// `osf [ttl loose|skip] [version] name`: a [`Value::Name`] of at
     /// most 15 bytes.
     Osf {
@@ -431,6 +442,16 @@ pub enum Field {
     /// `socket transparent` and `socket wildcard`, a [`Value::Bool`], or
     /// `socket mark`, an `Int`.
     Socket(SocketKey),
+    /// `socket cgroupv2 level <level>` (#989): an `Int`, the id of the
+    /// socket's cgroup's ancestor at `level`, its depth from the root of
+    /// the hierarchy. A cgroup's id is the inode number of its directory
+    /// in the cgroup2 filesystem. See [`SocketMatch::Cgroupv2`].
+    ///
+    /// [`SocketMatch::Cgroupv2`]: super::types::SocketMatch::Cgroupv2
+    SocketCgroupv2 {
+        /// The ancestor's depth.
+        level: u8,
+    },
     /// `<field> . <field> …`: a concatenation, matched against a set of
     /// concatenated keys.
     Concat(Vec<PacketField>),
@@ -490,8 +511,22 @@ impl Field {
                 (MetaKey::NfProto, NFPROTO_IPV6),
                 (MetaKey::L4Proto, IPPROTO_ICMPV6),
             ],
+            Self::Exthdr {
+                op: ExthdrOp::Ipv6,
+                ..
+            } => &[(MetaKey::NfProto, NFPROTO_IPV6)],
+            Self::Exthdr {
+                op: ExthdrOp::Ipv4,
+                ..
+            } => &[(MetaKey::NfProto, NFPROTO_IPV4)],
             _ => &[],
         }
+    }
+
+    /// The load of a field whose load does not depend on its value, for
+    /// the lift to place it.
+    pub(crate) fn load_any(&self) -> Option<Expr> {
+        self.load(&Value::Int(0)).ok()
     }
 
     /// The expression loading the field into `R0`. A conntrack address's
@@ -554,7 +589,24 @@ impl Field {
                 ttl: *ttl,
                 version: *version,
             },
-            Self::Socket(key) => Expr::Socket { dreg, key: *key },
+            Self::Exthdr { op, kind } => Expr::Exthdr {
+                dreg,
+                op: *op,
+                exthdr_type: *kind,
+                offset: 0,
+                len: 1,
+                present: true,
+            },
+            Self::Socket(key) => Expr::Socket {
+                dreg,
+                key: *key,
+                level: 0,
+            },
+            Self::SocketCgroupv2 { level } => Expr::Socket {
+                dreg,
+                key: SocketKey::Cgroupv2,
+                level: *level,
+            },
             Self::Concat(_) => return Err("a concatenation is matched against a set".into()),
             _ => unreachable!("a packet field"),
         })
@@ -597,6 +649,7 @@ impl Field {
                 ..
             } => fits(32).map(|()| (n as u32).to_ne_bytes().to_vec()),
             Self::CtZone => fits(16).map(|()| (n as u16).to_ne_bytes().to_vec()),
+            Self::SocketCgroupv2 { .. } => Ok(n.to_ne_bytes().to_vec()),
             _ => return None,
         };
         Some(bytes)
@@ -616,6 +669,7 @@ impl Field {
                 }
             }
             (4, 4) => u64::from(u32::from_ne_bytes([data[0], data[1], data[2], data[3]])),
+            (8, 8) => u64::from_ne_bytes(data.try_into().ok()?),
             _ => return None,
         };
         (self.int(n)?.ok()?.as_slice() == data).then_some(n)
@@ -631,6 +685,7 @@ impl Field {
                 Self::CtMark
                     | Self::CtZone
                     | Self::Socket(SocketKey::Mark)
+                    | Self::SocketCgroupv2 { .. }
                     | Self::Fib {
                         result: FibResult::Oif,
                         ..
@@ -703,8 +758,13 @@ impl fmt::Display for Field {
             Self::CtSport(d) => write!(f, "ct {} proto-src", dir(d)),
             Self::CtDport(d) => write!(f, "ct {} proto-dst", dir(d)),
             Self::Fib { .. } => f.write_str("fib"),
+            Self::Exthdr { op, kind } => match op.exists_text(*kind) {
+                Some(text) => f.write_str(&text),
+                None => write!(f, "exthdr {op:?} {kind}"),
+            },
             Self::Osf { .. } => f.write_str("osf name"),
             Self::Socket(key) => write!(f, "socket {}", format!("{key:?}").to_lowercase()),
+            Self::SocketCgroupv2 { level } => write!(f, "socket cgroupv2 level {level}"),
             Self::Concat(fields) => {
                 for (i, field) in fields.iter().enumerate() {
                     if i > 0 {
@@ -1031,8 +1091,8 @@ pub enum Reject {
     Icmpx(IcmpxCode),
     /// Any reject type and code, without a guard but a TCP reset's.
     With {
-        /// `NFT_REJECT_*`.
-        reject_type: u32,
+        /// What it answers with.
+        reject_type: RejectType,
         /// The ICMP code.
         code: u8,
     },
@@ -1042,12 +1102,210 @@ pub enum Reject {
 #[derive(Default)]
 struct Lowering {
     out: Vec<Expr>,
+    /// Where each header field compared equal with a value starts its load
+    /// and compare: what nft merges (#1014).
+    mergeable: Vec<usize>,
+}
+
+/// nft's `payload_try_merge` (#1014). The run is every header field of
+/// the rule compared equal with a value, up to a statement: a `meta mark`
+/// match or another field between two ports is no break, a `counter` is,
+/// and `!=` never merges. nft sorts the run by base and offset and merges
+/// fields side by side while the load fits one 32-bit register, so `tcp
+/// sport 1 tcp dport 2` is one 4-byte load and `ip saddr A ip daddr B` two.
+/// The merged load takes the place of its lowest field. nft 1.1.3 put each
+/// of these shapes in the kernel so.
+///
+/// `starts` names the loads of fields compared with a plain value, not a
+/// prefix or a range: what nft merges. `None` takes every load compared
+/// equal with as many bytes, as the declarative diff compares rules.
+///
+/// A protocol guard said again goes first, as the family's guards drop it
+/// later (`tcp sport 1 tcp dport 2` writes `meta l4proto tcp` once).
+pub(crate) fn merge_payload_matches(exprs: Vec<Expr>, starts: Option<&[usize]>) -> Vec<Expr> {
+    merge_plan(&exprs, starts)
+        .into_iter()
+        .flat_map(|piece| match piece {
+            Merged::Kept(i) => vec![exprs[i].clone()],
+            Merged::Load(load, cmp) => vec![load, cmp],
+        })
+        .collect()
+}
+
+/// What [`merge_payload_matches`] makes of each expression.
+pub(crate) enum Merged {
+    /// The expression at this index, as it was.
+    Kept(usize),
+    /// A merged load and its comparison.
+    Load(Expr, Expr),
+}
+
+/// [`merge_payload_matches`], as the indexes of what stays.
+pub(crate) fn merge_plan(exprs: &[Expr], starts: Option<&[usize]>) -> Vec<Merged> {
+    let mut seen = Vec::new();
+    let mut keep = vec![true; exprs.len()];
+    let mut i = 0;
+    while i < exprs.len() {
+        match super::expr::guard_at(exprs, i) {
+            Some((_, key, value)) => {
+                if seen.contains(&(key, value)) {
+                    keep[i] = false;
+                    keep[i + 1] = false;
+                }
+                seen.push((key, value));
+                i += 2;
+            }
+            None => i += 1,
+        }
+    }
+    // An index past the guards dropped.
+    let moved = |at: usize| keep[..at].iter().filter(|k| **k).count();
+    let marked: Option<Vec<usize>> = starts.map(|s| {
+        s.iter()
+            .filter(|at| keep.get(**at) == Some(&true))
+            .map(|at| moved(*at))
+            .collect()
+    });
+    let original: Vec<usize> = (0..exprs.len()).filter(|i| keep[*i]).collect();
+    let exprs: Vec<&Expr> = original.iter().map(|i| &exprs[*i]).collect();
+    let pair = |i: usize| -> Option<Load> {
+        if marked.as_ref().is_some_and(|s| !s.contains(&i)) {
+            return None;
+        }
+        match (*exprs.get(i)?, *exprs.get(i + 1)?) {
+            (
+                Expr::Payload {
+                    dreg,
+                    base,
+                    offset,
+                    len,
+                },
+                Expr::Cmp {
+                    sreg,
+                    op: CmpOp::Eq,
+                    data,
+                },
+            ) if sreg == dreg && data.len() == *len as usize => Some((*dreg, *base, *offset, *len)),
+            _ => None,
+        }
+    };
+    let mut merged_at: Vec<Option<(Expr, Expr)>> = vec![None; exprs.len()];
+    let mut gone = vec![false; exprs.len()];
+    let mut run: Vec<(usize, Load)> = Vec::new();
+    let mut i = 0;
+    loop {
+        let end = i >= exprs.len() || is_statement(exprs[i]);
+        if end {
+            run.sort_by_key(|(_, (_, base, offset, _))| (*base as u32, *offset));
+            let mut groups: Vec<Vec<(usize, Load)>> = Vec::new();
+            for member in run.drain(..) {
+                let (_, (reg, base, offset, len)) = member;
+                match groups.last_mut() {
+                    Some(group)
+                        if group.iter().all(|(_, (r, b, _, _))| *r == reg && *b == base)
+                            && group.iter().map(|(_, (_, _, o, l))| o + l).max() == Some(offset)
+                            && group.iter().map(|(_, (_, _, _, l))| l).sum::<u32>() + len
+                                <= NFT_REG32_SIZE =>
+                    {
+                        group.push(member)
+                    }
+                    _ => groups.push(vec![member]),
+                }
+            }
+            for group in groups.into_iter().filter(|g| g.len() > 1) {
+                let (at, (dreg, base, offset, _)) = group[0];
+                let mut data = Vec::new();
+                for (member, _) in &group {
+                    if let Expr::Cmp { data: bytes, .. } = exprs[member + 1] {
+                        data.extend_from_slice(bytes);
+                    }
+                    gone[*member] = true;
+                    gone[member + 1] = true;
+                }
+                let len = data.len() as u32;
+                merged_at[at] = Some((
+                    Expr::Payload {
+                        dreg,
+                        base,
+                        offset,
+                        len,
+                    },
+                    Expr::Cmp {
+                        sreg: dreg,
+                        op: CmpOp::Eq,
+                        data,
+                    },
+                ));
+            }
+            if i >= exprs.len() {
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        match pair(i) {
+            Some(p) => {
+                run.push((i, p));
+                i += 2;
+            }
+            None => i += 1,
+        }
+    }
+    let mut out = Vec::with_capacity(exprs.len());
+    for (i, at) in original.into_iter().enumerate() {
+        match merged_at[i].take() {
+            Some((load, cmp)) => out.push(Merged::Load(load, cmp)),
+            None if gone[i] => {}
+            None => out.push(Merged::Kept(at)),
+        }
+    }
+    out
+}
+
+/// A payload load: its register, base, offset and length.
+type Load = (Register, PayloadBase, u32, u32);
+
+/// The most bytes nft merges into one load: a 32-bit register.
+const NFT_REG32_SIZE: u32 = 4;
+
+/// Whether `expr` is a statement, which ends a run of matches nft merges,
+/// rather than a load or a comparison.
+fn is_statement(expr: &Expr) -> bool {
+    !matches!(
+        expr,
+        Expr::Meta { .. }
+            | Expr::Cmp { .. }
+            | Expr::Payload { .. }
+            | Expr::Exthdr { .. }
+            | Expr::Socket { .. }
+            | Expr::Osf { .. }
+            | Expr::Numgen { .. }
+            | Expr::Hash { .. }
+            | Expr::Ct { .. }
+            | Expr::CtDirectional { .. }
+            | Expr::Rt { .. }
+            | Expr::Fib { .. }
+            | Expr::Range { .. }
+            | Expr::Byteorder { .. }
+            | Expr::Lookup(..)
+            | Expr::Bitwise { .. }
+    )
 }
 
 impl Lowering {
     fn item(&mut self, item: &Item) -> std::result::Result<(), String> {
         match item {
-            Item::Match(m) => self.matches(m),
+            Item::Match(m) => {
+                self.matches(m)?;
+                let plain = matches!(m.value, Value::Int(_) | Value::Addr(_));
+                if m.op == MatchOp::Eq && plain && self.out.len() >= 2 {
+                    let at = self.out.len() - 2;
+                    if matches!(self.out[at], Expr::Payload { .. }) {
+                        self.mergeable.push(at);
+                    }
+                }
+                Ok(())
+            }
             Item::Stmt(s) => self.stmt(s),
             Item::Verdict(v) => {
                 self.out.push(Expr::Verdict(v.clone()));
@@ -1076,14 +1334,6 @@ impl Lowering {
                  not {}",
                 nat.family
             )),
-            // `nft_socket_init` refuses the key without a level (`EINVAL`),
-            // and `Expr::Socket` carries none (#989).
-            Expr::Socket {
-                key: SocketKey::Cgroupv2,
-                ..
-            } => Err("socket: cgroupv2 is not modelled by Expr::Socket: the kernel needs the \
-                      cgroup's level with it (NFTA_SOCKET_LEVEL)"
-                .to_string()),
             _ => Ok(()),
         }
     }
@@ -1385,6 +1635,10 @@ impl Lowering {
             ) => Compared::Cmp(op.cmp(), (*addr_type as u32).to_ne_bytes().to_vec()),
             (Field::Socket(SocketKey::Transparent | SocketKey::Wildcard), Value::Bool(on)) => {
                 Compared::Cmp(op.cmp(), vec![u8::from(*on)])
+            }
+            // The kernel stores presence as one byte.
+            (Field::Exthdr { .. }, Value::Bool(there)) => {
+                Compared::Cmp(op.cmp(), vec![u8::from(*there)])
             }
             (Field::CtSaddr(_) | Field::CtDaddr(_), Value::Addr(addr)) => {
                 Compared::Cmp(op.cmp(), octets(*addr))
@@ -1714,11 +1968,11 @@ impl Lowering {
         port: Option<u16>,
     ) -> std::result::Result<(), String> {
         let nfproto = match (family, addr) {
-            (Family::Ip, None | Some(IpAddr::V4(_))) => NFPROTO_IPV4,
-            (Family::Ip6, None | Some(IpAddr::V6(_))) => NFPROTO_IPV6,
-            (Family::Inet, None) => 0,
-            (Family::Inet, Some(IpAddr::V4(_))) => NFPROTO_IPV4,
-            (Family::Inet, Some(IpAddr::V6(_))) => NFPROTO_IPV6,
+            (Family::Ip, None | Some(IpAddr::V4(_))) => Some(Family::Ip),
+            (Family::Ip6, None | Some(IpAddr::V6(_))) => Some(Family::Ip6),
+            (Family::Inet, None) => None,
+            (Family::Inet, Some(IpAddr::V4(_))) => Some(Family::Ip),
+            (Family::Inet, Some(IpAddr::V6(_))) => Some(Family::Ip6),
             (family, addr) => {
                 return Err(format!(
                     "tproxy: {addr:?} in a {family:?} table (an address of the table's family, \
@@ -1878,23 +2132,23 @@ impl Lowering {
 
     fn reject(&mut self, reject: Reject) {
         match reject {
-            Reject::TcpReset => self.reject_with(NFT_REJECT_TCP_RST, 0),
+            Reject::TcpReset => self.reject_with(RejectType::TcpRst, 0),
             Reject::Icmp(code) => {
                 self.meta_eq(MetaKey::NfProto, NFPROTO_IPV4);
-                self.reject_with(NFT_REJECT_ICMP_UNREACH, code);
+                self.reject_with(RejectType::IcmpUnreach, code);
             }
             Reject::Icmpv6(code) => {
                 self.meta_eq(MetaKey::NfProto, NFPROTO_IPV6);
-                self.reject_with(NFT_REJECT_ICMP_UNREACH, code);
+                self.reject_with(RejectType::IcmpUnreach, code);
             }
-            Reject::Icmpx(code) => self.reject_with(NFT_REJECT_ICMPX_UNREACH, code as u8),
+            Reject::Icmpx(code) => self.reject_with(RejectType::IcmpxUnreach, code as u8),
             Reject::With { reject_type, code } => self.reject_with(reject_type, code),
         }
     }
 
     /// A TCP reset gets a `meta l4proto tcp` guard unless the rule already
     /// has one (#480).
-    fn reject_with(&mut self, reject_type: u32, icmp_code: u8) {
+    fn reject_with(&mut self, reject_type: RejectType, icmp_code: u8) {
         let tcp_guarded = self.out.windows(2).any(|w| {
             matches!(
                 w,
@@ -1911,7 +2165,7 @@ impl Lowering {
                 ] if data.as_slice() == [IPPROTO_TCP]
             )
         });
-        if reject_type == NFT_REJECT_TCP_RST && !tcp_guarded {
+        if reject_type == RejectType::TcpRst && !tcp_guarded {
             self.meta_eq(MetaKey::L4Proto, IPPROTO_TCP);
         }
         self.out.push(Expr::Reject {
@@ -1997,11 +2251,13 @@ mod tests {
             assert!(lowered.is_ok(), "{family}: {lowered:?}");
         }
 
+        // With its level since #989, a cgroupv2 load lowers.
         let cgroup = Expr::Socket {
             dreg: Register::R1,
             key: SocketKey::Cgroupv2,
+            level: 1,
         };
-        assert!(refused(cgroup).starts_with("socket: cgroupv2 is not modelled"));
+        assert!(RuleSpec::new().then(cgroup).lower_items().is_ok());
     }
 
     /// A value the field cannot hold, an operator its value does not take,

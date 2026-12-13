@@ -23,9 +23,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use super::{
     ByteorderOp, CmpOp, CtDirection, CtKey, DynsetOp, ExthdrOp, Family, FibFlags, FibResult,
     HashKind, LimitExpr, LimitKind, LimitUnit, LogExpr, LogFlags, LogLevel, MetaKey,
-    NFT_REJECT_ICMP_UNREACH, NFT_REJECT_ICMPX_PORT_UNREACH, NFT_REJECT_ICMPX_UNREACH,
-    NFT_REJECT_TCP_RST, NatFlags, NatType, NumgenKind, ObjectType, ObjrefExpr, OsfTtl, PayloadBase,
-    QueueExpr, QueueFlags, RangeOp, Register, RtKey, RuleExpr, SocketKey, SynproxyExpr, Verdict,
+    NFT_REJECT_ICMPX_PORT_UNREACH, NatFlags, NatType, NumgenKind, ObjectType, ObjrefExpr, OsfTtl,
+    PayloadBase, QueueExpr, QueueFlags, RangeOp, Register, RejectType, RtKey, RuleExpr, SocketKey,
+    SynproxyExpr, Verdict,
 };
 
 /// The rule body `exprs` as `nft list` prints it in a `family` table, or
@@ -616,6 +616,11 @@ enum Val {
         offset: u32,
         len: u32,
     },
+    /// Whether an extension header or option is there (#1014).
+    Exists {
+        op: ExthdrOp,
+        kind: u8,
+    },
     Rt(RtKey),
     Fib {
         result: FibResult,
@@ -1108,6 +1113,24 @@ impl Lifter {
                     len: *len as usize,
                 }
             }
+            // nft's `exthdr_dependency_kill`: a TCP option says TCP, an IP
+            // option or IPv6 extension header its family; an SCTP chunk
+            // keeps its `meta l4proto sctp`.
+            Val::Exists { op, kind } => {
+                let text = op.exists_text(*kind)?;
+                match op {
+                    ExthdrOp::TcpOpt => self.kill(BASE_TRANSPORT),
+                    ExthdrOp::Ipv4 => self.net_kills(Some(Net::V4)),
+                    ExthdrOp::Ipv6 => self.net_kills(Some(Net::V6)),
+                    _ => {}
+                }
+                Sel {
+                    text,
+                    ty: Ty::Bool,
+                    be: false,
+                    len: 1,
+                }
+            }
             Val::Rt(key) => {
                 let (text, ty, be, len) = match key {
                     RtKey::Classid => ("rt classid", Ty::Int, false, 4),
@@ -1277,12 +1300,28 @@ impl Lifter {
                 };
                 self.load(*dreg, val)
             }
+            // nft reads presence as one byte from the start.
+            RuleExpr::Exthdr {
+                dreg,
+                op,
+                exthdr_type,
+                offset: 0,
+                len: 1,
+                present: true,
+            } => self.load(
+                *dreg,
+                Val::Exists {
+                    op: *op,
+                    kind: *exthdr_type,
+                },
+            ),
             RuleExpr::Exthdr {
                 dreg,
                 op: ExthdrOp::TcpOpt,
                 exthdr_type,
                 offset,
                 len,
+                present: false,
             } => {
                 let val = Val::TcpOpt {
                     kind: *exthdr_type,
@@ -1303,7 +1342,13 @@ impl Lifter {
                 };
                 self.load(*dreg, val)
             }
-            RuleExpr::Socket { dreg, key } => self.load(*dreg, Val::Socket(*key)),
+            // nft prints the cgroup as its path, which it finds in the
+            // host's cgroup filesystem.
+            RuleExpr::Socket {
+                key: SocketKey::Cgroupv2,
+                ..
+            } => None,
+            RuleExpr::Socket { dreg, key, .. } => self.load(*dreg, Val::Socket(*key)),
             RuleExpr::Osf { dreg, ttl, version } => {
                 let val = Val::Osf {
                     ttl: *ttl,
@@ -1515,8 +1560,10 @@ impl Lifter {
                     ObjectType::CtHelper => "ct helper set",
                     ObjectType::CtTimeout => "ct timeout set",
                     ObjectType::Secmark => "meta secmark set",
-                    #[allow(unreachable_patterns)]
-                    _ => return None,
+                    ObjectType::CtExpect => "ct expectation set",
+                    ObjectType::Synproxy => "synproxy name",
+                    // No nft syntax names these.
+                    ObjectType::Connlimit | ObjectType::Tunnel => return None,
                 };
                 self.push(format!("{what} \"{name}\""));
                 Some(())
@@ -1661,8 +1708,11 @@ impl Lifter {
                 self.masked(of, mask, op, op_text, data)?
             }
             Val::Payload { hdr, offset, len } if hdr.field(offset * 8, len * 8).is_none() => {
-                // An address prefix, loaded as its leading bytes.
-                let (name, bits, ty) = hdr.field_from(offset * 8, len * 8)?;
+                // An address prefix, loaded as its leading bytes; or else
+                // adjacent fields nft merged.
+                let Some((name, bits, ty)) = hdr.field_from(offset * 8, len * 8) else {
+                    return self.split_compare(*hdr, *offset, *len, op, data);
+                };
                 if !ty.has_prefix() || !matches!(op, CmpOp::Eq | CmpOp::Neq) {
                     return None;
                 }
@@ -1701,6 +1751,42 @@ impl Lifter {
         let index = self.push(text);
         if op == CmpOp::Eq {
             self.protocol_match(left, data, index);
+        }
+        Some(())
+    }
+
+    /// One load of adjacent fields compared equal, which nft merges from
+    /// their matches (`tcp sport 1 tcp dport 2` is a 4-byte load, #1014):
+    /// one equality per field, as nft lists it.
+    fn split_compare(&mut self, hdr: Hdr, offset: u32, len: u32, op: CmpOp, data: &[u8]) -> Option<()> {
+        if op != CmpOp::Eq || data.len() != len as usize {
+            return None;
+        }
+        let mut pieces = Vec::new();
+        let (mut bit, end) = (offset * 8, (offset + len) * 8);
+        while bit < end {
+            let &(name, at, bits, ty) = hdr
+                .fields()
+                .iter()
+                .find(|(_, at, bits, _)| *at == bit && bits % 8 == 0 && at + bits <= end)?;
+            pieces.push((name, at / 8, bits / 8, ty));
+            bit += bits;
+        }
+        if pieces.len() < 2 {
+            return None;
+        }
+        self.payload_kills(hdr);
+        for (name, at, bytes, ty) in pieces {
+            let from = (at - offset) as usize;
+            let slice = &data[from..from + bytes as usize];
+            let value = ty.show(slice, true, false)?;
+            let index = self.push(format!("{} {name} {value}", hdr.name()));
+            let field = Val::Payload {
+                hdr,
+                offset: at,
+                len: bytes,
+            };
+            self.protocol_match(&field, slice, index);
         }
         Some(())
     }
@@ -1816,26 +1902,26 @@ impl Lifter {
 
     /// `reject`, as nft's `stmt_reject_postprocess` and `reject_stmt_print`
     /// have it.
-    fn reject(&mut self, reject_type: u32, code: u8) -> Option<String> {
+    fn reject(&mut self, reject_type: RejectType, code: u8) -> Option<String> {
         let net = match self.family {
             Family::Ip => Some(Net::V4),
             Family::Ip6 => Some(Net::V6),
             _ => self.net,
         };
         if self.multi_family() {
-            if reject_type != NFT_REJECT_ICMPX_UNREACH {
+            if reject_type != RejectType::IcmpxUnreach {
                 self.kill(BASE_NET);
             }
-        } else if reject_type == NFT_REJECT_TCP_RST {
+        } else if reject_type == RejectType::TcpRst {
             self.kill(BASE_TRANSPORT);
         }
         // A table of several protocols always says which ICMP.
         let verbose = self.multi_family();
         let code_byte = [code];
         Some(match reject_type {
-            NFT_REJECT_TCP_RST => "reject with tcp reset".into(),
-            NFT_REJECT_ICMPX_UNREACH if code == NFT_REJECT_ICMPX_PORT_UNREACH => "reject".into(),
-            NFT_REJECT_ICMPX_UNREACH => {
+            RejectType::TcpRst => "reject with tcp reset".into(),
+            RejectType::IcmpxUnreach if code == NFT_REJECT_ICMPX_PORT_UNREACH => "reject".into(),
+            RejectType::IcmpxUnreach => {
                 let name = match code {
                     0 => "no-route".to_string(),
                     1 => "port-unreachable".into(),
@@ -1845,7 +1931,7 @@ impl Lifter {
                 };
                 format!("reject with icmpx {name}")
             }
-            NFT_REJECT_ICMP_UNREACH => match net {
+            RejectType::IcmpUnreach => match net {
                 Some(Net::V4) if !verbose && code == 3 => "reject".into(),
                 Some(Net::V4) => {
                     format!(
@@ -1862,7 +1948,6 @@ impl Lifter {
                 }
                 None => "reject".into(),
             },
-            _ => return None,
         })
     }
 
@@ -1935,16 +2020,16 @@ impl Lifter {
 
     fn tproxy(
         &mut self,
-        family: u8,
+        family: Option<Family>,
         sreg_addr: Option<Register>,
         sreg_port: Option<Register>,
     ) -> Option<String> {
         let mut text = "tproxy".to_string();
         if self.family == Family::Inet {
             match family {
-                0 => {}
-                2 => text.push_str(" ip"),
-                10 => text.push_str(" ip6"),
+                None => {}
+                Some(Family::Ip) => text.push_str(" ip"),
+                Some(Family::Ip6) => text.push_str(" ip6"),
                 _ => return None,
             }
         }
@@ -2012,6 +2097,7 @@ fn val_len(val: &Val) -> Option<usize> {
     Some(match val {
         Val::Meta(key) => meta_key(*key)?.3,
         Val::Payload { len, .. } | Val::TcpOpt { len, .. } => *len as usize,
+        Val::Exists { .. } => 1,
         Val::Ct { key, .. } => match key {
             CtKey::Src | CtKey::Dst => return None,
             key => ct_key(*key, None)?.3,
@@ -2235,6 +2321,7 @@ fn limit_text(limit: &LimitExpr) -> Option<String> {
         LimitUnit::Minute => "minute",
         LimitUnit::Hour => "hour",
         LimitUnit::Day => "day",
+        LimitUnit::Week => "week",
         #[allow(unreachable_patterns)]
         _ => return None,
     };
@@ -2406,6 +2493,85 @@ mod tests {
 
     fn rule() -> Rule {
         Rule::new("t", "c")
+    }
+
+    /// #1014: adjacent fields compared equal are lowered merged, as nft
+    /// writes them, and print apart again; existence matches and a weekly
+    /// limit print as nft lists them.
+    #[test]
+    fn merged_fields_existence_and_weekly_limits_print_as_nft_lists_them() {
+        use super::super::ExthdrOp;
+        let inet = Family::Inet;
+        let cases: Vec<(Rule, Family, &str, usize)> = vec![
+            (rule().match_tcp_sport(1).match_tcp_dport(2), inet, "tcp sport 1 tcp dport 2", 4),
+            // Eight bytes do not fit the one register nft merges into.
+            (
+                rule().match_saddr_v4(v4("192.0.2.1"), 32).match_daddr_v4(v4("192.0.2.2"), 32),
+                inet,
+                "ip saddr 192.0.2.1 ip daddr 192.0.2.2",
+                6,
+            ),
+            // nft sorts a run by offset before it merges, and puts the load
+            // where its lowest field was; another match is no break in the
+            // run, a statement or `!=` is.
+            (rule().match_tcp_dport(2).match_tcp_sport(1).accept(), inet, "tcp sport 1 tcp dport 2 accept", 5),
+            (
+                rule().match_tcp_dport(2).match_mark(1).match_tcp_sport(1),
+                inet,
+                "meta mark 0x00000001 tcp sport 1 tcp dport 2",
+                6,
+            ),
+            (
+                rule().match_tcp_sport(1).counter().match_tcp_dport(2),
+                inet,
+                "tcp sport 1 counter packets 0 bytes 0 tcp dport 2",
+                7,
+            ),
+            (rule().match_tcp_sport_not(1).match_tcp_dport_not(2), inet, "tcp sport != 1 tcp dport != 2", 6),
+            // A prefix is not merged, nor two fields that are not adjacent.
+            (
+                rule().match_saddr_v4(v4("10.0.0.0"), 8).match_daddr_v4(v4("192.0.2.2"), 32),
+                inet,
+                "ip saddr 10.0.0.0/8 ip daddr 192.0.2.2",
+                7,
+            ),
+            (
+                rule().match_exthdr_exists(ExthdrOp::TcpOpt, 4),
+                inet,
+                "tcp option sack-perm exists",
+                2,
+            ),
+            (rule().match_exthdr_missing(ExthdrOp::Ipv6, 44), inet, "exthdr frag missing", 4),
+            (rule().match_exthdr_exists(ExthdrOp::Ipv6, 44), Family::Ip6, "exthdr frag exists", 2),
+            (rule().match_exthdr_exists(ExthdrOp::Ipv4, 7), inet, "ip option rr exists", 4),
+            (rule().match_exthdr_exists(ExthdrOp::Sctp, 0), inet, "sctp chunk data exists", 2),
+            (rule().match_exthdr_exists(ExthdrOp::TcpOpt, 99), inet, "tcp option 99 exists", 2),
+            (rule().match_exthdr_exists(ExthdrOp::Dccp, 40), inet, "dccp option 40 exists", 2),
+            (
+                rule().limit(10, LimitUnit::Week),
+                inet,
+                "limit rate 10/week burst 5 packets",
+                1,
+            ),
+        ];
+        for (r, family, text, count) in cases {
+            let r = r.family(family);
+            let exprs = r.lowered().expect("lowers");
+            assert_eq!(exprs.len(), count, "{text}: {exprs:?}");
+            let parsed = super::super::parse_expressions(&super::super::config::expression_bytes(&exprs));
+            assert_eq!(lift(&parsed, family).as_deref(), Some(text), "{exprs:?}");
+            // And the typed lift, typed throughout, lowers back to the same
+            // expressions.
+            let spec = super::super::RuleSpec::lift(&parsed, family);
+            assert!(
+                spec.items().iter().all(|i| !matches!(i, super::super::Item::Expr(_))),
+                "{text}: {spec:?}"
+            );
+            assert_eq!(spec.lower(family).ok().as_ref(), Some(&exprs), "{text}: {spec:?}");
+        }
+        // An IPv6 header nlink has no name for prints nothing rather than a
+        // guess.
+        assert_eq!(ExthdrOp::Ipv6.exists_text(99), None);
     }
 
     /// Each builder's rule, printed as nft 1.1.3 lists it once installed:
