@@ -1098,6 +1098,13 @@ fn parse_devlink_events(data: &[u8]) -> Vec<super::genl::devlink::DevlinkEvent> 
         let cmd = genl_hdr.cmd;
         let attrs_data = &payload[GENL_HDRLEN..];
 
+        // Param, region and trap notifications (#1012) are read by the
+        // parsers of their GET replies.
+        if let Some(event) = super::genl::devlink::parse_object_notification(cmd, attrs_data) {
+            events.push(event);
+            continue;
+        }
+
         let mut bus = String::new();
         let mut device = String::new();
         let mut port_index = 0u32;

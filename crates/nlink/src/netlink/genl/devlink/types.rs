@@ -421,6 +421,30 @@ pub enum DevlinkEvent {
     },
     /// Flash update progress notification.
     FlashUpdate(FlashProgress),
+    /// A parameter registered, or its value changed (`PARAM_NEW`, #1012).
+    NewParam(DevlinkParam),
+    /// A parameter unregistered (`PARAM_DEL`, #1012).
+    DelParam(DevlinkParam),
+    /// A region created, or a snapshot of it taken (`REGION_NEW`, #1012).
+    NewRegion {
+        /// The region. Its `size` is set for the region, not for a
+        /// snapshot, and `snapshot_count` is 0: a notification lists none.
+        region: DevlinkRegion,
+        /// The snapshot's id, when the notification is about one.
+        snapshot: Option<u32>,
+    },
+    /// A region destroyed, or one of its snapshots deleted (`REGION_DEL`,
+    /// #1012).
+    DelRegion {
+        /// The region.
+        region: DevlinkRegion,
+        /// The snapshot's id, when the notification is about one.
+        snapshot: Option<u32>,
+    },
+    /// A trap registered, or its action changed (`TRAP_NEW`, #1012).
+    NewTrap(DevlinkTrap),
+    /// A trap unregistered (`TRAP_DEL`, #1012).
+    DelTrap(DevlinkTrap),
 }
 
 /// Flash update progress notification.
