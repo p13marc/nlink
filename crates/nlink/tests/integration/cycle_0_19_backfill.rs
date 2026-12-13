@@ -192,7 +192,7 @@ async fn plan_202_multipath_route_round_trips() -> Result<()> {
 // Plan 200 — facade
 // =============================================================================
 
-/// Plan 200 §2.1 — `nlink::facade::apply::network_in_namespace`
+/// Plan 200 §2.1 — `nlink::facade::apply::network_in`
 /// composes correctly with `NetworkConfig`. Same coverage as
 /// the direct `apply` call but goes through the one-liner.
 #[tokio::test]

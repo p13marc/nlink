@@ -47,13 +47,6 @@ pub async fn route_changes() -> Result<RouteResyncStream> {
     conn.into_events_with_resync(factory).await
 }
 
-/// Watch RTNETLINK changes inside a named namespace.
-#[deprecated(since = "0.32.0", note = "use `route_changes_in(ns)`, which takes a name (#532)")]
-#[nlink_macros::send_futures]
-pub async fn route_changes_in_namespace(ns: &str) -> Result<RouteResyncStream> {
-    route_changes_in(ns).await
-}
-
 /// Watch RTNETLINK changes inside a namespace: anything
 /// [`Into<NetnsTarget>`](namespace::NetnsTarget) — an `ip netns` name, an
 /// open `Netns`, a `NetnsRef`, … (#532).
@@ -104,13 +97,6 @@ pub async fn nftables_changes() -> Result<NftablesResyncStream> {
     conn.into_events_with_resync(factory).await
 }
 
-/// Watch nftables ruleset mutations inside a named namespace.
-#[deprecated(since = "0.32.0", note = "use `nftables_changes_in(ns)`, which takes a name (#532)")]
-#[nlink_macros::send_futures]
-pub async fn nftables_changes_in_namespace(ns: &str) -> Result<NftablesResyncStream> {
-    nftables_changes_in(ns).await
-}
-
 /// Watch nftables ruleset mutations inside a namespace (#532).
 ///
 /// Resyncs reconnect to the namespace the stream started in, as
@@ -149,16 +135,6 @@ pub async fn nftables_changes_in<'a>(
 pub async fn wireguard_changes(opts: WireguardWatchOptions) -> Result<WireguardWatcher> {
     let conn = Connection::<Wireguard>::new_async().await?;
     WireguardWatcher::new(conn, opts)
-}
-
-/// Same as [`wireguard_changes`] inside a named namespace.
-#[deprecated(since = "0.32.0", note = "use `wireguard_changes_in(ns, opts)`, which takes a name (#532)")]
-#[nlink_macros::send_futures]
-pub async fn wireguard_changes_in_namespace(
-    ns: &str,
-    opts: WireguardWatchOptions,
-) -> Result<WireguardWatcher> {
-    wireguard_changes_in(ns, opts).await
 }
 
 /// Same as [`wireguard_changes`] inside a namespace (#532).

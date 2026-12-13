@@ -216,8 +216,7 @@ impl Connection<Nftables> {
     /// markers.
     ///
     /// **Important** — the fresh connection MUST be on the same
-    /// netns. Use
-    /// [`namespace::connection_for`](crate::netlink::namespace::connection_for)
+    /// netns. Use [`Connection::new_in`](crate::Connection::new_in)
     /// inside the factory for namespace-aware code; in the host
     /// netns plain `Connection::<Nftables>::new()` is fine.
     ///

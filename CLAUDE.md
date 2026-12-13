@@ -481,9 +481,10 @@ takes `impl Into<NetnsTarget>`:
 - `ConnectionPool::new_in`;
 - `MultiNsWatch::add`.
 
-`namespace::connection_for*`, `Connection::{for_namespace,
-new_in_namespace*}` and the facade's `*_in_namespace(&str)` are deprecated.
-Don't add another spelling: take `impl Into<NetnsTarget<'a>>`. A `&str`
+The older spellings (`namespace::connection_for*`,
+`Connection::{for_namespace, new_in_namespace*}`, the facade's
+`*_in_namespace(&str)`) were deprecated in 0.32 and removed in 0.34
+(#1015). Don't add another spelling: take `impl Into<NetnsTarget<'a>>`. A `&str`
 is always a name; a path is `Path::new(..)`.
 
 `namespace::Netns` (0.32, #520) is the owned handle. It holds an fd, so

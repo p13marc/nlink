@@ -210,13 +210,6 @@ impl NetlinkSocket {
         }
     }
 
-    /// [`new_in_namespace`](Self::new_in_namespace), which takes `AsFd`
-    /// itself now (#532).
-    #[deprecated(since = "0.32.0", note = "`new_in_namespace` takes `impl AsFd` now (#532)")]
-    pub fn new_in_namespace_fd(protocol: Protocol, ns_fd: impl AsFd) -> Result<Self> {
-        Self::new_in_namespace(protocol, ns_fd)
-    }
-
     /// Create a netlink socket that operates in a network namespace specified by path.
     ///
     /// This is a convenience method that opens the namespace file and calls
@@ -332,8 +325,8 @@ impl NetlinkSocket {
     /// is namespace-insensitive.
     pub(crate) fn from_raw_socket(socket: Socket, pid: u32, protocol: Protocol) -> Result<Self> {
         // `AsyncFd::register` panics outside a tokio runtime, which `Connection::
-        // new()` and `connection_for()` reached while promising a `Result`
-        // (#510).
+        // new()` and `Connection::new_in()` reached while promising a
+        // `Result` (#510).
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(Error::from(std::io::Error::other(
                 "nlink: a netlink socket needs a tokio runtime; create it inside one",

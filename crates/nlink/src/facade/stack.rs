@@ -191,12 +191,6 @@ impl Stack {
         self.apply_in_with(NetnsRef::Default, opts).await
     }
 
-    /// Plan and apply every set layer in a named namespace.
-    #[deprecated(since = "0.32.0", note = "use `apply_in(ns, …)`, which takes a name (#532)")]
-    pub async fn apply_in_namespace(&self, ns: &str) -> Result<StackReport> {
-        self.apply_in(ns).await
-    }
-
     /// Plan and apply every set layer inside any namespace specification —
     /// named, path-referenced, or a process's namespace by PID (container
     /// support, #169).
@@ -237,13 +231,6 @@ impl Stack {
     #[deprecated(since = "0.32.0", note = "use `Stack::plan` (#519)")]
     pub async fn diff_with(&self, opts: PlanOptions) -> Result<StackPlan> {
         self.plan_in(NetnsRef::Default, opts).await
-    }
-
-    /// [`Self::plan_in`] for a named namespace, under its pre-0.32 name.
-    #[deprecated(since = "0.32.0", note = "use `Stack::plan_in` (#519)")]
-    pub async fn diff_in_namespace(&self, ns: &str) -> Result<StackPlan> {
-        self.plan_in(ns, PlanOptions::default())
-            .await
     }
 
     /// [`Self::plan_in`] under its pre-0.32 name.

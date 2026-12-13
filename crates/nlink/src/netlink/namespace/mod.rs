@@ -49,14 +49,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{
-    connection::Connection,
-    error::{Error, Result},
-    protocol::{
-        construction::{AsyncConstructible, SyncConstructible},
-        AsyncProtocolInit, ProtocolState,
-    },
-};
+use super::error::{Error, Result};
 
 mod command;
 mod vrf_exec;
@@ -106,38 +99,6 @@ pub enum NamespaceSpec<'a> {
 
 #[nlink_macros::send_futures]
 impl<'a> NamespaceSpec<'a> {
-    /// Create a connection for this namespace specification.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # use nlink::Connection;
-    /// use nlink::netlink::namespace::NamespaceSpec;
-    /// use nlink::netlink::Route;
-    ///
-    /// let spec = NamespaceSpec::Named("myns");
-    /// let conn = Connection::<Route>::new_in(spec)?;
-    /// let links = conn.get_links().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[deprecated(since = "0.32.0", note = "use `Connection::new_in(spec)` (#532)")]
-    pub fn connection<P: ProtocolState + Default + SyncConstructible>(&self) -> Result<Connection<P>> {
-        Connection::<P>::new_in(self)
-    }
-
-    /// Create an async-initialized connection (GENL families that
-    /// need family-ID resolution — WireGuard, MACsec, …) for this
-    /// namespace specification. Async counterpart of
-    /// [`connection`](Self::connection) (#169).
-    #[deprecated(since = "0.32.0", note = "use `Connection::new_in_async(spec)` (#532)")]
-    pub async fn connection_async<P: AsyncProtocolInit + AsyncConstructible>(
-        &self,
-    ) -> Result<Connection<P>> {
-        Connection::<P>::new_in_async(self).await
-    }
-
     /// Check if this refers to the default namespace.
     #[inline]
     pub fn is_default(&self) -> bool {
@@ -336,138 +297,11 @@ fn named_path(name: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(NETNS_RUN_DIR).join(name))
 }
 
-/// Get a connection for a named network namespace.
-///
-/// Named namespaces are those created via `ip netns add <name>` and stored
-/// in `/var/run/netns/`.
-///
-/// # Errors
-///
-/// [`ErrorDetail::NotFound`](crate::ErrorDetail::NotFound) (matched by `is_not_found()`) unless
-/// `/var/run/netns/<name>` is a live namespace — a stale marker with no
-/// mount behind it counts as not found (#348).
-///
-/// # Example
-///
-/// ```no_run
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// # use nlink::Connection;
-/// use nlink::netlink::namespace;
-/// use nlink::netlink::Route;
-///
-/// // Create a connection to work in the "production" namespace
-/// let conn: Connection<Route> = Connection::new_in("production")?;
-/// let links = conn.get_links().await?;
-/// # Ok(())
-/// # }
-/// ```
-#[deprecated(since = "0.32.0", note = "use `Connection::new_in(name)` (#532)")]
-pub fn connection_for<P: ProtocolState + Default + SyncConstructible>(name: &str) -> Result<Connection<P>> {
-    Connection::<P>::new_in(name)
-}
-
-/// Get a connection for a network namespace specified by path.
-///
-/// This works with any namespace file path, including:
-/// - Named namespaces: `/var/run/netns/<name>`
-/// - Process namespaces: `/proc/<pid>/ns/net`
-/// - Container namespaces: `/proc/<container_init_pid>/ns/net`
-///
-/// # Example
-///
-/// ```no_run
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// # use nlink::Connection;
-/// use nlink::netlink::namespace;
-/// use nlink::netlink::Route;
-///
-/// // For a container's namespace
-/// let conn: Connection<Route> = Connection::new_in(std::path::Path::new("/proc/1234/ns/net"))?;
-/// let links = conn.get_links().await?;
-/// # Ok(())
-/// # }
-/// ```
-#[deprecated(since = "0.32.0", note = "use `Connection::new_in(path)` (#532)")]
-pub fn connection_for_path<P: ProtocolState + Default + SyncConstructible, T: AsRef<Path>>(
-    path: T,
-) -> Result<Connection<P>> {
-    Connection::<P>::new_in(path.as_ref())
-}
-
-/// Get a connection for a process's network namespace.
-///
-/// # Example
-///
-/// ```no_run
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// # use nlink::Connection;
-/// use nlink::netlink::namespace;
-/// use nlink::netlink::Route;
-///
-/// // Get interfaces visible to process 1234
-/// let conn: Connection<Route> = Connection::new_in(namespace::NetnsRef::Pid(1234))?;
-/// let links = conn.get_links().await?;
-/// # Ok(())
-/// # }
-/// ```
-#[deprecated(since = "0.32.0", note = "use `Connection::new_in(NetnsRef::Pid(pid))` (#532)")]
-pub fn connection_for_pid<P: ProtocolState + Default + SyncConstructible>(pid: u32) -> Result<Connection<P>> {
-    Connection::<P>::new_in(NetnsRef::Pid(pid))
-}
-
-/// Get an async-initialized connection for a named network namespace.
-///
-/// This is for GENL protocols (WireGuard, MACsec, MPTCP, Ethtool, nl80211, Devlink)
-/// that need async family ID resolution after socket creation. The socket is created
-/// in the target namespace, then the GENL family is resolved through that socket.
-///
-/// # Errors
-///
-/// [`ErrorDetail::NotFound`](crate::ErrorDetail::NotFound) (matched by `is_not_found()`) unless
-/// `/var/run/netns/<name>` is a live namespace — a stale marker with no
-/// mount behind it counts as not found (#348).
-///
-/// # Example
-///
-/// ```no_run
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// use nlink::netlink::{Connection, Wireguard, namespace};
-///
-/// let conn: Connection<Wireguard> = Connection::new_in_async("myns").await?;
-/// let device = conn.get_device("wg0").await?;
-/// # Ok(())
-/// # }
-/// ```
-#[deprecated(since = "0.32.0", note = "use `Connection::new_in_async(name)` (#532)")]
-#[nlink_macros::send_futures]
-pub async fn connection_for_async<P: AsyncProtocolInit + AsyncConstructible>(name: &str) -> Result<Connection<P>> {
-    Connection::<P>::new_in_async(name).await
-}
-
-/// Get an async-initialized connection for a namespace specified by path.
-///
-/// See [`connection_for_async`] for details.
-#[deprecated(since = "0.32.0", note = "use `Connection::new_in_async(path)` (#532)")]
-#[nlink_macros::send_futures]
-pub async fn connection_for_path_async<P: AsyncProtocolInit + AsyncConstructible, T: AsRef<Path>>(
-    path: T,
-) -> Result<Connection<P>> {
-    Connection::<P>::new_in_async(path.as_ref()).await
-}
-
-/// Get an async-initialized connection for a process's network namespace.
-///
-/// See [`connection_for_async`] for details.
-#[deprecated(since = "0.32.0", note = "use `Connection::new_in_async(NetnsRef::Pid(pid))` (#532)")]
-#[nlink_macros::send_futures]
-pub async fn connection_for_pid_async<P: AsyncProtocolInit + AsyncConstructible>(pid: u32) -> Result<Connection<P>> {
-    Connection::<P>::new_in_async(NetnsRef::Pid(pid)).await
-}
-
 /// Open a namespace file and return its file descriptor.
 ///
 /// The returned `NamespaceFd` keeps the file open and can be used with
-/// [`Connection::new_in_namespace`] or [`enter`].
+/// [`Connection::new_in`](crate::Connection::new_in) (as `ns.as_fd()`) or
+/// [`enter`].
 ///
 /// # Errors
 ///
@@ -479,11 +313,13 @@ pub async fn connection_for_pid_async<P: AsyncProtocolInit + AsyncConstructible>
 ///
 /// ```no_run
 /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::os::fd::AsFd;
+///
 /// use nlink::netlink::namespace;
 /// use nlink::netlink::{Connection, Route};
 ///
 /// let ns = namespace::open("myns")?;
-/// let conn = Connection::<Route>::new_in_namespace(&ns)?;
+/// let conn = Connection::<Route>::new_in(ns.as_fd())?;
 /// # Ok(())
 /// # }
 /// ```
@@ -529,7 +365,7 @@ pub fn open_pid(pid: u32) -> Result<NamespaceFd> {
 /// A handle to an open namespace file.
 ///
 /// This keeps the namespace file open so it can be used multiple times
-/// with [`Connection::new_in_namespace`].
+/// with [`Connection::new_in`](crate::Connection::new_in).
 #[derive(Debug)]
 pub struct NamespaceFd {
     file: File,
@@ -549,9 +385,9 @@ impl AsRawFd for NamespaceFd {
 }
 
 /// I/O-safe borrow of the namespace fd (#186). Pass it to
-/// [`Connection::new_in`] (as `fd.as_fd()`), or to any parameter that
-/// takes `impl AsFd`, and the borrow checker keeps the fd alive for the
-/// call.
+/// [`Connection::new_in`](crate::Connection::new_in) (as `fd.as_fd()`),
+/// or to any parameter that takes `impl AsFd`, and the borrow checker
+/// keeps the fd alive for the call.
 impl AsFd for NamespaceFd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.file.as_fd()
@@ -565,9 +401,9 @@ impl AsFd for NamespaceFd {
 ///
 /// # Warning
 ///
-/// This affects the entire thread. In async contexts, prefer using
-/// [`connection_for`] or [`Connection::new_in_namespace_path`] instead,
-/// which create a socket in the namespace without affecting the thread.
+/// This affects the entire thread. In async contexts, prefer
+/// [`Connection::new_in`](crate::Connection::new_in) instead, which
+/// creates a socket in the namespace without affecting the thread.
 ///
 /// If the guard's restore fails (`setns` back errors), the calling thread
 /// stays in the target namespace — on a tokio worker that silently poisons
@@ -810,7 +646,7 @@ pub fn is_namespace(name: &str) -> bool {
 /// Resolve `ip netns` name → path, refusing anything that is not a live
 /// namespace.
 ///
-/// Every by-name entry point (`spawn*`, `connection_for*`, `open`, `enter`,
+/// Every by-name entry point (`spawn*`, `Connection::new_in`, `open`, `enter`,
 /// the sysctl helpers) funnels through here so that a **stale marker** —
 /// the empty file `ip netns add` leaves behind once its nsfs bind-mount is
 /// gone, after a crash or a bare `umount` — is a namespace not-found error,
@@ -1407,9 +1243,9 @@ pub fn delete_path<P: AsRef<Path>>(path: P) -> Result<()> {
 ///
 /// # Warning
 ///
-/// This affects the entire thread. In async contexts, prefer using
-/// [`connection_for`] which creates a socket in the namespace without
-/// affecting the thread state.
+/// This affects the entire thread. In async contexts, prefer
+/// [`Connection::new_in`](crate::Connection::new_in), which creates a
+/// socket in the namespace without affecting the thread state.
 ///
 /// The closure runs on the **calling** thread; if the restore afterwards
 /// fails, that thread stays in the target namespace (see [`enter`]'s
@@ -1514,7 +1350,7 @@ pub fn list() -> Result<Vec<String>> {
 ///
 /// A directory entry under [`NETNS_RUN_DIR`] is a namespace only while
 /// an `nsfs` mount sits on it; an unmounted marker file is what
-/// [`is_namespace_path`] rejects and what [`connection_for`] on that
+/// [`is_namespace_path`] rejects and what [`Connection::new_in`](crate::Connection::new_in) on that
 /// name would fail on with `EINVAL` from `setns`. Same ordering and
 /// `to_string_lossy` caveat as [`list`].
 pub fn list_live() -> Result<Vec<String>> {
@@ -2496,8 +2332,8 @@ mod tests {
     }
 
     #[test]
-    fn connection_for_missing_name_is_not_found() {
-        let Err(err) = Connection::<crate::Route>::new_in("definitely_does_not_exist_12345") else {
+    fn new_in_missing_name_is_not_found() {
+        let Err(err) = crate::Connection::<crate::Route>::new_in("definitely_does_not_exist_12345") else {
             panic!("missing namespace must fail");
         };
         assert!(err.is_not_found(), "got unclassifiable error: {err}");

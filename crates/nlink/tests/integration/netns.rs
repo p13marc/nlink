@@ -843,9 +843,8 @@ async fn workers_leave_the_namespace_before_they_return() -> nlink::Result<()> {
         nobody_left("run", i)?;
         drop(Connection::<Route>::new_in(ns.name())?);
         nobody_left("new_in(name)", i)?;
-        #[allow(deprecated)]
-        drop(Connection::<Route>::new_in_namespace_path(&path)?);
-        nobody_left("new_in_namespace_path", i)?;
+        drop(Connection::<Route>::new_in(std::path::Path::new(&path))?);
+        nobody_left("new_in(path)", i)?;
         namespace::get_sysctl_path(&path, "net.ipv4.ip_forward")?;
         nobody_left("get_sysctl_path", i)?;
     }

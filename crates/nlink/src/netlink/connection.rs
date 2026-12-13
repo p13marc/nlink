@@ -1,6 +1,6 @@
 //! High-level netlink connection with request/response handling.
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 use tracing::{instrument, warn};
 
@@ -461,95 +461,6 @@ where
         let ns = ns.into();
         tracing::Span::current().record("netns", tracing::field::display(&ns));
         ns.connection()
-    }
-
-    /// [`new_in_namespace`](Self::new_in_namespace), which takes `AsFd`
-    /// itself now (#532).
-    #[deprecated(since = "0.32.0", note = "use `Connection::new_in(fd.as_fd())` (#532)")]
-    pub fn new_in_namespace_fd(ns_fd: impl std::os::fd::AsFd) -> Result<Self> {
-        Self::new_in(ns_fd.as_fd())
-    }
-
-    /// Create a connection that operates in a specific network namespace.
-    ///
-    /// The namespace is specified by an open file descriptor to a namespace file
-    /// (e.g., `/proc/<pid>/ns/net` or `/var/run/netns/<name>`): a `File`, a
-    /// [`NamespaceFd`](super::namespace::NamespaceFd), a
-    /// [`Netns`](super::namespace::Netns), anything `AsFd`. It only has to
-    /// stay open for the call.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// use std::fs::File;
-    /// use nlink::netlink::{Connection, Route};
-    ///
-    /// let ns_file = File::open("/var/run/netns/myns")?;
-    /// let conn = Connection::<Route>::new_in_namespace(&ns_file)?;
-    ///
-    /// // All operations now occur in the "myns" namespace
-    /// let links = conn.get_links().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[deprecated(since = "0.32.0", note = "use `Connection::new_in(fd.as_fd())` (#532)")]
-    #[instrument(level = "info", skip_all, fields(protocol = std::any::type_name::<P>(), ns_fd))]
-    pub fn new_in_namespace(ns_fd: impl std::os::fd::AsFd) -> Result<Self> {
-        let ns_fd = ns_fd.as_fd();
-        tracing::Span::current().record("ns_fd", std::os::fd::AsRawFd::as_raw_fd(&ns_fd));
-        let socket = NetlinkSocket::new_in_namespace(P::PROTOCOL, ns_fd)?;
-        let dispatcher = Dispatcher::new();
-        socket.install_dispatcher(dispatcher.clone());
-        let socket = std::sync::Arc::new(socket);
-        Ok(Self {
-            socket,
-            dispatcher_mode: false,
-            state: P::default(),
-            timeout: Some(DEFAULT_OPERATION_TIMEOUT),
-            request_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            event_claim: Default::default(),
-            dumps: DumpState::default(),
-            dispatcher,
-        })
-    }
-
-    /// Create a connection that operates in a network namespace specified by path.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// use nlink::netlink::{Connection, Route};
-    ///
-    /// // For a named namespace (created via `ip netns add myns`)
-    /// let conn = Connection::<Route>::new_in(std::path::Path::new("/var/run/netns/myns"))?;
-    ///
-    /// // For a container's namespace
-    /// let conn = Connection::<Route>::new_in(std::path::Path::new("/proc/1234/ns/net"))?;
-    ///
-    /// // Query interfaces in that namespace
-    /// let links = conn.get_links().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[deprecated(since = "0.32.0", note = "use `Connection::new_in(path)` (#532)")]
-    #[instrument(level = "info", skip_all, fields(protocol = std::any::type_name::<P>(), ns_path = %ns_path.as_ref().display()))]
-    pub fn new_in_namespace_path<T: AsRef<Path>>(ns_path: T) -> Result<Self> {
-        let socket = NetlinkSocket::new_in_namespace_path(P::PROTOCOL, ns_path)?;
-        let dispatcher = Dispatcher::new();
-        socket.install_dispatcher(dispatcher.clone());
-        let socket = std::sync::Arc::new(socket);
-        Ok(Self {
-            socket,
-            dispatcher_mode: false,
-            state: P::default(),
-            timeout: Some(DEFAULT_OPERATION_TIMEOUT),
-            request_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            event_claim: Default::default(),
-            dumps: DumpState::default(),
-            dispatcher,
-        })
     }
 }
 
@@ -1990,35 +1901,6 @@ impl RtnetlinkGroup {
 
 #[nlink_macros::send_futures]
 impl Connection<Route> {
-    /// Create a connection for the specified namespace.
-    ///
-    /// This is a convenience method that creates a Route protocol connection
-    /// for any namespace specification.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// use nlink::netlink::{Connection, Route};
-    /// use nlink::netlink::namespace::NamespaceSpec;
-    ///
-    /// // For a named namespace
-    /// let conn = Connection::<Route>::for_namespace(NamespaceSpec::Named("myns"))?;
-    ///
-    /// // For a container by PID
-    /// let conn = Connection::<Route>::for_namespace(NamespaceSpec::Pid(1234))?;
-    ///
-    /// // For the default namespace
-    /// let conn = Connection::<Route>::for_namespace(NamespaceSpec::Default)?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[deprecated(since = "0.32.0", note = "use `Connection::new_in(spec)` (#532)")]
-    #[instrument(level = "info", skip_all, fields(protocol = "Route"))]
-    pub fn for_namespace(spec: super::namespace::NamespaceSpec<'_>) -> Result<Self> {
-        Self::new_in(spec)
-    }
-
     /// Subscribe to multicast groups for event notifications.
     ///
     /// # Example
