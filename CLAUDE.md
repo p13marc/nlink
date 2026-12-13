@@ -313,7 +313,7 @@ unsafe pointer casts in `types/`.
 | `output` | JSON/text output formatting helpers |
 | `namespace_watcher` | Inotify-based netns watching |
 | `lab` | `nlink::lab` namespace + integration-test harness |
-| `syscall_batch` | `recvmmsg`/`sendmmsg` batching wired into eager + streaming dump paths (0.16+; opt-in for one soak release) |
+| `syscall_batch` | `recvmmsg`/`sendmmsg` batching wired into eager + streaming dump paths (0.16+; opt-in for one soak release). Every slot holds a whole datagram, up to 1 MiB (#945): 32 MiB of address space per batched receive in flight, from a shared pool that keeps two idle |
 | `serde` | `Serialize` + validating `Deserialize` on the declarative config types (`NetworkConfig` round-trips through JSON/YAML; addresses/routes as CIDR strings, MACs as `aa:bb:..`, validated via `try_from`). Also gates `ConfigDiff`/`NftablesDiff`/result-type `Serialize`. Pulls `serde_json` for the `NetworkConfig::{from_json_str,to_json_string}` helpers. |
 | `schemars` | JSON Schema (draft 7) for `NetworkConfig` via `json_schema()` / `json_schema_value()` — wire into editor `json.schemas`/`yaml.schemas` or CI validation. Opt-in; implies `serde`; faithful to the human-facing JSON shape (CIDR strings, not parsed structs). 0.23+. |
 | `process` | `NetnsCommand::{spawn_tokio, output_async}`: a namespace process as a tokio child (`tokio/process`). In the integration lane's features. 0.32+, #521. |
