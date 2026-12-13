@@ -18,7 +18,7 @@ use super::expr::{
     Expr, HashKind, LookupExpr, NatFlags, ObjrefExpr, RuleExpr, SocketKey, exprs_for_family,
     guard_at, guard_implied,
 };
-use super::spec::{Field, Item, Match, MatchOp, Reject, RuleSpec, Stmt, Value};
+use super::spec::{Field, Item, JHASH_FIRST_WORD, Match, MatchOp, Reject, RuleSpec, Stmt, Value};
 use super::types::{
     ByteorderOp, CmpOp, CtDirection, CtKey, CtState, CtStatus, ExthdrOp, Family, FibFlags,
     FibResult, Generated, HeaderWrite, IcmpxCode, MetaKey, NatKind, NatRegs, NatStatement, NatType,
@@ -331,8 +331,12 @@ impl Lifter<'_> {
                 out.extend(keyed_statements(pf, &exprs[1..]));
             }
         }
-        for (fields, n) in concat_of(exprs) {
-            out.extend(concat_items(fields, &exprs[n..]));
+        // A set or map key is loaded from word 0, a hash's input from the
+        // register after the hash's own (#917).
+        for first in [0, JHASH_FIRST_WORD] {
+            for (fields, n) in concat_of(exprs, first) {
+                out.extend(concat_items(fields, &exprs[n..], first));
+            }
         }
         out.extend(statements_of(exprs, self.family));
         out
@@ -734,12 +738,12 @@ fn keyed_statements(field: PacketField, rest: &[Expr]) -> Vec<Item> {
     out
 }
 
-/// Packet fields loaded into consecutive words from `R0`, as a
+/// Packet fields loaded into consecutive words from word `first`, as a
 /// concatenation is: each choice of fields the loads could be (a TCP and a
 /// UDP port load alike; the guards tell them apart), and how many loads.
-fn concat_of(exprs: &[Expr]) -> Vec<(Vec<PacketField>, usize)> {
+fn concat_of(exprs: &[Expr], first: usize) -> Vec<(Vec<PacketField>, usize)> {
     let mut choices: Vec<Vec<PacketField>> = vec![Vec::new()];
-    let mut word = 0;
+    let mut word = first;
     // A data area holds 16 words, so 16 loads at most.
     for expr in exprs.iter().take(16) {
         // Past the last word the encoder asks for the last one.
@@ -774,13 +778,17 @@ fn concat_of(exprs: &[Expr]) -> Vec<(Vec<PacketField>, usize)> {
     choices.into_iter().map(|fields| (fields, n)).collect()
 }
 
-/// What a concatenation of `fields` feeds, after its loads: a set lookup, a
-/// verdict map, a hash.
-fn concat_items(fields: Vec<PacketField>, rest: &[Expr]) -> Vec<Item> {
+/// What a concatenation of `fields`, loaded from word `first`, feeds after
+/// its loads: a set lookup or a verdict map (from word 0), a hash (from
+/// [`JHASH_FIRST_WORD`]).
+fn concat_items(fields: Vec<PacketField>, rest: &[Expr], first: usize) -> Vec<Item> {
     let r0 = Register::R0;
+    let Some(start) = Register::word(first) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     match rest.first() {
-        Some(Expr::Lookup(lookup)) if lookup.sreg == r0 && lookup.dreg.is_none() => {
+        Some(Expr::Lookup(lookup)) if lookup.sreg == r0 && start == r0 && lookup.dreg.is_none() => {
             out.push(Item::Match(Match {
                 field: Field::Concat(fields),
                 op: if lookup.invert {
@@ -792,7 +800,7 @@ fn concat_items(fields: Vec<PacketField>, rest: &[Expr]) -> Vec<Item> {
             }))
         }
         Some(Expr::Lookup(lookup))
-            if lookup.sreg == r0 && lookup.dreg == Some(Register::Verdict) =>
+            if lookup.sreg == r0 && start == r0 && lookup.dreg == Some(Register::Verdict) =>
         {
             out.push(Item::Stmt(Stmt::Vmap {
                 key: Field::Concat(fields),
@@ -807,7 +815,7 @@ fn concat_items(fields: Vec<PacketField>, rest: &[Expr]) -> Vec<Item> {
             seed,
             offset,
             ..
-        }) if *dreg == r0 && *sreg == r0 => {
+        }) if *dreg == r0 && *sreg == start && first == JHASH_FIRST_WORD => {
             out.push(Item::Stmt(Stmt::Generate(Generated::Jhash {
                 fields,
                 modulus: *modulus,

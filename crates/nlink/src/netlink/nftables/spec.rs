@@ -1438,6 +1438,12 @@ impl Lowering {
     /// guards: each distinct guard once, all before the first load, since a
     /// guard compares in `R0` too.
     fn concat_load(&mut self, fields: &[PacketField]) {
+        self.concat_load_from(fields, 0);
+    }
+
+    /// [`concat_load`](Self::concat_load) into consecutive words from word
+    /// `first`.
+    fn concat_load_from(&mut self, fields: &[PacketField], first: usize) {
         let mut guarded = Vec::new();
         for field in fields {
             let guard = field.guard();
@@ -1448,7 +1454,7 @@ impl Lowering {
                 }
             }
         }
-        let mut word = 0;
+        let mut word = first;
         for field in fields {
             // Past the last word, ask for the last one: the kernel then
             // refuses the load as out of range rather than nlink building a
@@ -2015,13 +2021,14 @@ impl Lowering {
                 seed,
                 offset,
             } => {
-                // Each field in a 32-bit word of its own, from R0.
-                self.concat_load(fields);
+                // Each field in 32-bit words of its own, from the register
+                // after the hash's own, where nft puts them (#917).
+                self.concat_load_from(fields, JHASH_FIRST_WORD);
                 Expr::Hash {
                     dreg,
                     kind: HashKind::Jenkins,
-                    sreg: Some(Register::R0),
-                    len: 4 * u32::try_from(fields.len()).unwrap_or(u32::MAX),
+                    sreg: Register::word(JHASH_FIRST_WORD),
+                    len: jhash_len(fields),
                     modulus: *modulus,
                     seed: *seed,
                     offset: *offset,
@@ -2208,6 +2215,26 @@ fn check_family(field: &Field, addr: IpAddr, width: u8) -> std::result::Result<(
     match (addr, width) {
         (IpAddr::V4(_), 32) | (IpAddr::V6(_), 128) => Ok(()),
         _ => Err(format!("{field}: {addr} is not an address of its family")),
+    }
+}
+
+
+/// The word a `jhash`'s fields are loaded from: the first of `NFT_REG_2`,
+/// the register after `NFT_REG_1`, which the hash writes. nft loads them
+/// there, and lowering them where nft does is what lets a rule nft wrote
+/// lift to a typed [`Generated::Jhash`] (#917).
+pub(crate) const JHASH_FIRST_WORD: usize = 4;
+
+/// How many bytes a `jhash` over `fields` hashes (`NFTA_HASH_LEN`, which
+/// the kernel reads as bytes from the source register), as nft sends it
+/// (#917): a lone field's own length, and a concatenation's fields each
+/// padded to the 4-byte words [`concat_load`](Lowering::concat_load) puts
+/// them in. `jhash ip6 saddr` is 16, `jhash tcp dport` 2, `jhash ip6 saddr
+/// . tcp dport` 20.
+fn jhash_len(fields: &[PacketField]) -> u32 {
+    match fields {
+        [one] => one.len(),
+        _ => fields.iter().map(|f| f.len().next_multiple_of(4)).sum(),
     }
 }
 

@@ -363,6 +363,10 @@ fn cases() -> Vec<(&'static str, Rule)> {
             })
             .set_ct_from(CtKey::Mark),
         ),
+        // Both jhash lines were recorded again on purpose for #917: a jhash
+        // hashed 4 bytes per field (4 of an IPv6 source's 16) and loaded its
+        // fields from `NFT_REG_1`. It sends nft's length and loads them from
+        // `NFT_REG_2`, as nft does.
         (
             "jhash_mark",
             r().generate(Generated::Jhash {
