@@ -53,6 +53,71 @@ recorder.fixture().save("tests/fixtures/add-dummy.nlreplay")?;
 A Generic Netlink family records its family-id resolution too:
 `recorder.connection_async_in::<Wireguard>(ns.netns()).await?`.
 
+## Secrets
+
+**A fixture holds every byte your code sent and received, in clear hex.**
+A recorded WireGuard, XFRM, MACsec or ovpn session has its private keys in
+it, and a fixture is a file you commit. Give the recorder a `Mask` before
+you record such a session:
+
+```rust,no_run
+use nlink::lab::LabNamespace;
+use nlink::netlink::Xfrm;
+use nlink::netlink::xfrm::{IpsecProtocol, XfrmSaBuilder, XfrmSaKey};
+use nlink::replay::{Fixture, Mask, Recorder};
+
+# async fn record() -> nlink::Result<()> {
+let ns = LabNamespace::new("rec")?;
+let (src, dst) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+let key = [0x42u8; 32];
+
+let recorder = Recorder::new().mask(Mask::xfrm());
+let xfrm = recorder.connection_in::<Xfrm>(ns.netns())?;
+xfrm.add_sa(XfrmSaBuilder::new(src, dst, 0x100, IpsecProtocol::Esp).auth_hmac_sha256(&key))
+    .await?;
+let sa = xfrm.get_sa(XfrmSaKey::new(src, dst, 0x100, IpsecProtocol::Esp)).await?;
+# let _ = sa;
+
+let fixture = recorder.fixture();
+// A mask that matched nothing leaves every key in: check before saving.
+assert!(fixture.masked_bytes() > 0);
+fixture.save("tests/fixtures/sa.nlreplay")?;
+
+// The replay takes the same calls with any key.
+let xfrm = Fixture::load("tests/fixtures/sa.nlreplay")?.connection::<Xfrm>()?;
+xfrm.add_sa(XfrmSaBuilder::new(src, dst, 0x100, IpsecProtocol::Esp).auth_hmac_sha256(&[7; 32]))
+    .await?;
+# Ok(())
+# }
+```
+
+The mask zeroes the payload of each attribute it names, in what was sent,
+in what the kernel answered and in the copy of the request an
+acknowledgement carries, and the fixture notes where. A replay zeroes the
+same bytes of what your code sends before it compares, so the key in the
+test need not be the one that was recorded; everything else must still
+match. What the replay answers has zeros where the key was.
+
+`Mask::wireguard()`, `Mask::xfrm()`, `Mask::macsec()` and `Mask::ovpn()`
+name those families' key attributes. For anything else, say which attribute is a secret by its
+path, outermost nest first:
+
+```rust
+use nlink::replay::Mask;
+
+// What `Mask::macsec()` is: MACSEC_ATTR_SA_CONFIG (3) > MACSEC_SA_ATTR_KEY (4).
+let macsec = Mask::genl(|at| at.path == [3, 4]);
+// Not Generic Netlink: say where a message type's attributes start.
+// Here, a made-up rtnetlink attribute 99 on RTM_NEWLINK (16), after
+// the 16-byte ifinfomsg.
+let other = Mask::new(|message_type| (message_type == 16).then_some(16), |at| at.path == [99]);
+# let _ = (macsec, other);
+```
+
+A mask covers attributes. A secret in a fixed header, or in a message whose
+type the mask does not read, is still recorded: read a new fixture before
+you commit it.
+
 ## Replay
 
 ```rust,no_run
@@ -77,7 +142,7 @@ idle, and every answer comes from the file.
 ## How a replay matches
 
 - Each datagram your code sends must be the next one recorded, apart from
-  its sequence numbers and port id. The replayed answers carry the live
+  its sequence numbers and port id, and from the bytes a `Mask` zeroed. The replayed answers carry the live
   sequence numbers, including the copy of the request inside an
   acknowledgement. A different request is an error that says so.
 - Multicast datagrams come back as they were recorded, so event streams
@@ -98,6 +163,17 @@ mc …
 The format is one datagram per line: `tx` for a datagram sent, `rx` for one
 received, `mc` for multicast, then the datagram in hex. `#` starts a comment.
 The files diff well, and a recording can be trimmed by hand.
+
+A masked recording starts `nlink-replay v2` and follows a frame with an
+`ms` line, the spans zeroed in it as `<start>+<length>`:
+
+```text
+nlink-replay v2
+tx 4c010000100005…
+ms 244+104 352+88
+```
+
+A recording with nothing masked is still written as v1, and both are read.
 
 ## Gotchas
 

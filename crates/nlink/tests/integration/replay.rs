@@ -5,7 +5,9 @@
 use nlink::netlink::genl::netdev::Netdev;
 use nlink::netlink::link::DummyLink;
 use nlink::netlink::{Connection, Route};
-use nlink::replay::{Fixture, Recorder};
+use nlink::netlink::xfrm::{IpsecProtocol, XfrmMode, XfrmSaBuilder, XfrmSaKey};
+use nlink::netlink::Xfrm;
+use nlink::replay::{Fixture, Mask, Recorder};
 use tokio_stream::StreamExt;
 
 use crate::common::TestNamespace;
@@ -99,5 +101,74 @@ async fn a_genl_family_replays_with_its_resolution() -> nlink::Result<()> {
         got.push(dev?.ifindex);
     }
     assert_eq!(got, recorded);
+    Ok(())
+}
+
+/// #998: an XFRM session that installs a security association with its
+/// keys and reads it back, recorded through `Mask::xfrm()`. The fixture
+/// has neither key, in what was sent or in what the kernel answered; a
+/// replay matches the same calls made with other keys; and a call that
+/// differs outside the keys is still refused. Recorded without the mask,
+/// both keys are in the file: that is what the mask is for.
+#[tokio::test]
+async fn a_masked_recording_has_no_key_and_still_replays() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_module!("xfrm_user");
+
+    const AUTH: [u8; 32] = [0x42; 32];
+    const ENCR: [u8; 16] = [0x55; 16];
+    let (src, dst) = ("10.9.0.1".parse().unwrap(), "10.9.0.2".parse().unwrap());
+    let sa = |spi: u32, auth: &[u8; 32], encr: &[u8; 16]| {
+        XfrmSaBuilder::new(src, dst, spi, IpsecProtocol::Esp)
+            .mode(XfrmMode::Tunnel)
+            .reqid(7)
+            .auth_hmac_sha256(auth)
+            .encr_aes_cbc(encr)
+    };
+    let key = |spi: u32| XfrmSaKey::new(src, dst, spi, IpsecProtocol::Esp);
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    let ns = TestNamespace::new("replay-mask")?;
+    let record = |recorder: Recorder, spi: u32| {
+        let ns = &ns;
+        async move {
+            let live = recorder.connection_in::<Xfrm>(ns.netns())?;
+            live.add_sa(sa(spi, &AUTH, &ENCR)).await?;
+            let got = live.get_sa(key(spi)).await?.expect("the SA just added");
+            // Live, the kernel answers with the keys.
+            assert_eq!(got.auth_alg.as_ref().map(|a| a.key.as_slice()), Some(&AUTH[..]));
+            assert_eq!(got.enc_alg.as_ref().map(|a| a.key.as_slice()), Some(&ENCR[..]));
+            Ok::<_, nlink::Error>(recorder.fixture())
+        }
+    };
+
+    // Without a mask, the recording is the keys in clear.
+    let plain = record(Recorder::new(), 0x100).await?;
+    assert_eq!(plain.masked_bytes(), 0);
+    assert!(plain.to_text().contains(&hex(&AUTH)) && plain.to_text().contains(&hex(&ENCR)));
+
+    let fixture = record(Recorder::new().mask(Mask::xfrm()), 0x200).await?;
+    let text = fixture.to_text();
+    assert!(fixture.masked_bytes() >= 2 * (AUTH.len() + ENCR.len()), "{}", fixture.masked_bytes());
+    assert!(!text.contains(&hex(&AUTH[..8])), "the auth key is in the fixture");
+    assert!(!text.contains(&hex(&ENCR[..8])), "the encryption key is in the fixture");
+    let fixture = Fixture::parse(&text)?;
+
+    // The same calls with other keys: the replay takes them, and answers
+    // with the SA, its keys zeroed.
+    let replayed = fixture.connection::<Xfrm>()?;
+    replayed.add_sa(sa(0x200, &[0x99; 32], &[0x77; 16])).await?;
+    let got = replayed.get_sa(key(0x200)).await?.expect("the recorded SA");
+    assert_eq!(got.reqid, 7);
+    let auth = got.auth_alg.expect("an auth algorithm, its payload masked");
+    assert!(auth.key.iter().all(|b| *b == 0), "a masked key reads as zeros");
+
+    // With the recorded keys too.
+    let replayed = fixture.connection::<Xfrm>()?;
+    replayed.add_sa(sa(0x200, &AUTH, &ENCR)).await?;
+
+    // Another SPI is another request: the mask hides the keys only.
+    let replayed = fixture.connection::<Xfrm>()?;
+    assert!(replayed.add_sa(sa(0x201, &AUTH, &ENCR)).await.is_err());
     Ok(())
 }
