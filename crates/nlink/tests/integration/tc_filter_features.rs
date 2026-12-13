@@ -728,3 +728,88 @@ async fn bpf_and_simple_take_a_bare_verdict_as_tc_does() -> nlink::Result<()> {
     }
     Ok(())
 }
+
+/// #1007: tc's masked-port lines install, through flower's `parse_params`,
+/// the filter tc installs: `tc -d filter show` lists both alike. nlink
+/// wrote a port exact, with no mask, and read no `port/mask`.
+#[tokio::test]
+async fn flower_masked_ports_install_as_tcs() -> nlink::Result<()> {
+    use nlink::netlink::filter::FlowerFilter;
+    require_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_flower", "act_gact");
+    let (ns, conn) = clsact_dummy("ff-portmask")?;
+    for line in [
+        "ip_proto tcp dst_port 80/0xfff0 action drop",
+        "ip_proto udp src_port 1024/0xfc00 dst_port 53 action pass",
+        "ip_proto sctp dst_port 0x50/0xfff0 action drop",
+        "ip_proto tcp src_port 81/65520 action drop",
+    ] {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let mut args = vec!["filter", "add", "dev", "d1", "ingress", "prio", "1", "protocol", "ip", "flower"];
+        args.extend(&words);
+        ns.exec("tc", &args)?;
+        let flower = FlowerFilter::parse_params(&words)?;
+        conn.add_filter_full("d1", TcHandle::CLSACT_INGRESS, None, EthProto::IP, FilterPriority::new(2), flower).await?;
+        let theirs = filter_text(&ns, "d1", 1);
+        assert!(theirs.contains('/'), "{line}: tc lists a mask: {theirs}");
+        assert_eq!(theirs, filter_text(&ns, "d1", 2), "{line}: tc's, then nlink's");
+        ns.exec("tc", &["filter", "del", "dev", "d1", "ingress"])?;
+    }
+    Ok(())
+}
+
+/// #1007: a declared masked port, and a tunnel's source port, converge,
+/// and so does each change to them: a mask that changes, goes or comes,
+/// and a port that does. The kernel dumps an exact port with an all-ones
+/// mask, so a declaration that dropped a mask compared equal to the live
+/// filter that kept it, until nlink sent the mask too.
+#[tokio::test]
+async fn a_declared_flowers_masked_port_and_tunnel_source_port_converge() -> nlink::Result<()> {
+    use nlink::netlink::config::NetworkConfig;
+    use nlink::netlink::filter::FlowerFilter;
+
+    use crate::common::converge::{assert_converges, case};
+    require_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_flower", "act_gact");
+    fn tree(flower: FlowerFilter) -> NetworkConfig {
+        NetworkConfig::new()
+            .link("d0", |l| l.dummy().up())
+            .qdisc("d0", |q| q.clsact())
+            .tc("d0", move |t| {
+                t.filter(
+                    TcHandle::CLSACT_INGRESS,
+                    FilterPriority::new(1),
+                    EthProto::IP,
+                    flower.clone().actions(ActionList::new().with(GactAction::drop())),
+                )
+            })
+    }
+    let tcp = || FlowerFilter::new().ipv4().ip_proto_tcp();
+    let shows = |want: &'static str| {
+        move |ns: &TestNamespace| -> Result<(), String> {
+            let out = ns.exec("tc", &["-d", "filter", "show", "dev", "d0", "ingress"]).map_err(|e| e.to_string())?;
+            if out.contains(want) { Ok(()) } else { Err(format!("tc does not list `{want}`: {out}")) }
+        }
+    };
+    let enc = |port| FlowerFilter::new().ipv4().enc_src_port(port);
+    assert_converges(
+        "ff-portconv",
+        vec![
+            case("a masked dst port", vec![tree(tcp().dst_port_masked(80, 0xfff0))]).check(shows("dst_port 80/0xfff0")),
+            case("a masked src port", vec![tree(tcp().src_port_masked(1024, 0xfc00))]).check(shows("src_port 1024/0xfc00")),
+            case(
+                "its mask changes",
+                vec![tree(tcp().dst_port_masked(80, 0xfff0)), tree(tcp().dst_port_masked(80, 0xff00))],
+            )
+            .check(shows("dst_port 80/0xff00")),
+            case("its mask goes", vec![tree(tcp().dst_port_masked(80, 0xfff0)), tree(tcp().dst_port(80))])
+                .check(shows("dst_port 80\n")),
+            case("a mask comes", vec![tree(tcp().dst_port(80)), tree(tcp().dst_port_masked(80, 0xfff0))])
+                .check(shows("dst_port 80/0xfff0")),
+            case("a tunnel source port", vec![tree(enc(4000))]),
+            case("it changes", vec![tree(enc(4000)), tree(enc(4001))]),
+            case("it goes", vec![tree(enc(4000)), tree(FlowerFilter::new().ipv4())]),
+        ],
+    )
+    .await
+}

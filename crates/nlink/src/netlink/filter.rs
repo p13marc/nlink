@@ -1487,6 +1487,11 @@ pub struct FlowerFilter {
     src_port: Option<u16>,
     /// Destination port.
     dst_port: Option<u16>,
+    /// The bits of `src_port` that must match; `None` is all of them
+    /// (#1007).
+    src_port_mask: Option<u16>,
+    /// The bits of `dst_port` that must match; `None` is all of them.
+    dst_port_mask: Option<u16>,
     /// Source port range, inclusive (min, max).
     src_port_range: Option<(u16, u16)>,
     /// Destination port range, inclusive (min, max).
@@ -1543,6 +1548,7 @@ pub struct FlowerFilter {
     enc_key_id: Option<u32>,
     enc_src_ip: Option<(IpAddr, u8)>,
     enc_dst_ip: Option<(IpAddr, u8)>,
+    enc_src_port: Option<u16>,
     enc_dst_port: Option<u16>,
     enc_tos: Option<(u8, u8)>,
     enc_ttl: Option<(u8, u8)>,
@@ -1701,6 +1707,7 @@ impl FlowerFilter {
     /// would make of it.
     pub fn src_port(mut self, port: u16) -> Self {
         self.src_port = Some(port);
+        self.src_port_mask = None;
         self.src_port_range = None;
         self
     }
@@ -1710,6 +1717,7 @@ impl FlowerFilter {
     /// [`src_port`](Self::src_port) apply.
     pub fn dst_port(mut self, port: u16) -> Self {
         self.dst_port = Some(port);
+        self.dst_port_mask = None;
         self.dst_port_range = None;
         self
     }
@@ -1728,6 +1736,7 @@ impl FlowerFilter {
     pub fn src_port_range(mut self, min: u16, max: u16) -> Self {
         self.src_port_range = Some((min, max));
         self.src_port = None;
+        self.src_port_mask = None;
         self
     }
 
@@ -1758,6 +1767,47 @@ impl FlowerFilter {
     pub fn dst_port_range(mut self, min: u16, max: u16) -> Self {
         self.dst_port_range = Some((min, max));
         self.dst_port = None;
+        self.dst_port_mask = None;
+        self
+    }
+
+    /// Match the bits of the source port that `mask` sets (#1007): tc's
+    /// `src_port 1024/0xfc00`, ports 1024 to 2047. Replaces a
+    /// [`src_port`](Self::src_port) or a range, under the same rules. A
+    /// mask of `0xffff` is [`src_port`](Self::src_port); one of 0 matches
+    /// every port, and the kernel keeps no port for it, so none is sent.
+    pub fn src_port_masked(mut self, port: u16, mask: u16) -> Self {
+        self = self.src_port(port);
+        self.src_port_mask = (mask != 0xffff).then_some(mask);
+        self
+    }
+
+    /// Match the bits of the destination port that `mask` sets (#1007):
+    /// tc's `dst_port 80/0xfff0`, ports 80 to 95. As
+    /// [`src_port_masked`](Self::src_port_masked).
+    ///
+    /// ```no_run
+    /// # use nlink::{EthProto, FilterPriority};
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let conn = nlink::Connection::<nlink::Route>::new()?;
+    /// use nlink::netlink::filter::FlowerFilter;
+    /// use nlink::TcHandle;
+    ///
+    /// // TCP to ports 8000-8015 into class 1:2.
+    /// let filter = FlowerFilter::new()
+    ///     .classid(TcHandle::new(1, 2))
+    ///     .ipv4()
+    ///     .ip_proto_tcp()
+    ///     .dst_port_masked(8000, 0xfff0)
+    ///     .build();
+    /// conn.add_filter_full("eth0", TcHandle::major_only(1), None, EthProto::IP, FilterPriority::new(1), filter)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn dst_port_masked(mut self, port: u16, mask: u16) -> Self {
+        self = self.dst_port(port);
+        self.dst_port_mask = (mask != 0xffff).then_some(mask);
         self
     }
 
@@ -1976,6 +2026,15 @@ impl FlowerFilter {
         self
     }
 
+    /// Match a tunnel's outer UDP source port (#1007):
+    /// `TCA_FLOWER_KEY_ENC_UDP_SRC_PORT`. iproute2 has no word for it (6.15
+    /// refuses `enc_src_port`); `parse_params` reads one, so that
+    /// [`to_params`](Self::to_params) can write it.
+    pub fn enc_src_port(mut self, port: u16) -> Self {
+        self.enc_src_port = Some(port);
+        self
+    }
+
     /// Match a tunnel's outer TOS under a mask.
     pub fn enc_tos(mut self, tos: u8, mask: u8) -> Self {
         self.enc_tos = Some((tos, mask));
@@ -2092,9 +2151,10 @@ impl FlowerFilter {
     /// - `src_ip <addr[/prefix]>` / `dst_ip <addr[/prefix]>` — IPv4 or
     ///   IPv6 (auto-detected via `:` presence). Bare address means
     ///   `/32` (v4) or `/128` (v6). Sets `eth_type` if not already set.
-    /// - `src_port <port|min-max>` / `dst_port <port|min-max>` — a range
+    /// - `src_port <port|min-max|port/mask>` / `dst_port …` — a range
     ///   (`8000-8100`, inclusive, `min` below `max`) is a port-range key,
-    ///   as in tc(8). Either needs `ip_proto` `tcp`, `udp` or `sctp`, in any
+    ///   as in tc(8); `80/0xfff0` matches the bits the mask sets (#1007),
+    ///   both numbers read as C reads them, as tc does. Either needs `ip_proto` `tcp`, `udp` or `sctp`, in any
     ///   order; installing one without is an error
     /// - `src_mac <mac>` / `dst_mac <mac>` — `xx:xx:xx:xx:xx:xx`
     /// - `eth_type <name|hex>` — `ip` / `ipv4` / `ipv6` / `arp` / `vlan`
@@ -2170,6 +2230,7 @@ impl FlowerFilter {
                 "src_port" => {
                     f = match parse_flower_port(key, need_value()?)? {
                         FlowerPort::One(port) => f.src_port(port),
+                        FlowerPort::Masked(port, mask) => f.src_port_masked(port, mask),
                         FlowerPort::Range(min, max) => f.src_port_range(min, max),
                     };
                     i += 2;
@@ -2177,6 +2238,7 @@ impl FlowerFilter {
                 "dst_port" => {
                     f = match parse_flower_port(key, need_value()?)? {
                         FlowerPort::One(port) => f.dst_port(port),
+                        FlowerPort::Masked(port, mask) => f.dst_port_masked(port, mask),
                         FlowerPort::Range(min, max) => f.dst_port_range(min, max),
                     };
                     i += 2;
@@ -2400,12 +2462,12 @@ impl FlowerFilter {
                     f = if key == "enc_src_ip" { f.enc_src_ip(addr, plen) } else { f.enc_dst_ip(addr, plen) };
                     i += 2;
                 }
-                "enc_dst_port" => {
+                "enc_dst_port" | "enc_src_port" => {
                     let s = need_value()?;
                     let port = s.parse::<u16>().map_err(|_| {
-                        Error::invalid_message(format!("flower: invalid enc_dst_port `{s}`"))
+                        Error::invalid_message(format!("flower: invalid {key} `{s}`"))
                     })?;
-                    f = f.enc_dst_port(port);
+                    f = if key == "enc_dst_port" { f.enc_dst_port(port) } else { f.enc_src_port(port) };
                     i += 2;
                 }
                 "enc_tos" | "enc_ttl" => {
@@ -2460,12 +2522,15 @@ impl FlowerFilter {
                 put(key, format!("{a}/{l}"));
             }
         }
-        for (key, one, range) in [
-            ("src_port", self.src_port, self.src_port_range),
-            ("dst_port", self.dst_port, self.dst_port_range),
+        for (key, one, mask, range) in [
+            ("src_port", self.src_port, self.src_port_mask, self.src_port_range),
+            ("dst_port", self.dst_port, self.dst_port_mask, self.dst_port_range),
         ] {
-            if let Some(p) = one {
-                put(key, p.to_string());
+            match (one, mask) {
+                // A mask of 0 is no port, as on the wire.
+                (Some(_), Some(0)) | (None, _) => {}
+                (Some(p), Some(m)) => put(key, format!("{p}/0x{m:x}")),
+                (Some(p), None) => put(key, p.to_string()),
             }
             if let Some((lo, hi)) = range {
                 put(key, format!("{lo}-{hi}"));
@@ -2602,6 +2667,9 @@ impl FlowerFilter {
         if let Some(p) = self.enc_dst_port {
             put("enc_dst_port", p.to_string());
         }
+        if let Some(p) = self.enc_src_port {
+            put("enc_src_port", p.to_string());
+        }
         if let Some((v, m)) = self.enc_tos {
             put("enc_tos", format!("{v}/0x{m:x}"));
         }
@@ -2628,6 +2696,8 @@ impl FlowerFilter {
 /// A flower `src_port` / `dst_port` value: a port, or tc(8)'s `min-max`.
 enum FlowerPort {
     One(u16),
+    /// `port/mask` (#1007).
+    Masked(u16, u16),
     Range(u16, u16),
 }
 
@@ -2640,6 +2710,25 @@ fn parse_flower_port(key: &str, s: &str) -> crate::Result<FlowerPort> {
             ))
         })
     };
+    // tc reads a masked port's two numbers with `get_u16(.., 0)`, as C
+    // reads them (`0x50/0xfff0` is port 80), and a bare port as decimal.
+    if let Some((value, mask)) = s.split_once('/') {
+        let c_u16 = |t: &str| {
+            let n = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u16::from_str_radix(hex, 16)
+            } else if t.len() > 1 && t.starts_with('0') {
+                u16::from_str_radix(&t[1..], 8)
+            } else {
+                t.parse::<u16>()
+            };
+            n.map_err(|_| {
+                Error::invalid_message(format!(
+                    "flower: invalid {key} `{s}` (expected port/mask, each 0-65535)"
+                ))
+            })
+        };
+        return Ok(FlowerPort::Masked(c_u16(value)?, c_u16(mask)?));
+    }
     let Some((min, max)) = s.split_once('-') else {
         return Ok(FlowerPort::One(port(s)?));
     };
@@ -3266,30 +3355,40 @@ impl FilterConfig for FlowerFilter {
             builder.append_attr(flower::TCA_FLOWER_KEY_IPV6_DST_MASK, &mask.octets());
         }
 
-        // Exact ports: the protocol's own keys, network order. No mask —
-        // `fl_set_key_val` fills an absent one with all-ones. The checks
-        // above leave no port on any other protocol.
+        // Ports: the protocol's own keys, network order, each with its
+        // mask (#1007). An exact port's is all-ones, which is what
+        // `fl_set_key_val` fills an absent one with and what a dump
+        // reports, so a declaration compares the mask either way: one
+        // that drops a mask sees the live filter's. A mask of 0 is no
+        // port, as the kernel keeps it. The checks above leave no port on
+        // any other protocol.
         let port_keys = match self.ip_proto {
-            Some(flower::IPPROTO_TCP) => Some((
-                flower::TCA_FLOWER_KEY_TCP_SRC,
-                flower::TCA_FLOWER_KEY_TCP_DST,
-            )),
-            Some(flower::IPPROTO_UDP) => Some((
-                flower::TCA_FLOWER_KEY_UDP_SRC,
-                flower::TCA_FLOWER_KEY_UDP_DST,
-            )),
-            Some(flower::IPPROTO_SCTP) => Some((
-                flower::TCA_FLOWER_KEY_SCTP_SRC,
-                flower::TCA_FLOWER_KEY_SCTP_DST,
-            )),
+            Some(flower::IPPROTO_TCP) => Some([
+                (flower::TCA_FLOWER_KEY_TCP_SRC, flower::TCA_FLOWER_KEY_TCP_SRC_MASK),
+                (flower::TCA_FLOWER_KEY_TCP_DST, flower::TCA_FLOWER_KEY_TCP_DST_MASK),
+            ]),
+            Some(flower::IPPROTO_UDP) => Some([
+                (flower::TCA_FLOWER_KEY_UDP_SRC, flower::TCA_FLOWER_KEY_UDP_SRC_MASK),
+                (flower::TCA_FLOWER_KEY_UDP_DST, flower::TCA_FLOWER_KEY_UDP_DST_MASK),
+            ]),
+            Some(flower::IPPROTO_SCTP) => Some([
+                (flower::TCA_FLOWER_KEY_SCTP_SRC, flower::TCA_FLOWER_KEY_SCTP_SRC_MASK),
+                (flower::TCA_FLOWER_KEY_SCTP_DST, flower::TCA_FLOWER_KEY_SCTP_DST_MASK),
+            ]),
             _ => None,
         };
-        if let Some((src_key, dst_key)) = port_keys {
-            if let Some(port) = self.src_port {
-                builder.append_attr(src_key, &port.to_be_bytes());
-            }
-            if let Some(port) = self.dst_port {
-                builder.append_attr(dst_key, &port.to_be_bytes());
+        if let Some([src_keys, dst_keys]) = port_keys {
+            for ((key, mask_key), port, mask) in [
+                (src_keys, self.src_port, self.src_port_mask),
+                (dst_keys, self.dst_port, self.dst_port_mask),
+            ] {
+                let mask = mask.unwrap_or(0xffff);
+                if let Some(port) = port
+                    && mask != 0
+                {
+                    builder.append_attr(key, &port.to_be_bytes());
+                    builder.append_attr(mask_key, &mask.to_be_bytes());
+                }
             }
         }
 
@@ -3452,8 +3551,23 @@ impl FilterConfig for FlowerFilter {
                 None => {}
             }
         }
-        if let Some(port) = self.enc_dst_port {
-            builder.append_attr(flower::TCA_FLOWER_KEY_ENC_UDP_DST_PORT, &port.to_be_bytes());
+        // A tunnel's ports with their all-ones masks, which a dump reports.
+        for (port, key, mask_key) in [
+            (
+                self.enc_src_port,
+                flower::TCA_FLOWER_KEY_ENC_UDP_SRC_PORT,
+                flower::TCA_FLOWER_KEY_ENC_UDP_SRC_PORT_MASK,
+            ),
+            (
+                self.enc_dst_port,
+                flower::TCA_FLOWER_KEY_ENC_UDP_DST_PORT,
+                flower::TCA_FLOWER_KEY_ENC_UDP_DST_PORT_MASK,
+            ),
+        ] {
+            if let Some(port) = port {
+                builder.append_attr(key, &port.to_be_bytes());
+                builder.append_attr(mask_key, &0xffffu16.to_be_bytes());
+            }
         }
         if let Some((v, m)) = self.enc_tos {
             builder.append_attr(flower::TCA_FLOWER_KEY_ENC_IP_TOS, &[v]);
@@ -9422,6 +9536,42 @@ fn flower_option_attrs(f: &FlowerFilter) -> crate::Result<Vec<(u16, Vec<u8>)>> {
     Ok(crate::netlink::attr::AttrIter::new(&blob)
         .map(|(t, p)| (t, p.to_vec()))
         .collect())
+}
+
+/// #1007: a masked port is read as tc reads it, written back as tc's
+/// line, and sent with its mask; an exact port with an all-ones mask, as a
+/// dump reports it; a mask of 0 as nothing. And a tunnel's source port.
+#[test]
+fn flower_masked_ports_and_the_tunnel_source_port() {
+    let words = ["eth_type", "ipv4", "ip_proto", "tcp", "dst_port", "0x50/0xfff0", "src_port", "1024/64512", "enc_src_port", "4000"];
+    let f = FlowerFilter::parse_params(&words).unwrap();
+    assert_eq!(
+        f.to_params().unwrap(),
+        ["eth_type", "ip", "ip_proto", "tcp", "src_port", "1024/0xfc00", "dst_port", "80/0xfff0", "enc_src_port", "4000"]
+    );
+    let attrs = flower_option_attrs(&f).expect("accepted");
+    let at = |id| attrs.iter().find(|(t, _)| *t == id).map(|(_, v)| v.clone());
+    let be = |n: u16| Some(n.to_be_bytes().to_vec());
+    assert_eq!(at(flower::TCA_FLOWER_KEY_TCP_DST), be(80));
+    assert_eq!(at(flower::TCA_FLOWER_KEY_TCP_DST_MASK), be(0xfff0));
+    assert_eq!(at(flower::TCA_FLOWER_KEY_TCP_SRC_MASK), be(0xfc00));
+    assert_eq!(at(flower::TCA_FLOWER_KEY_ENC_UDP_SRC_PORT), be(4000));
+    assert_eq!(at(flower::TCA_FLOWER_KEY_ENC_UDP_SRC_PORT_MASK), be(0xffff));
+
+    let exact = flower_option_attrs(&FlowerFilter::new().ipv4().ip_proto_udp().dst_port(53)).expect("accepted");
+    assert!(exact.contains(&(flower::TCA_FLOWER_KEY_UDP_DST_MASK, 0xffffu16.to_be_bytes().to_vec())));
+    // 0xffff is exact, and 0 is no port at all.
+    let ffff = FlowerFilter::parse_params(&["ip_proto", "udp", "dst_port", "53/0xffff"]).unwrap();
+    assert_eq!(ffff.to_params().unwrap(), ["ip_proto", "udp", "dst_port", "53"]);
+    let none = FlowerFilter::new().ipv4().ip_proto_udp().dst_port_masked(53, 0);
+    assert!(!flower_option_attrs(&none).expect("accepted").iter().any(|(t, _)| *t == flower::TCA_FLOWER_KEY_UDP_DST));
+    // A range and a mask replace each other.
+    let f = FlowerFilter::new().ipv4().ip_proto_tcp().dst_port_range(1, 9).dst_port_masked(80, 0xfff0);
+    assert_eq!(f.to_params().unwrap(), ["eth_type", "ip", "ip_proto", "tcp", "dst_port", "80/0xfff0"]);
+    for bad in ["80/0x1ffff", "80/", "x/0xff", "0x50"] {
+        let err = FlowerFilter::parse_params(&["ip_proto", "tcp", "dst_port", bad]).unwrap_err().to_string();
+        assert!(err.contains("flower: invalid dst_port"), "{bad}: {err}");
+    }
 }
 
 /// `fl_set_key` reads an exact port from the key of the filter's own

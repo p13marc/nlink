@@ -1059,6 +1059,7 @@ fn value_keys(kind: &str) -> Vec<u16> {
                 flower::TCA_FLOWER_KEY_ENC_IPV4_DST,
                 flower::TCA_FLOWER_KEY_ENC_IPV6_SRC,
                 flower::TCA_FLOWER_KEY_ENC_IPV6_DST,
+                flower::TCA_FLOWER_KEY_ENC_UDP_SRC_PORT,
                 flower::TCA_FLOWER_KEY_ENC_UDP_DST_PORT,
                 flower::TCA_FLOWER_KEY_ENC_IP_TOS,
                 flower::TCA_FLOWER_KEY_ENC_IP_TTL,
