@@ -813,3 +813,55 @@ async fn a_declared_flowers_masked_port_and_tunnel_source_port_converge() -> nli
     )
     .await
 }
+
+/// #1019's fw leftover: an fw filter with no mark and no options, tc's
+/// `fw` with nothing after it, installs, and classifies as tc's does: a
+/// packet whose mark is one of the qdisc's class ids goes to that class.
+/// The kernel takes an fw with neither options nor a handle as the old
+/// classifier (`fw_change`: "Succeed if it is old method") and refuses one
+/// with an empty `TCA_OPTIONS`, which nlink sent. (The kernel's own dump of
+/// such a filter fails, `tc filter show` included, so traffic tells.)
+#[tokio::test]
+async fn an_fw_filter_with_no_mark_classifies_by_the_mark_as_tcs() -> nlink::Result<()> {
+    use nlink::netlink::filter::FwFilter;
+
+    use crate::common::{counters::class_stats, traffic::send_udp};
+    require_root!();
+    nlink::require_modules!("dummy", "sch_htb", "cls_fw", "nf_tables");
+    let ns = TestNamespace::new("ff-fwbare")?;
+    let conn = ns.connection()?;
+    for args in [
+        "link add d1 type dummy",
+        "link set d1 up",
+        "addr add 10.77.0.1/24 dev d1",
+    ] {
+        ns.exec("ip", &args.split_whitespace().collect::<Vec<_>>())?;
+    }
+    // Every packet out carries the mark 1:10, the class's id.
+    ns.exec(
+        "nft",
+        &["add table ip m; add chain ip m out { type filter hook output priority 0; }; add rule ip m out meta mark set 0x10010"],
+    )?;
+    let d1 = conn.get_link_by_name("d1").await?.expect("d1").ifindex();
+    let mut counted = Vec::new();
+    for by_tc in [true, false] {
+        ns.exec("tc", &["qdisc", "replace", "dev", "d1", "root", "handle", "1:", "htb"])?;
+        ns.exec("tc", &["class", "add", "dev", "d1", "parent", "1:", "classid", "1:10", "htb", "rate", "100mbit"])?;
+        if by_tc {
+            ns.exec("tc", &["filter", "add", "dev", "d1", "parent", "1:", "protocol", "ip", "prio", "1", "fw"])?;
+        } else {
+            conn.add_filter_full(d1, TcHandle::major_only(1), None, EthProto::IP, FilterPriority::new(1), FwFilter::new()).await?;
+            // tc's own line, through parse_params, is the same filter.
+            ns.exec("tc", &["qdisc", "del", "dev", "d1", "root"])?;
+            ns.exec("tc", &["qdisc", "add", "dev", "d1", "root", "handle", "1:", "htb"])?;
+            ns.exec("tc", &["class", "add", "dev", "d1", "parent", "1:", "classid", "1:10", "htb", "rate", "100mbit"])?;
+            let parsed = FwFilter::parse_params(&[])?;
+            conn.add_filter_full(d1, TcHandle::major_only(1), None, EthProto::IP, FilterPriority::new(1), parsed).await?;
+        }
+        assert_eq!(send_udp(&ns, &["10.77.0.2:9"], 7), 7);
+        counted.push(class_stats(&conn, d1, TcHandle::new(1, 0x10)).await?.map(|(packets, _)| packets));
+        ns.exec("tc", &["qdisc", "del", "dev", "d1", "root"])?;
+    }
+    assert_eq!(counted, [Some(7), Some(7)], "class 1:10's packets: tc's fw, then nlink's");
+    Ok(())
+}

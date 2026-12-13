@@ -6671,6 +6671,27 @@ fn filter_info(config: &impl FilterConfig) -> (EthProto, FilterPriority) {
     )
 }
 
+/// A filter's options, as `TCA_OPTIONS`. An fw with nothing in them is sent
+/// without the attribute, as tc sends `fw` with no words: the kernel takes
+/// an fw with neither options nor a handle as the old classifier, which
+/// classifies a packet by its mark alone, and refuses one with an empty
+/// `TCA_OPTIONS` (`fw_change`). nlink sent the empty nest, so no such
+/// filter could be installed (#1019).
+fn write_filter_options<C: FilterConfig + ?Sized>(builder: &mut MessageBuilder, config: &C) -> Result<()> {
+    if config.kind() == "fw" {
+        let mut scratch = MessageBuilder::new(0, 0);
+        let start = scratch.len();
+        config.write_options(&mut scratch)?;
+        if scratch.len() == start {
+            return Ok(());
+        }
+    }
+    let options = builder.nest_start(TcaAttr::Options as u16);
+    config.write_options(builder)?;
+    builder.nest_end(options);
+    Ok(())
+}
+
 /// Refuse a request that would name more than one filter (#1005): handle
 /// 0 is every filter at the priority, and priority 0 a flush of the chain.
 fn names_one_filter(method: &str, priority: FilterPriority, handle: TcHandle) -> Result<()> {
@@ -6824,9 +6845,7 @@ impl Connection<Route> {
         }
         write_estimator(&mut builder, &config);
 
-        let options_token = builder.nest_start(TcaAttr::Options as u16);
-        config.write_options(&mut builder)?;
-        builder.nest_end(options_token);
+        write_filter_options(&mut builder, &config)?;
 
         self.send_ack(builder)
             .await
@@ -7033,9 +7052,7 @@ impl Connection<Route> {
         }
         write_estimator(&mut builder, &config);
 
-        let options_token = builder.nest_start(TcaAttr::Options as u16);
-        config.write_options(&mut builder)?;
-        builder.nest_end(options_token);
+        write_filter_options(&mut builder, &config)?;
 
         self.send_ack(builder)
             .await
@@ -7156,9 +7173,7 @@ impl Connection<Route> {
         }
         write_estimator(&mut builder, &config);
 
-        let options_token = builder.nest_start(TcaAttr::Options as u16);
-        config.write_options(&mut builder)?;
-        builder.nest_end(options_token);
+        write_filter_options(&mut builder, &config)?;
 
         self.send_ack(builder)
             .await
