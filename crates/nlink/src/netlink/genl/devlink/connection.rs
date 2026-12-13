@@ -752,6 +752,11 @@ impl Connection<Devlink> {
     /// It asks for the one group (`DEVLINK_ATTR_TRAP_GROUP_NAME`) rather
     /// than filter a dump: a kernel before per-instance dump filtering
     /// (about 6.4) dumps every device, and a missing device read as `None`.
+    ///
+    /// A kernel without the command at all answers `EOPNOTSUPP` too, the
+    /// same answer as a device that registered no groups, so it also reads
+    /// as `None`. [`get_trap_groups`](Self::get_trap_groups) returns that
+    /// error, if the difference matters.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_trap_group"))]
     pub async fn get_trap_group(
         &self,
@@ -779,7 +784,9 @@ impl Connection<Devlink> {
     /// A device's trap policer by id; `None` if the device has none of
     /// that id, or no trap policers at all. A device the kernel does not
     /// know is an error ([`Error::is_no_device`](crate::Error::is_no_device)),
-    /// on every kernel: see [`get_trap_group`](Self::get_trap_group).
+    /// on every kernel; a kernel without the command reads as `None`. See
+    /// [`get_trap_group`](Self::get_trap_group), and
+    /// [`get_trap_policers`](Self::get_trap_policers) to tell them apart.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_trap_policer"))]
     pub async fn get_trap_policer(
         &self,
@@ -835,6 +842,9 @@ impl Connection<Devlink> {
 /// for a name or id the device did not register, and `EOPNOTSUPP` when it
 /// registered none of the kind (`devlink_nl_trap_group_get_doit`): both
 /// are "no such object" here, as they were when this filtered a dump.
+/// Generic netlink answers `EOPNOTSUPP` for a command the kernel lacks as
+/// well, and nothing in the answer tells the two apart; the getters' docs
+/// point at the dump, which returns that error.
 /// `ENODEV`, a device the kernel does not know, stays an error, and is
 /// matched first because [`Error::is_not_found`] counts it too.
 fn trap_object<T>(
