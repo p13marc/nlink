@@ -625,7 +625,6 @@ impl<P: EventSource> Connection<P> {
     /// from a file descriptor or a `/proc/<pid>/ns/net` path is not
     /// watched.
     ///
-    ///
     /// # Example
     ///
     /// ```no_run
