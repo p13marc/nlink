@@ -566,7 +566,10 @@ async fn an_ethtool_request_by_index_sends_the_index() -> nlink::Result<()> {
 /// #1012: trap groups and policers, listed and looked up, in a namespace
 /// with no devlink device (no host or CI kernel here has netdevsim). A
 /// dump is empty; a lookup on a device the kernel does not know is the
-/// kernel's error for it, not an empty answer.
+/// kernel's error for it, not an empty answer. The lookup is the
+/// single-object request (review of #1057), whose attribute policy the
+/// kernel applies before it looks for the device: `ENODEV` also says the
+/// group name and policer id went out as attributes the kernel accepts.
 #[tokio::test]
 async fn devlink_trap_groups_and_policers_read_where_there_is_no_device() -> nlink::Result<()> {
     nlink::require_root!();

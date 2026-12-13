@@ -550,14 +550,13 @@ impl Connection<Devlink> {
 
     /// Send a GENL GET request for a specific device.
     async fn devlink_get(&self, cmd: u8, bus: &str, device: &str) -> Result<Vec<u8>> {
-        let family_id = self.state().family_id;
+        self.devlink_get_with(self.devlink_cmd_builder(cmd, bus, device))
+            .await
+    }
 
-        let mut builder = MessageBuilder::new(family_id, NLM_F_REQUEST | NLM_F_ACK);
-        let genl_hdr = GenlMsgHdr::new(cmd, DEVLINK_GENL_VERSION);
-        builder.append(&genl_hdr);
-        builder.append_attr_str(DEVLINK_ATTR_BUS_NAME, bus);
-        builder.append_attr_str(DEVLINK_ATTR_DEV_NAME, device);
-
+    /// Send a GET request from [`devlink_cmd_builder`](Self::devlink_cmd_builder),
+    /// with whatever attributes name the object, and return its one answer.
+    async fn devlink_get_with(&self, mut builder: MessageBuilder) -> Result<Vec<u8>> {
         let seq = self.socket().next_seq();
 
         let mut session = self.recv_session(seq).await?;
@@ -747,7 +746,12 @@ impl Connection<Devlink> {
     }
 
     /// A device's trap group by name; `None` if the device has none of
-    /// that name. A device the kernel does not know is an error.
+    /// that name, or no trap groups at all. A device the kernel does not
+    /// know is an error ([`Error::is_no_device`](crate::Error::is_no_device)).
+    ///
+    /// It asks for the one group (`DEVLINK_ATTR_TRAP_GROUP_NAME`) rather
+    /// than filter a dump: a kernel before per-instance dump filtering
+    /// (about 6.4) dumps every device, and a missing device read as `None`.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_trap_group"))]
     pub async fn get_trap_group(
         &self,
@@ -755,14 +759,9 @@ impl Connection<Devlink> {
         device: &str,
         name: &str,
     ) -> Result<Option<DevlinkTrapGroup>> {
-        let responses = self
-            .devlink_dump_with_device(DEVLINK_CMD_TRAP_GROUP_GET, bus, device)
-            .await?;
-        Ok(responses
-            .iter()
-            .filter(|p| p.len() >= GENL_HDRLEN)
-            .filter_map(|p| parse_trap_group(&p[GENL_HDRLEN..]))
-            .find(|g| g.bus == bus && g.device == device && g.name == name))
+        let mut builder = self.devlink_cmd_builder(DEVLINK_CMD_TRAP_GROUP_GET, bus, device);
+        builder.append_attr_str(DEVLINK_ATTR_TRAP_GROUP_NAME, name);
+        trap_object(self.devlink_get_with(builder).await, parse_trap_group)
     }
 
     /// List trap policers across all devlink devices (`devlink trap
@@ -778,7 +777,9 @@ impl Connection<Devlink> {
     }
 
     /// A device's trap policer by id; `None` if the device has none of
-    /// that id. A device the kernel does not know is an error.
+    /// that id, or no trap policers at all. A device the kernel does not
+    /// know is an error ([`Error::is_no_device`](crate::Error::is_no_device)),
+    /// on every kernel: see [`get_trap_group`](Self::get_trap_group).
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_trap_policer"))]
     pub async fn get_trap_policer(
         &self,
@@ -786,14 +787,9 @@ impl Connection<Devlink> {
         device: &str,
         id: u32,
     ) -> Result<Option<DevlinkTrapPolicer>> {
-        let responses = self
-            .devlink_dump_with_device(DEVLINK_CMD_TRAP_POLICER_GET, bus, device)
-            .await?;
-        Ok(responses
-            .iter()
-            .filter(|p| p.len() >= GENL_HDRLEN)
-            .filter_map(|p| parse_trap_policer(&p[GENL_HDRLEN..]))
-            .find(|p| p.bus == bus && p.device == device && p.id == id))
+        let mut builder = self.devlink_cmd_builder(DEVLINK_CMD_TRAP_POLICER_GET, bus, device);
+        builder.append_attr_u32(DEVLINK_ATTR_TRAP_POLICER_ID, id);
+        trap_object(self.devlink_get_with(builder).await, parse_trap_policer)
     }
 
     /// List address regions across all devlink devices.
@@ -834,6 +830,24 @@ impl Connection<Devlink> {
 // =============================================================================
 // Attribute Parsing
 // =============================================================================
+
+/// The answer to a trap group or policer GET. The kernel answers `ENOENT`
+/// for a name or id the device did not register, and `EOPNOTSUPP` when it
+/// registered none of the kind (`devlink_nl_trap_group_get_doit`): both
+/// are "no such object" here, as they were when this filtered a dump.
+/// `ENODEV`, a device the kernel does not know, stays an error, and is
+/// matched first because [`Error::is_not_found`] counts it too.
+fn trap_object<T>(
+    response: Result<Vec<u8>>,
+    parse: fn(&[u8]) -> Option<T>,
+) -> Result<Option<T>> {
+    match response {
+        Ok(response) => Ok(response.get(GENL_HDRLEN..).and_then(parse)),
+        Err(e) if e.is_no_device() => Err(e),
+        Err(e) if e.is_not_found() || e.is_not_supported() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 
 /// Read a `u16` attribute payload (native endian), ignoring trailing
 /// bytes the kernel may have grown the attribute by.
@@ -1544,6 +1558,19 @@ fn attr_str(payload: &[u8]) -> Option<String> {
 mod read_parse_tests {
     use super::*;
     use crate::netlink::builder::MessageBuilder;
+
+    /// A trap lookup reads `ENOENT` and `EOPNOTSUPP` as "no such object"
+    /// and keeps `ENODEV` an error, though `is_not_found` counts `ENODEV`
+    /// too: the first version of this mapping turned every unknown device
+    /// into `Ok(None)` (review of #1057).
+    #[test]
+    fn a_trap_lookup_keeps_enodev_and_reads_enoent_as_none() {
+        let answer = |errno| trap_object(Err(Error::from_errno(errno)), parse_trap_group);
+        assert!(answer(libc::ENODEV).is_err_and(|e| e.is_no_device()));
+        assert!(matches!(answer(libc::ENOENT), Ok(None)));
+        assert!(matches!(answer(libc::EOPNOTSUPP), Ok(None)));
+        assert!(answer(libc::EPERM).is_err_and(|e| e.is_permission_denied()));
+    }
 
     /// Build a bare attribute region (no headers) for feeding to the
     /// free parse functions, which expect the post-GENL_HDRLEN slice.
