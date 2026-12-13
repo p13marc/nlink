@@ -4,6 +4,1162 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-13
+
+> **The pre-release review release: 65 bugs, a dozen of them silent.**
+>
+> Before this cut the whole library was reviewed (#1019). The review filed
+> 65 bugs (#926–#989, #1018), most of them in public methods no integration
+> test called, and 25 small features (#990–#1014). All 90 are closed:
+> - **Silent damage:** a rule delete that named nothing took the kernel's
+>   first rule, the `local` rule (#926); setting a bridge VLAN's options
+>   dropped its PVID and untagged flags (#929); a route delete found only
+>   `boot` routes (#933); a second `add_class` rewrote the class and
+>   returned `Ok` (#949); a pedit `munge` wrote a whole word where it named
+>   a byte (#962); a set of more than about 4095 addresses was cut and the
+>   rest read as attributes (#980); a raw NAT or redirect expression
+>   ignored its port and address (#983).
+> - **Features:** rule purge and selectors, bridge VLAN tunnels and VXLAN
+>   fields (#990–#994); declarable codel, fq, fq_pie and cake (#1000); action
+>   indexes and actions on every filter (#1003–#1007); conntrack, XFRM,
+>   NFLOG and MPTCP events, devlink trap groups and ethtool cable tests
+>   (#1008–#1012); four nftables object kinds and typed values (#1013–#1016).
+> - **Found since:** a `jhash` hashed 4 bytes of each field (#917), a ct
+>   timeout state dropped from a declaration kept its value (#921), and,
+>   walking the release checklist on netdevsim, no devlink rate leaf could
+>   be set (#1061).
+>
+> Every fix landed with a test that failed without it. The 62 deprecated
+> items are gone (#1015), and fixed structs are read at any alignment
+> (#1049). Read the behaviour section of the
+> [migration guide](docs/migration_guide/0.33.0-to-0.34.0.md): calls that
+> returned `Ok` while doing something else now do what they say, or fail.
+
+### Breaking Changes
+
+- **nlink needs tokio 1.53.3 or later** (#923). The netlink socket is
+  registered with `AsyncFd::register`, which replaces the `AsyncFd::new`
+  tokio deprecated for RUSTSEC-2026-0386, and `register` does not exist
+  before 1.53.3 outside the 1.51 LTS line. A consumer pinned to an older
+  tokio, the 1.51 LTS included, has to raise it: a cargo requirement
+  cannot say "1.51.6 or 1.53.3". The MSRV is unchanged at 1.88.
+- **A rule address that does not parse is an error, and a rule delete that
+  names nothing is refused.** `RuleBuilder::from_prefix` and `to_prefix`
+  dropped a string they could not parse (`"10.0.0.0/8"`, a typo), so
+  `add_rule` installed `from all` and `del_rule` removed whatever matched
+  the rest. `del_rule(RuleBuilder::v4())`, or one whose only selector was
+  dropped that way, removed the first rule of the family: `0: from all
+  lookup local`. For a caller: `add_rule`, `del_rule` and
+  `del_rule_if_exists` (and `RuleBuilder::build` / `build_delete`) now
+  return an `InvalidMessage` error for such an address, and a delete with
+  no priority, selector, table or action returns one too, as `ip rule del`
+  does. `from_addr`, `from_v4`, `from_v6` and their `to_` forms take typed
+  addresses (#926).
+- **An IPv6 default route is written `"destination": "::/0"` in JSON and
+  YAML.** Every unspecified /0 destination was written `"default"`, and
+  reading takes the family of `default` from the route's `gateway`. So a
+  `::/0` route with only a device, a blackhole or unreachable `::/0`, one
+  through `nhid` and a multipath one came back as `0.0.0.0/0`, or failed to
+  load. A stored plan or undo journal's "delete ::/0 dev wg0" reloaded as
+  the IPv4 default route. For a caller: the serialized text of an IPv6
+  default route changes, also where it has a gateway and was written
+  `"default"`. Documents written before still load as they did, and
+  `0.0.0.0/0` is still written `"default"` (#928).
+- **Setting a per-VLAN option no longer clears the VLAN's PVID and untagged
+  flags.** `set_bridge_vlan_entry_options` sent its request without
+  `BRIDGE_VLAN_INFO_ONLY_OPTS`, so the kernel first re-added the VLAN with
+  no flags: a port's `1 PVID Egress Untagged` became a bare `1`, and
+  untagged traffic on the port was dropped from then on. For a caller: the
+  VLAN's membership is left alone, and options for a VLAN the port is not a
+  member of fail with `ENOENT` (`is_not_found()`) where they used to add the
+  VLAN. Add it first with `add_bridge_vlan` (#929).
+- **A point-to-point address is known by its local address.** On such an
+  address `IFA_ADDRESS` is the peer and `IFA_LOCAL` the interface's own
+  address. `get_address_by_ip` compared the peer, and `del_address`,
+  `del_address_by_index`, `del_address_v4` and `del_address_if_exists` had
+  no way to name it, so `del_address("d0", 10.0.0.1, 32)` failed with
+  `EADDRNOTAVAIL` for `10.0.0.1 peer 10.0.0.2`, and `del_address_if_exists`
+  read that as "not there". For a caller: `get_address_by_ip` finds the
+  address by its local address and no longer by its peer; a delete that
+  names no peer finds it on the device and deletes the address; and when
+  two point-to-point addresses share the local address and prefix the
+  delete is an `InvalidMessage` error naming the peers, to be settled with
+  `del_address_config(Ipv4Address::new(..).peer(..))`. `flush_addresses`
+  names each address by local address and peer (#932).
+- **A route delete matches what it names, not the builder's add-time
+  defaults.** `Ipv4Route` and `Ipv6Route` sent type unicast, protocol `boot`
+  and a link or universe scope in a delete whenever the caller had set
+  none, and the kernel compares each of the three when it is set. So
+  `del_route_v4` / `del_route_v6` found only link-scope routes installed
+  with `proto boot`: a route through a gateway, a `proto static`, `dhcp` or
+  `ra` route and a blackhole answered `ESRCH`, and the `_if_exists` forms
+  returned `Ok(false)` with the route still installed. For a caller: a
+  delete with no `route_type`, `protocol` or `scope` now removes the first
+  route that has the destination, table and whatever else was named
+  (gateway, device, metric, preferred source), as `ip route del` does. A
+  delete that should take only a `boot` route has to say
+  `.protocol(RouteProtocol::Boot)`. Adds are unchanged (#933).
+- **Five smaller rtnetlink fixes a caller can see (#936):**
+  - `ResilientParams::idle_timer` and `unbalanced_timer` are seconds, as
+    documented and as `NexthopGroupBuilder` takes them. They read the
+    kernel's USER_HZ ticks: a 120-second timer read 12000. Code that
+    divided by 100 itself has to stop.
+  - A JSON multipath hop with `"weight": 0` is a validation error ("a next
+    hop's weight is 1 to 256, not 0"). It passed, was sent as 1, and never
+    matched the read-back, so the route was replaced on every apply. The
+    builder's `.weight(0)` is still 1.
+  - `FdbEntryBuilder` names the table an entry is in. An entry without
+    `.self_()` is sent with `NTF_MASTER`, so `.sticky()`,
+    `.extern_learn()` and `.router()` work on a bridge port (they were
+    `EOPNOTSUPP`); `.master("br0").self_()` now reaches both the bridge's
+    table and the device's own, as `bridge fdb add … master self`, where it
+    reached the device's alone. `del_fdb_entry` follows the same rule and
+    sends the entry's state, which a device's own table requires.
+  - `StatsSnapshot::qdiscs` keeps every qdisc of a multiqueue device. A
+    qdisc with no handle (each queue's default under `mq`) is keyed by its
+    parent (`1:3`, or `0:3`) instead of by handle 0, where they were all
+    one entry; `StatsSnapshot::qdisc_key` gives the key.
+  - `RouteMessage::write_to` writes an IPv4 route's IPv6 hop as `RTA_VIA`
+    (RFC 5549), as it is read, not as a 16-byte `RTA_GATEWAY`.
+- **A batched route keeps its device.** `Batch::add_route` encoded every
+  route without `RTA_OIF`, also one built with `dev_index()`, so a device
+  route failed `ENODEV` and a gateway route was installed on whatever
+  device the kernel picked; `Batch::del_route` left the device out too and
+  could delete another device's route. For a caller: a `dev_index()` route
+  now goes out with its device, in adds and in deletes, multipath hops
+  included. A route whose device is a name (`dev("eth0")`) is no longer
+  sent without it: that operation's result is an `InvalidMessage` error
+  that says to use `dev_index()`, since a batch resolves no name, and the
+  other operations go out as before (#939).
+- **`add_class` and `add_filter` refuse an object that exists.** Both sent
+  `NLM_F_CREATE` without `NLM_F_EXCL`, so the kernel ran its change on a
+  class or filter that was already there: a second `add_class` for `1:10`
+  with another rate rewrote the class and returned `Ok`, and a second
+  `add_filter_full` for the same handle (an explicit one, an fw mark, a
+  route's derived handle) retargeted the first. Every `add_class*` and
+  `add_filter*` method, and `nlink-tc class add` / `filter add`, now answer
+  `is_already_exists()` and leave the kernel as it was, as `tc class add`
+  and `tc filter add` do. Code that relied on the upsert calls
+  `replace_class` / `replace_filter` (create or update) or `change_class` /
+  `change_filter` (update only). This is the class and filter half of #486
+  (#949).
+- **A cake or hhf replace or change resets what the config leaves unset.**
+  The kernel's change keeps every attribute it is not sent, and nlink sent
+  only the fields a `CakeConfig` or `HhfConfig` set. So `replace_qdisc` by
+  a cake with no `bandwidth` left the live qdisc shaping at the old one,
+  where the field's doc says `None` is unlimited. `replace_qdisc` and
+  `change_qdisc` over a live cake or hhf now write the kernel's default for
+  each unset field, as they have for cake's flags since 0.32 and for netem
+  since 0.29: the live qdisc becomes the config. Code that changed one
+  field of a cake it did not fully describe (set up by `tc`, say) has to
+  pass the whole config. One exception: an hhf's `quantum` defaults to the
+  device's MTU plus its header, which nothing reports, so an unset quantum
+  is left as it was (#957).
+- **Two tc words are read as tc reads them.** Both installed a value other
+  than tc's, with no error:
+  - a size with a bit suffix is binary: `burst 10kbit` is 1280 bytes
+    (1024 bits), where it was 1250. This is `util::parse::get_size`, so
+    `Bytes::parse`, `"10kbit".parse::<Bytes>()`, every `parse_params` that
+    takes a size, and a size string in a JSON config. A rate's `kbit` stays
+    1000 bits. Write `1250` or `1250b` for the old value;
+  - `cake fwmark 16` is the mask 16, where it was read as hex (0x16)
+    whatever the prefix. Write `0x16` for hex. A bare `ff`, which tc
+    refuses, is refused.
+
+  A bare number in a netem time (`delay 100`) is unchanged: microseconds,
+  as tc 6.1 reads it; newer tc reads nanoseconds (#958).
+- **Four TC inputs that were accepted with another meaning are not.**
+  - `PfifoConfig` and `BfifoConfig` with no limit send no options, as tc
+    does, and the kernel takes the device's `txqueuelen` (times the MTU
+    for bfifo). They sent 1000 packets and 102400 bytes. The `limit` field
+    of each is an `Option` now; `.limit(..)` is unchanged. Call
+    `.limit(Packets::new(1000))` or `.limit(Bytes::kib(100))` for the old
+    queue;
+  - `"150%".parse::<Percent>()` and `"-5%"` are errors, as in tc. They
+    were 100 % and 0 %. This reaches every `parse_params` that takes a
+    percentage (`netem loss 150%`); a JSON config already refused them.
+    `Percent::new` still clamps;
+  - `PoliceAction::parse_params` refuses a `rate` without a `burst`, as tc
+    does. It installed `burst 0b`, a bucket every packet exceeds;
+  - `PerHostLimiter::reconcile` over a `PerPeerImpairer`'s tree, and the
+    reverse, is an error that names the other recipe's leaves. Both build
+    an HTB `1:` with default class `0xffff`, and each rewrote the other's
+    classes, leaves and filters as its own. `ReconcileOptions::
+    with_fallback_to_apply(true)` rebuilds the tree, as for any other
+    foreign root (#959).
+- **A gact `random netrand` value is "one packet in N", and the builder
+  says so.** The kernel takes the alternate verdict when a random number is
+  a multiple of the value, and tc sends the number as typed.
+  `GactAction::random(percent, verdict)` scaled it as a share of 65535, so
+  `GactAction::pass().random_drop(10)`, documented as 10 %, sent 6553 and
+  dropped one packet in 6553; `parse_params` did the same to `random
+  netrand drop 25`. For a caller: `random` and `random_drop` are gone.
+  `random_one_in(n, verdict)` and `random_drop_one_in(n)` take the divisor:
+  10 is 10 %, 4 is 25 %, 1 is every packet. `parse_params` passes the
+  number through and, like tc, refuses one above 10000 for `netrand` and
+  `determ` alike (#960).
+- **A pedit `munge offset` writes the field it names, and `retain` means
+  what it means to tc.** Three defects, each against what `tc` sends for the
+  same words:
+  - The width (`u8`, `u16`, `u32`) was skipped and a whole 32-bit word
+    written. `munge offset 8 u8 set 5`, an IPv4 TTL of 5, also set the
+    protocol to 0 and overwrote half the checksum. The value is now packed
+    into its bytes of the word and the others are kept, as tc's
+    `pack_key8/16/32` do.
+  - `retain <mask>` names the bits to write. It was sent as the kernel's
+    mask, which is the bits to **keep**, so `set 0x00b80000 retain
+    0x00fc0000` wrote every bit except the six it named.
+  - `PeditAction::set_eth_src` (and `ex munge eth src set …`) wrote keys at
+    offsets 6 and 10, which the kernel refuses ("Offsets must be on 32bit
+    boundaries"). It writes the low half of the word at 4 and the word at 8.
+
+  For a caller: the width is now required in `munge offset`, as in tc, so a
+  line written for the old reading (`offset 8 set 5 retain 0xff`) is an
+  error instead of an edit with the opposite mask; a value that does not fit
+  the width and a field that crosses a 32-bit boundary are errors too.
+  `to_params` writes `offset <off> u32 <op> <value> retain <bits written>`.
+  `PeditAction::set_raw` / `add_raw` are unchanged: they take the kernel's
+  own key, a word offset and the mask of bits kept, and now say so (#962).
+- **`detach_bpf` removes bpf filters, and only those.** It flushed the
+  clsact hook, taking any flower, matchall or u32 there with the programs.
+  It now deletes the hook's `bpf` filters, in every chain, and leaves the
+  rest; `flush_filters` is still the call that empties a hook (#968).
+- **`block`, `is_blocked` and `unblock` know their own filter.** Any
+  matchall at priority 1 for every protocol counted as the block. With
+  someone else's there (a mirror, a mark), `is_blocked` was true, `block`
+  did nothing and `unblock` deleted it. The block is now told by what
+  `block` installs: a matchall whose one action is a `gact drop`. With
+  another filter at priority 1, `is_blocked` is false, `unblock` leaves it,
+  and `block` fails with the kernel's error and the filter in the way
+  named, since nothing can be put ahead of it (#968).
+- **A goto to a chain past 2^28 - 1 is an error.** A verdict has 28 bits
+  for the chain, and `tc_act_goto_chain` masked the rest away: a goto to
+  chain 2^28 + 5 went to chain 5. It now returns `Option<i32>`, `None` past
+  the limit. `GactAction::goto_chain`, and `goto_chain` on a flower or a
+  matchall, fail when the filter or action is sent, and their
+  `parse_params` refuse the number, as tc does (#968).
+- **An XFRM SA or policy with a mark or an interface id can be fetched and
+  deleted; the lookups take a key.** The kernel finds an SA by its mark as
+  well as its destination, SPI and protocol, and a policy by its mark, its
+  interface id and its type as well as its selector or index. `get_sa`,
+  `del_sa`, `get_sp` and `del_sp` sent none of those, so whatever
+  `XfrmSaBuilder::mark`, `XfrmSpBuilder::mark` or `XfrmSpBuilder::if_id`
+  had installed answered `None` or `ESRCH`/`ENOENT`, `del_*_if_exists`
+  returned `Ok(false)` with it still installed, and only a flush removed
+  it. For a caller: the six calls take one argument, an `XfrmSaKey` or an
+  `XfrmPolicyKey`. `conn.del_sa(src, dst, spi, proto)` becomes
+  `conn.del_sa(XfrmSaKey::new(src, dst, spi, proto))`, with `.mark(v, m)`
+  for an SA that has one; `conn.del_sp(sel, dir)` becomes
+  `conn.del_sp(XfrmPolicyKey::new(sel, dir))`, with `.mark(v, m)` and
+  `.if_id(id)`. `XfrmPolicyKey::by_index` deletes or fetches a policy by
+  its index, which nothing could before. `XfrmSaBuilder::key`,
+  `XfrmSpBuilder::key`, `SecurityAssociation::key` and
+  `SecurityPolicy::key` give the key of what was just described or just
+  dumped. `SecurityPolicy` has `policy_type` (main or sub, new
+  `XfrmPolicyType`) and is `#[non_exhaustive]` (#970).
+- **`TcpConntrackState` is numbered as the kernel numbers it, and `Listen`
+  is gone.** The header defines `TCP_CONNTRACK_SYN_SENT2` as
+  `TCP_CONNTRACK_LISTEN`, both 9; nlink had `Listen = 9`, `SynSent2 = 10`
+  and `Max`, `Ignore`, `Retrans` and `Unack` each one too high. So
+  `add_conntrack` with `.tcp_state(TcpConntrackState::SynSent2)` failed
+  with `ERANGE`, and an entry the kernel reported in `SYN_SENT2` (a
+  simultaneous open) read back as `Listen`. For a caller: a match arm on
+  `TcpConntrackState::Listen` no longer compiles, and what it matched is
+  `SynSent2`; the kernel has had no listen state since 2.6.31. The numbers
+  are constants named as the header names them, which the UAPI audit
+  checks on every pull request (#973).
+- **`LinkModesBuilder::advertise` and `FecBuilder::mode` set the whole
+  list.** The modes one request names become the advertised link modes
+  (or the configured FEC encodings), as with `ethtool -s dev advertise
+  <mask>` and `ethtool --set-fec dev encoding <names>`. nlink sent them
+  as a masked change, which only adds: a mode advertised before stayed
+  advertised, and `rs` after `baser` asked for both. The bitset goes out
+  with `ETHTOOL_A_BITSET_NOMASK` now. A caller that advertised modes one
+  request at a time to accumulate them names them all in one request.
+  And FEC `off` is sent as `None`, the kernel's name for it; `Off` was
+  answered "bit name not found" (#974).
+- **ethtool's MDI-X status and extended link state read as the kernel
+  numbers them.** `MdiX::from_u8` started `Mdi` at 0, where `ethtool.h`
+  has `ETH_TP_MDI_INVALID`: `LinkInfo::tp_mdix` and `tp_mdix_ctrl` read
+  MDI-X as `Mdi`, auto as `MdiX`, and a device that reports nothing (a
+  veth) as `Mdi` where `ethtool` prints "Unknown". And
+  `LinkExtState::from_u8` started `Autoneg` at 1, where `enum
+  ethtool_link_ext_state` starts it at 0: `LinkState::ext_state` was the
+  state before the real one, and an autonegotiation failure was `Ok`.
+  Both read the header's values now. `LinkExtState::Ok` is gone, since the
+  kernel has no such state (a link that is up reports none, and
+  `ext_state` is `None`); a value nlink has no name for is
+  `LinkExtState::Unknown(n)`, and the enum is no longer `Default`.
+  `MdiX::number()` is the kernel's value (#974).
+- **`get_conntrack()` lists the entries of both families.** It was
+  documented as "all connection tracking entries" and dumped `AF_INET`
+  only: with an IPv4 and an IPv6 entry in the table it returned the IPv4
+  one. It sends one `AF_UNSPEC` dump now, as `conntrack -L -f unspec`
+  does. A caller that wants IPv4 alone calls the new `get_conntrack_v4()`;
+  one that appended `get_conntrack_v6()` to it now has every IPv6 entry
+  twice, and drops the second call. `flush_conntrack()` is unchanged: it
+  still flushes IPv4 only, and `flush_conntrack_all()` both (#974).
+- **`TcpInfo::snd_wscale()` and `rcv_wscale()` return each other's old
+  value, and `delivery_rate_app_limited` is one bit.** `tcp_info` packs
+  the two window scales into one byte of bitfields and the app-limited
+  flag into the next. On a little-endian machine the field declared first
+  is in the low bits; nlink read `snd_wscale` from the high nibble, so a
+  socket `ss -i` shows as `wscale:0,7` reported 7 and 0. And the flag was
+  "the byte is not 0", where the byte also holds
+  `tcpi_fastopen_client_fail`: a client whose fast open had failed read
+  as app-limited for good. Both are read as the header declares them, on
+  either endianness. The two bits next to the flag are the new
+  `TcpInfo::fastopen_client_fail` (`TcpFastopenClientFail`: no cookie,
+  data not acknowledged, SYN retransmitted); a `TcpInfo` built as a
+  struct literal needs the field or `..Default::default()` (#974).
+- **A DPLL pin's state, priority, direction and phase offset are per
+  parent, as the kernel sends them.** `DpllPinReply` read them, and the
+  supported frequency range, at the top level of the message. The kernel
+  puts them in one `parent-device` nest per DPLL device the pin is
+  attached to, and the frequencies in one `frequency-supported` nest per
+  range, so every one of those fields was `None` on a real device and only
+  the last parent was kept. A set that named no parent was acknowledged
+  and changed nothing. Now:
+  - `DpllPinReply::{direction, prio, state, phase_offset, frequency_min,
+    frequency_max}` and `phase_offset_ns()` are gone. `parent_device` is a
+    `Vec<DpllPinParentDevice>`, each with `parent_id`, `direction`, `prio`,
+    `state`, `phase_offset` and `phase_offset_ns()`; `parent_pin` is a
+    `Vec<DpllPinParentPin>`. `on_device(id)` and `on_parent_pin(id)` find
+    one. `frequency_supported` and `esync_frequency_supported` are
+    `Vec<DpllFrequencyRange>`, and `supports_frequency(hz)` asks them.
+  - `set_pin_priority(id, device_id, priority)` and
+    `set_pin_direction(id, device_id, direction)` name the device.
+    `set_pin_state(id, parent, state)` takes a `DpllPinParent`:
+    `Device(id)`, or `Pin(id)` for a pin behind a mux.
+  - `DpllPinSetRequest::{prio, direction}` take the device id first and
+    `state` a `DpllPinParent`; its `prio`, `state` and `direction` fields
+    are replaced by `parent_device` and `parent_pin`.
+  - `#[derive(GenlMessage)]` and `#[derive(NetlinkAttrs)]` accept
+    `Vec<T>` with `nested` for a nest the kernel repeats.
+
+  Read against `dpll.yaml` and the kernel's handlers, and tested on
+  messages written by hand from the spec: there is no DPLL hardware here
+  (#978).
+- **A `LogExpr` with options of both kinds is refused.** A `log` goes to
+  syslog, with a level and flags, or to an `nflog` group, with a snaplen and
+  a queue threshold, and the encoder wrote one kind's attributes: the
+  others were dropped without a word. `LogExpr::new().snaplen(64)
+  .queue_threshold(10)`, the group forgotten, installed as a bare `log` to
+  syslog; `.group(2).level(LogLevel::Info)` as `log group 2`. And the diff
+  agreed, since both sides lowered the same way. For a caller: a rule
+  whose `LogExpr` has a group with a level or flags, or a snaplen or queue
+  threshold with no group, now fails when it is lowered (`add_rule`, a
+  transaction's commit, `NftablesConfig::validate` and `diff`), with a
+  message that says which option does not belong. Nothing is sent. Remove
+  the option, or add the `.group(..)` it needs (#988).
+- **A priority's name is the number nft gives it in the table's family.**
+  `Priority::Filter`, `DstNat` and `SrcNat` were 0, -100 and 100 in every
+  family. In a bridge table nft's `filter` is -200, `dstnat` -300 and
+  `srcnat` 300, so a bridge chain declared `Priority::Filter` ran after the
+  chains nft calls `filter`, and `nft list` showed it as `priority 0`.
+  `Priority::number(family)` is the number, `Priority::named(n, family)`
+  the name read back; `to_i32` and `from_i32` stay the ip numbers. **A
+  bridge base chain an older nlink installed by name is recreated at its
+  new priority by the next apply**; declare `Priority::Custom(0)` to keep
+  it where it is (#989).
+- **An nftables resync snapshot carries set elements as live events do.**
+  `nftables_snapshot`, and so the `Resynced` events of a resync stream,
+  paired an interval set's elements into ranges and put mark keys in host
+  order, as `list_set_elements` does. A live `NewSetElements` or
+  `DelSetElements` has them as the kernel sends them, a start element and
+  an end-plus-one flagged `is_interval_end()`, keys in network order, so a
+  mirror could not match one against the other. The snapshot now has the
+  wire elements too (#989).
+- **Four things the kernel could never take are refused before they are
+  sent**, where they were sent as something else or panicked:
+  `QueueExpr::range(0, 65535)` (65536 queues do not fit the 16-bit count,
+  which wrapped: a debug build panicked, a release build installed `queue
+  num 0`); a raw `NatExpr` whose family is not ip or ip6 (a `debug_assert`
+  panicked in `add_rule` and in a diff); a raw `socket cgroupv2`, which
+  the kernel refuses without the level `Expr::Socket` does not carry; and
+  a set's `gc_interval` over 49 days 17 hours, which was sent as that
+  maximum and then never matched its declaration (#989).
+- **`Expr::Socket` and `RuleExpr::Socket` have a `level` field** (#989):
+  a `cgroupv2` key's level, sent as `NFTA_SOCKET_LEVEL`; 0 for the other
+  keys. A literal of either variant names it; a pattern without `..` adds
+  it.
+- **`BridgePortConfig` has a `vlan_tunnel` field** (#992). A struct literal
+  that names every field ends with `..Default::default()` now, or uses the
+  setters.
+- **`DeclaredLinkType::Vxlan` has five more fields** (#993): `ttl`, `tos`,
+  `learning`, `external` and `vnifilter`. Code that builds the variant by
+  hand or matches it without `..` names them; `LinkBuilder::vxlan` is
+  unchanged.
+- **`RouteMetrics` has `lock` and `congctl` fields** (#994). A struct
+  literal that names every field ends with `..Default::default()` now.
+  `RouteMessage::metrics()` fills both.
+- **A number in a qdisc's `parse_params` is read in tc's base.** tc reads
+  some of its numbers in base 0, where `0x10` is 16 and `010` is 8, some
+  as sizes, where `010` is 10 and `1k` is 1024, and the rest in base 10.
+  nlink read nearly all of them in base 10, so a line tc takes was refused
+  (`0x…`) or, with a leading zero, installed another value than tc's:
+  - base 0, so **`010` is now 8 where it was 10**: netem's `gap`, its
+    rate's overheads and cell size and a slot's `packets`; fq_codel's
+    `limit`, `flows`, `quantum` and `drop_batch`; codel's `limit`; fq's
+    `limit`, `flow_limit`, `quantum`, `initial_quantum`, `orphan_mask`
+    and `buckets`; sfq's `perturb`, `limit`, `divisor`, `flows` and
+    `depth`; pie's `limit`, `alpha` and `beta`; cbs's slopes and credits;
+    hhf's `limit`, `hh_limit` and `non_hh_weight`; etf's `delta`;
+    taprio's `txtime-delay` and a schedule entry's interval;
+  - taprio's `flags` is base 0 too: **`flags 10` is ten, where it was read
+    as hex (0x10)**. Write `0x10` for hex;
+  - a size: pfifo's `limit` (**`010` is ten, where it was read as octal,
+    8**), netem's `limit` and a slot's `bytes`, skbprio's `limit`. These
+    now take `0x10` and `1k` as well.
+
+  What tc reads in base 10 is unchanged: `bands`, `strict`, `priomap`,
+  htb's `r2q` and `direct_qlen`, gred's `vqs` and `default`, cake's
+  `overhead` and `mpu`, mqprio's and taprio's `num_tc`, `map` and
+  `queues`, and the classes' numbers. A number with no leading zero reads
+  as before everywhere (#1001).
+- **`TbfOptions` and `HtbClassOptions` have three more fields**:
+  `overhead`, `mpu` and `linklayer`. Code that builds one with a struct
+  literal adds `..Default::default()`; code that reads one is unaffected.
+  A `PerHostLimiter` rule the kernel could not take, a prefix longer than
+  its address or a port range that ends before it starts, is now an error
+  from `apply`, `reconcile*` and `declare` before anything is sent
+  (#1002).
+- **`Connection::add_action` returns `Result<u32>`**, the index of the
+  action it made, where it returned `Result<()>`. A call that ends in `?;`
+  is unaffected; one that binds or matches the `()` takes the index or
+  drops it (#1003).
+- **`sockdiag::NetlinkSocket` and `sockdiag::NetlinkFilter` have new
+  fields** (#1010): `flags`, `rx_ring` and `tx_ring` on the socket,
+  `show_flags` and `show_rings` on the filter. A struct literal of either
+  no longer compiles without them; `..Default::default()` on the filter,
+  or `SocketFilter::netlink()`, keeps working.
+- **`MacsecTxSa` and `MacsecRxSa` have an `ssci` field** (#1012): the SSCI
+  of an SA on an XPN SecY. A struct literal of either no longer compiles
+  without it; `..Default::default()` keeps working.
+- **`Expr::Exthdr` and `RuleExpr::Exthdr` have a `present` field** (#1014).
+  It is `NFT_EXTHDR_F_PRESENT`: true when the load reads whether the header
+  is there, not its bytes. A literal of either variant names it, `present:
+  false` for the old meaning; a pattern without `..` adds it. An `exthdr`
+  expression with that flag used to read back as `RuleExpr::Unknown`.
+- **The items deprecated in 0.33.0 or earlier are removed** (#1015). Most
+  were a wrapper over, or an alias of, their replacement; the migration
+  guide's table maps every one:
+  - the namespace spellings: `namespace::connection_for*`,
+    `NamespaceSpec::connection{,_async}`, `Connection::{for_namespace,
+    new_in_namespace, new_in_namespace_fd, new_in_namespace_path}`,
+    `NetlinkSocket::new_in_namespace_fd`, `ConnectionPool::for_namespace`,
+    the facade's `*_in_namespace(&str)` and `*_changes_in_namespace`,
+    `Stack::{apply_in_namespace, diff_in_namespace}`, and the
+    `namespace_events` module. Use `Connection::new_in{,_async}` and the
+    `*_in` forms, which take any `NetnsTarget`.
+  - the declarative leftovers: the `DeclaredQdiscType`, `DiffOptions`,
+    `StackDiff` and `StackApplyReport` aliases, `ApplyOptions::diff_options`,
+    `ConfigDiff::summary` (its text is the diff's `Display`), and
+    `Stack::{diff, diff_with, diff_in, diff_in_with}` (use `Stack::plan`
+    and `plan_in`).
+  - routes, TC and the rest: `Connection::get_timeout` (use
+    `operation_timeout`), `Connection::{get_route_v4, get_route_v6}` (use
+    `lookup_route`, which returns the not-found error where they returned
+    `None`), `Connection::{stream_classes, stream_filters}` (always empty;
+    use the `_by_index` forms), `MirredAction::{redirect_by_index,
+    mirror_by_index, ingress_redirect_by_index, ingress_mirror_by_index}`
+    (use `{redirect,mirror}_to_{egress,ingress}`), and `tc::AtmConfig` and
+    `tc::DsmarkConfig`, whose qdiscs Linux 6.8 removed; `nlink-tc` no
+    longer offers `atm` or `dsmark`.
+  - nftables: `Hook::{NetdevIngress, InetIngress, NetdevEgress}` (use
+    `Hook::Ingress` and `Hook::Egress`, numbered by the family),
+    `Hook::to_u32` (use `number(family)`), and the chain setters
+    `Chain::{hook, chain_type, priority, policy, device}` and
+    `DeclaredChainBuilder::{hook, chain_type, priority, policy, device}`
+    (use `base(BaseChain::..)`).
+
+  `Connection::<FibLookup>::lookup_with_mark`, deprecated in 0.34.0, stays.
+- **nftables takes types where it took numbers** (#1016). Each has a `From`
+  for the raw value where one must stay expressible.
+  - `RejectType` (new, `NFT_REJECT_*`): `Expr::Reject`'s and
+    `RuleExpr::Reject`'s `reject_type`, `Reject::With`, and
+    `Rule::reject_with(RejectType, u8)`. A reject type the kernel does not
+    have reads back as `RuleExpr::Unknown`.
+  - `Expr::Tproxy`'s and `RuleExpr::Tproxy`'s `family` is an
+    `Option<Family>`: `None` is the 0 an inet table sends for either.
+  - `Rule::match_l4proto` and `match_l4proto_not` take
+    `impl Into<IpProtocol>`: `IpProtocol::Udp`, or a `u8` as before.
+    `IpProtocol` is now also exported from `nftables::types`.
+  - `TableFlags` (new, `NFT_TABLE_F_*`): `add_table_with_flags`,
+    `add_table_with_comment` and a transaction's `update_table` take
+    `impl Into<TableFlags>`, so a `u32` mask still compiles; `Table::flags`,
+    `NftTable::flags`, `DeclaredTable::flags()` and
+    `Blocked::TableFlags { from, to }` are `TableFlags`.
+  - `SetInfo::key_type` is a `SetKeyType` and `data_type` an
+    `Option<SetDataType>` (a verdict, a value of a type, or an object of a
+    type); `object_type` is gone, folded into `data_type`.
+  - `CtHelperObject` and `CtTimeoutObject`: `protocol` is an `IpProtocol`,
+    `family` an `Option<Family>`, `new` takes `impl Into<IpProtocol>` and
+    `.family(..)` a `Family`. A read-back helper found for both families
+    has `Some(Family::Inet)`.
+  - `CtTimeoutObject::tcp_timeout(TcpTimeout)` and
+    `udp_timeout(UdpTimeout)` read a state's seconds, and
+    `TcpTimeout::from_number` / `UdpTimeout::from_number` name a key of
+    `timeouts`. In JSON (feature `serde`) a TCP or UDP timeout's keys are
+    the states' names (`"established": 3600`, where they were `"3": 3600`),
+    `protocol` is `"tcp"` and `family` `"ip"` where they were 6 and 2;
+    the same goes for `CtHelperObject`. Table flags serialize as before.
+- **The fixed-struct parsers read at any address, and return the struct
+  by value (#1049).** Every `from_bytes` on a netlink header or fixed
+  kernel struct borrowed it out of the buffer with zerocopy's
+  `ref_from_prefix`, which fails on a slice not aligned to the struct.
+  Given bytes at an odd address (a `replay` fixture, a capture, a slice
+  at an odd offset of a larger buffer) an attribute walk read nothing,
+  with no error, and `MessageIter` and every message parser failed as
+  if the input were truncated. They copy the struct out now, which needs
+  no alignment:
+  - `from_bytes` returns `Result<Self>` / `Option<Self>` where it
+    returned `Result<&Self>` / `Option<&Self>`, on `NlMsgHdr`, `NlAttr`,
+    `NlMsgError`, `GenlMsgHdr`, `NfGenMsg` and the `types` structs:
+    `IfInfoMsg`, `BridgeVlanInfo`, `BrVlanMsg`, `IfAddrMsg`,
+    `IfaCacheinfo`, `RtMsg`, `NdMsg`, `NdaCacheinfo`, `NhMsg`,
+    `NexthopGrp`, `FibRuleHdr`, `FibRuleUidRange`, `FibRulePortRange`,
+    `TcMsg`, `TcStats`, `htb::TcHtbGlob`, `htb::TcHtbOpt`, `RtGenMsg`,
+    `MplsLabelEntry` and `Ipv6SrHdr`;
+  - `MessageIter` yields `Result<(NlMsgHdr, &[u8])>`, the header by
+    value, where it yielded `&NlMsgHdr`.
+- **A devlink rate leaf is found by its port (#1061).** A leaf is the rate
+  of a VF or SF port, and the kernel finds it by the port's index;
+  `add_rate` and `set_rate` only ever sent a name, so no leaf could be
+  set, which is most of what devlink-rate is for. `DevlinkRate::leaf(bus,
+  dev, port_index)` builds one, and `set_rate` sends its port.
+  `DevlinkRate::new` builds a node (it built a leaf no request could
+  address), the `rate_type` setter is gone, and `DevlinkRate` has a
+  `port_index` field. `add_rate` refuses a leaf, which only the driver
+  creates, and no rate request carries `DEVLINK_ATTR_RATE_TYPE`, which the
+  kernel's rate commands do not take. Found walking the release
+  checklist's devlink-rate item on netdevsim.
+
+### Fixed
+
+- **An `l3proto` that names the table's own family converges.** `l3proto ip`
+  in an `ip` table, as nft(8)'s own `ct timeout` example writes it, reads
+  back as the table's family, which nlink reports as none. The diff compared
+  that with the declared `Some(2)`, so a conntrack helper declared that way
+  was deleted and created again by every apply. The declaration is compared
+  as the kernel keeps it now, for helpers and timeouts.
+- **A byte limit object's burst is compared as declared.** The diff read a
+  declared burst of 0 as 5 for every limit object; the kernel only does so
+  for a packet limit, so a byte limit declared with a burst of 5 over a
+  kernel one of 0 was left alone.
+- **A build with no features warns no more.** Three fields of the private
+  nftables rule plan were read only by a `serde` derive, so
+  `cargo build -p nlink` warned `field is never read` for each; they are
+  gone, with the rule printing that filled them on every diff. CI now runs
+  clippy with no features as well as with all of them (#916).
+- **A `jhash` hashes every byte of its fields, as nft has it (#917).**
+  `Generated::Jhash` sent `NFTA_HASH_LEN` as 4 bytes per field, and the
+  kernel reads it in bytes. `jhash ip6 saddr` hashed 4 of the address's 16
+  bytes, so every source in a /32 got the same mark. `ip6 saddr . tcp
+  dport` hashed 8 of 20 bytes. The length is now nft's: a lone field's own
+  length (16, or 2 for a port), and the sum of a concatenation's fields
+  padded to 4 bytes each. The fields are also loaded where nft loads them,
+  from `NFT_REG_2`, after the register the hash writes. So nlink's jhash
+  rules are byte for byte the ones nft writes, and a jhash rule that nft
+  wrote now reads back as a typed `Generated::Jhash`, where it used to stay
+  raw expressions.
+- **A ct timeout state that leaves the declaration goes back to the
+  namespace's timeout (#921).** The kernel reads back every state of a
+  `ct timeout` object, including the ones it filled in from the
+  namespace's timeouts, so the diff compares only the declared states. A
+  state dropped from the declaration kept its old value forever: the same
+  declaration gave two kernel states, depending on what was applied
+  before. nlink now records the declared states in the object's userdata
+  (a TLV of its own, which nft skips) when it creates one. The diff
+  recreates the object, with the rules that hold it, when a recorded state
+  is no longer declared. An unchanged declaration is still never
+  recreated. An object nft made, or nlink made before this release,
+  carries no record and compares as before.
+- **A declared rule with a zero-length prefix converges.** The kernel keeps
+  and dumps a rule's source and destination only when the prefix has a
+  length, so `rule(100, |r| r.from(Ipv4Addr::UNSPECIFIED, 0).table(100))`,
+  or `"from": "::/0"` in JSON, never matched what it read back: every diff
+  listed the rule and every apply added another copy of it. The diff reads
+  a /0 prefix as no selector and keeps the family it gives the rule, and
+  `RuleBuilder` sends no address for one. A `del_rule` whose only selector
+  is such a prefix names nothing, and is refused like an empty one (#927).
+- **VLANs on the bridge device itself can be added, deleted and made the
+  PVID.** `add_bridge_vlan(BridgeVlanBuilder::new(10).dev("br0"))`,
+  `set_bridge_pvid("br0", 10)` and `del_bridge_vlan("br0", 1)` all failed
+  with `EOPNOTSUPP`: the kernel hands a VLAN request to the device's master
+  unless it says `self`, and nlink never said it. The VLAN methods look the
+  device up and send `BRIDGE_FLAGS_SELF` for a bridge, which is `bridge vlan
+  add dev br0 vid 10 self`. By name that costs nothing; by index it is one
+  `RTM_GETLINK` more, which the new `BridgeVlanBuilder::on_bridge()` spares.
+  `master()` was documented as doing this and does not: it is a flag of the
+  VLAN, and its doc and the `bridge-vlan` recipe say so now (#930).
+- **Replacing an IPv4 address with another in its subnet no longer leaves
+  the device without an address.** Where `promote_secondaries` is off (the
+  kernel's default; systemd turns it on), deleting a primary address deletes
+  the other addresses of its subnet too. A plan adds before it deletes, so
+  the new address became a secondary of the old one and went with it; if
+  the device had no other address, every IPv4 route through it went as well.
+  The same happened to the declared secondaries of a primary that was
+  removed, or recreated for a new label, broadcast or flag, and in the undo
+  of such an apply. A plan's address delete now removes that address alone:
+  the secondaries the kernel took, and the routes that went with them, are
+  put back as they were, and the step's summary line says so. Nothing is
+  sent where the kernel promoted a secondary instead (#931).
+- **A reconcile that goes on past a failed step says which step failed.**
+  `NetworkConfig::apply_reconcile_with_options` with
+  `continue_on_error` kept only the count of changes from each apply: a
+  route the kernel refused left `Ok` and a report with nothing about it.
+  `ReconcileReport` has an `errors` field now, a `StepFailure` per step the
+  last attempt could not run (operation, message, kind, errno, ext-ack,
+  context, object, namespace), and `is_success()`. A step that fails with a
+  transient error (`EBUSY`, `EAGAIN`, an interrupted dump) is retried like
+  an error that stops an attempt, and `changes_made` counts the changes of
+  every attempt, not the last one's alone (#934). With `verify` on as well, the report carries the steps where the
+  reconcile used to answer "did not converge".
+- **Every seg6local constructor installs, and reads back as installed.**
+  Seven of `Srv6LocalBuilder`'s twelve were `EINVAL`: `end_dt4` and
+  `end_dt46` sent `SEG6_LOCAL_TABLE` where the kernel takes only
+  `SEG6_LOCAL_VRFTABLE`, `end_dx2` sent no `SEG6_LOCAL_OIF`, `end_dx4` and
+  `end_dx6` sent no nexthop (the kernel requires one; zero means the inner
+  packet's destination), and `end_b6` / `end_b6_encaps` put the mode word
+  of `SEG6_IPTUNNEL_SRH` in front of their SRH. The parser read the same
+  word, so an End.B6 from `ip` read back with its segments four bytes off,
+  and it did not read `vrftable` at all (`EndDT4 { table: 0 }`). An SRH
+  that is inserted into the packet (`Srv6Encap::inline()`, End.B6) now has
+  the spare slot `ip` gives it; without it the kernel wrote the packet's
+  original destination over the last segment. Reading back, the spare slot
+  is not listed among End.B6's segments, and an End.DX4 / End.DX6 with a
+  zero nexthop is `nexthop: None`, as the builder that sends it. `end_dx2`
+  without a device and an End.B6 without segments are refused in words
+  before they are sent (#935).
+- **`get_vlan_tunnels` reads a port's VLAN-to-VNI mappings.** It and
+  `get_vlan_tunnels_by_index` returned `[]` for every port: they sent a
+  single-link `RTM_GETLINK`, whose reply has no bridge `IFLA_AF_SPEC`, and
+  read the reply's header as attributes. They use the `AF_BRIDGE` link dump
+  now (#936).
+- **Removing a declared rule removes that rule.** The kernel deletes the
+  first rule that has what the request names; it does not compare `not`, and
+  a selector the request leaves out matches anything. With a kept
+  `pref 100 from 10.0.0.0/8 iif eth0 lookup 100` listed ahead of a removed
+  `pref 100 not from 10.0.0.0/8 lookup 100`, the plan's delete took the kept
+  rule. The delete step now checks which rule went, repeats until it is the
+  one meant, and puts the others back (after the other rules of their
+  priority); its summary line says so. It refuses when a rule it would take
+  first is one a declaration cannot describe (#936).
+- **A bridge timer of an odd number of centiseconds converges.** The kernel
+  keeps `hello_time`, `forward_delay`, `max_age` and `ageing_time` in
+  jiffies, and at HZ=250 an odd value comes back one lower (125 cs reads
+  124), so `hello_time(1250 ms)` was sent again on every apply (#936).
+- **A dump left unfinished no longer makes the next dumps fail `EBUSY`.**
+  The kernel ends a dump only at its `NLMSG_DONE` and refuses another on
+  the socket until then. A `DumpStream` dropped before its end, or an eager
+  dump whose future was dropped or timed out, left it running, and the
+  dumps that followed on that connection (or on its next borrower from a
+  `ConnectionPool`) failed: four in a row after one item of `stream_links()`
+  with 300 links. The connection now remembers a dump it has not seen the
+  end of, and the next dump reads the rest out before it sends, without
+  waiting for the kernel. `DumpStream::cancel().await` is new and does that
+  at once. The stream's documentation said dropping it was safe; it says
+  what happens now (#937).
+- **A request made while a `DumpStream` is open answers.** The stream
+  holds the connection, and a request (in dispatcher mode, a dump) waited
+  for it outside every timeout: from the task that reads the stream,
+  forever. The wait is now bounded by the operation timeout and fails with
+  an error that names the cause, `ErrorKind::DumpStreamActive`
+  (`Error::is_dump_stream_active()`), not a timeout. A stream read to its
+  end releases the connection there and then, where it used to hold it
+  until it was dropped. A connection with `no_timeout()` still waits
+  (#938).
+- **A large batch returns every result.** `Batch::execute` split a batch
+  by request bytes only, and the kernel queues one reply per operation
+  before the first is read: past about 400 operations the receive buffer
+  overflowed, the read failed `ENOBUFS` and every result was lost (in
+  dispatcher mode, a 30 s timeout). A chunk is now also bounded by what its
+  replies take of the socket's receive buffer, about 120 small operations
+  at the default size, so a batch of 1000 routes makes about ten round
+  trips where it claimed five; a larger `set_rcvbuf` gives larger chunks
+  (#940).
+- **A resync drains the whole backlog before its snapshot.** After an
+  overflow, `ResyncStream` discards what was queued before it and then
+  takes a snapshot. It read "no cooperative budget left", which tokio
+  answers after 128 reads in one poll, as "nothing queued": with the
+  default receive buffer the backlog is hundreds of datagrams, so the
+  snapshot was taken early and the rest of the backlog was delivered on
+  top of it, stale. A mirror kept addresses that no longer existed. The
+  drain now reads outside the budget, and yields on its own count (#941).
+- **The process that waits for a detached command holds none of the
+  caller's descriptors.** With `exit_status_file`, `spawn_detached` leaves
+  a small process behind to write the command's exit code. It kept every
+  descriptor the caller had open for as long as the command ran: a pipe the
+  caller's parent read to its end never closed, a listening socket stayed
+  bound after the caller exited. It now points its standard streams at
+  `/dev/null` and closes the rest (#942).
+- **NFLOG delivers on a dispatcher connection.** The kernel sends an NFLOG
+  group's packets by unicast, with sequence number 0, and the dispatcher
+  dropped every unicast frame no request was waiting for, so
+  `Connection::<Nflog>::new()?.with_dispatcher()` yielded nothing. A
+  unicast frame with sequence number 0, which no request has, now goes to
+  the connection's event streams (#943).
+- **A stream dump on a subscribed connection lists no notification.** In
+  the default (mutex) mode `DumpStream` and the GENL typed dump stream took
+  every datagram with the dump's sequence number as part of the dump. A
+  notification carries the sequence number of the request that caused it,
+  and another socket's request can share it: an `RTM_DELADDR` then appeared
+  as an extra entry of a link dump. Datagrams the kernel sent to a
+  multicast group are now skipped, as the eager dumps and the dispatcher
+  already did (#944).
+- **`syscall_batch`: a datagram over 32 KiB is read whole wherever it is in
+  a batch** (#945). One queued behind smaller ones was cut to its slot by
+  the kernel and lost. Each slot now has room for 1 MiB, the cap of the
+  other receive paths. A batch of slots is 32 MiB of address space, not
+  zeroed, taken from a pool shared by every thread for the length of one
+  receive (two are kept idle), so it scales with the receives in flight,
+  not with the threads. A datagram past 1 MiB is reported as
+  `FrameTruncated` in its place, after the ones before it.
+- **`syscall_batch`: a datagram larger than 32 KiB no longer fails the
+  receive and loses the ones read with it.** `recv_batch` and
+  `poll_recv_batch` read into 32 KiB slots and returned `InvalidData` when a
+  datagram did not fit one, dropping the datagrams the same `recvmmsg` had
+  read (#945).
+- **`get_time` refuses a time too long to hold instead of panicking, and
+  `Rate::parse` documents its units as they are.**
+  `util::parse::get_time("100000000000000000000s")` panicked inside
+  `Duration::from_secs_f64`, so a `parse_params` on user input could abort
+  the process; it returns `ParseError::OutOfRange`. The rustdoc of
+  `Rate::parse` said every unit counts bits per second, while the `bps`
+  family counts bytes, as in tc(8): `1mbps` is one megabyte per second. The
+  table is corrected and a doctest holds it (#946).
+- **An attribute too large for `nla_len` is refused, in every build.**
+  `MessageBuilder::append_attr` with a payload over 65531 bytes wrote a
+  header clamped to 65535 in front of the whole payload, so the kernel read
+  the rest as attributes; debug builds panicked in `NlAttr::new` instead.
+  The builder now records it as it records an oversized nest
+  (`oversized_nest()`), and the send paths, `Batch` included, return an
+  `InvalidMessage` error. `NlAttr::new` no longer panics in debug builds
+  (#947).
+- **Five smaller fixes in the core.** `#[derive(GenlMessage)]` accepts an
+  `Option<Flags>` field with `bitflags = "u32"`, which did not compile. A
+  dispatcher connection whose driver ended, with the runtime of its first
+  request or on a receive error, starts another on the next request, which
+  used to wait out the operation timeout; and the error that stopped a
+  driver reaches later callers with its errno, so `is_permission_denied()`
+  and the other predicates answer. `NlMsgHdr::payload_len()` is 0 for a
+  header that claims less than its own 16 bytes, where it panicked in debug
+  builds and wrapped in release. TUN/TAP owner and group names resolve
+  through `getpwnam_r` and `getgrnam_r`: the lookups they replace share one
+  buffer between threads (#948).
+- **A declared class that drops a field goes back to the default.** The TC
+  tree diff compared only the fields a class declared, so a tree that
+  dropped `prio(3)` or `cburst(..)` from an HTB class converged with the
+  kernel still at `prio 3`. An unset `prio`, ceil burst and (on a leaf)
+  quantum are now compared with what a request without them leaves in the
+  kernel: 0, the computed burst, and the rate over the qdisc's `r2q`. A
+  declared `prio` above 7 is compared as the 7 the kernel keeps. A DRR
+  quantum and a QFQ `lmax` default to the device's MTU plus its header,
+  which no dump reports: dropping one is seen against
+  `PlanOptions::previous`, and puts the default back (the DRR class is made
+  again, since a DRR change keeps the old quantum) (#950).
+- **A declared filter can move off a class the same apply removes.** The
+  tree apply deleted the classes a declaration dropped before it re-set
+  the filters that changed, so a filter still pointing at such a class made
+  the delete fail `EBUSY` ("HTB class in use"), on every apply. A filter
+  that is set again is now unbound before any class is removed (#951).
+- **A declared u32 filter converges.** A u32 dump lists the hash table the
+  kernel makes for a priority (`800:`) before the filter's key node, and
+  the TC tree diff compared the declaration with the table. It never
+  matched, so the filter was deleted and added again on every apply
+  (#952).
+- **A netem with a zero jitter or delay converges.** A declared
+  `delay 10ms 0ms`, a zero delay, or a slot with no delays was compared as
+  `Some(0)` with a kernel value that reads back as unset, so the qdisc was
+  rewritten on every apply of a `NetworkConfig` and every
+  `PerPeerImpairer::reconcile`. A zero is now the same as unset in that
+  comparison (#953).
+- **`replace_qdisc` over a qdisc of the same kind works for every kind.** It
+  failed `EINVAL` for the kinds the kernel cannot change in place:
+  - `drr`, `qfq`, `mq`, `pfifo_fast`, `ingress` and `clsact` have no options
+    and no change operation. nlink sent them an empty `TCA_OPTIONS` nest,
+    which is what makes the kernel look for one. They send none now, as tc
+    does, and a replace leaves the live qdisc as it is;
+  - `etf` has no change operation: a new one is grafted over the live one,
+    as for `htb` and `sfq`;
+  - `mqprio` has none either, and a graft would leave the device without
+    traffic classes: the live one is deleted and the new one added
+    (`InPlace::Reinstall`, a new variant), unless a qdisc is attached to one
+    of its queues, which is `is_not_supported()`;
+  - `fq_pie` refuses `flows` on a live qdisc, as `fq_codel` does: a change
+    leaves it out, and another value recreates the qdisc.
+
+  `replace_qdisc` and `replace_qdisc_by_index` also put an `ingress` or
+  `clsact` at its hook, as `add_qdisc` does; they asked for it at the root,
+  which the kernel refuses (#954).
+- **An `ets` without `bands` gets the bands tc gives it.** The kernel
+  requires the band count and nlink sent it only when `bands` was set, so
+  `ets strict 3 quanta 3500 3000 2500`, one of tc-ets(8)'s examples, and
+  `EtsConfig::new().strict(8)` were refused with "Number of bands is a
+  required argument". With no `bands`, the count is the strict bands plus
+  the quanta, as tc computes it (#955).
+- **Classes under a declared classful leaf are installed.** The TC tree
+  apply added every class before it set any leaf, so a class whose qdisc is
+  a leaf of the same tree (`.leaf(1:10, 10:, htb).class(10:, 10:1, ..)`)
+  failed `ENOENT`, on every apply. Classes and leaves are now installed in
+  dependency order, and when the class holding such a leaf is made again,
+  the classes under the leaf come back with it (#956).
+- **Smaller TC fixes** (#959):
+  - a `RateLimiter` whose IFB was deleted outside nlink applies and
+    reconciles again. The redirect the IFB left behind, a matchall at the
+    limiter's priority sending to no device, was not recognised, and the
+    new redirect was refused with `EEXIST`. `remove` deletes it too;
+  - `RateLimiter::remove` leaves an `ingress` qdisc alone when the limiter
+    had no IFB and no redirect there. It deleted any empty one;
+  - a `/0` subnet rule in `PerHostLimiter` and `PerPeerImpairer` converges.
+    Its flower carried an address key with an all-zero mask, which the
+    kernel does not dump back, so every reconcile deleted and added the
+    filter. It carries no address key now;
+  - two live filters that differ only by their chain are both seen by a
+    declared TC tree. One was dropped as the other's duplicate, so a purge,
+    a preserve or an undo lost it;
+  - `QfqClassConfig::weight` goes up to 1024, the kernel's maximum. It
+    stopped at 1023;
+  - a netem's distribution table is in the `QdiscSpec` JSON, as
+    `"distribution": [..]`. It was left out with no error, so a
+    declaration that went through a file drew its jitter uniformly;
+  - an undo puts an fq_codel's target, interval and CE threshold and a
+    TBF's burst and mtu back exactly. The kernel reports them rounded down
+    to its ticks, and the rounded value sent again rounds down once more:
+    a 20 ms target came back as 19998 µs, then 19997;
+  - a declared sfq whose `divisor` is below its `flows` converges. The
+    kernel caps the flows at the divisor, and the comparison did not;
+  - a taprio with no traffic classes sends no priority map, as tc does.
+    It sent an all-zero one.
+- **`flush_filters` removes the filters of every chain, and only looks at
+  the parent it is given.** It listed the filters of every interface in the
+  namespace, then deleted each of the parent's with a request that named no
+  chain. The kernel looks in chain 0, answers "not found" for a filter in
+  any other, and the flush swallowed that: it returned `Ok` with the
+  filter still installed (`nlink-tc filter del dev X parent P` and
+  `detach_bpf` use it). It also never saw a filter on a class or on a qdisc
+  under one, which the interface-wide list does not reach. It now lists the
+  one parent and has the kernel flush each chain that holds a filter.
+  `TcHandle::ROOT` means the root qdisc, in `flush_filters` and in
+  `get_filters_by_parent`: it used to match nothing in the first and ask
+  the ingress qdisc in the second (#961).
+- **`replace_filter` replaces, and `change_filter` can succeed, without a
+  handle.** Both sent `tcm_handle` 0, with which the kernel finds no
+  existing flower, u32, basic or bpf filter. So a handle-less
+  `replace_filter` was a create: a flower with the same match answered
+  `EEXIST` and the old filter stayed (`nlink-tc filter replace` did the
+  same), and a handle-less `change_filter` could only fail with `ENOENT`,
+  though its own example used one. They now look the handle up first: the
+  one filter of the config's kind at the parent, chain, protocol and
+  priority. With none there a replace creates and a change is not found, as
+  before; with several, the call is refused and names `replace_filter_full`
+  / `change_filter_full`, which take the handle. A priority of 0 is left to
+  the kernel, as before (#963).
+- **`VlanAction::parse_params` refuses a `push` or `modify` without an id
+  instead of panicking.** `push`, `push priority 3` and `modify protocol
+  802.1ad` reached an `expect`, from `nlink-tc` and from a declared TC tree
+  document alike. They are an error now: ``vlan: push requires `id <vid>` ``
+  (#964).
+- **A declared filter with `skip_hw` or `skip_sw`, and a declared u32
+  `match_mark`, converge.** The tree's filter comparison was byte for byte,
+  and two attributes are not echoed as sent. The flags come back with a
+  status bit (`not_in_hw`, `in_hw`), so a flower, matchall or u32 with
+  `.skip_hw()` in `NetworkConfig::tc` was deleted and added on every apply.
+  And `TCA_U32_MARK` carries the filter's hit counter in its third word, so
+  a `match_mark` differed as soon as marked traffic had met it. The flags
+  are compared as the two bits a request can set, the mark as its value and
+  mask. A declaration that drops `skip_hw` now also takes it off the
+  kernel's filter: the flags were not compared at all when the declaration
+  had none (#965).
+- **A filter on a classic `ingress` qdisc is listed once.**
+  `get_filters_by_index`, `get_filters` and `list_bpf_programs` ask the
+  root qdisc and three hook handles, and sch_ingress returns its one block
+  for each of the three: every filter came back three times, and
+  `nlink-tc filter show` printed it three times. The ingress handle is
+  asked first, and the two clsact hooks only when it had nothing (#966).
+- **A dumped action has its real index for every kind.** A full action dump
+  carries the index only inside the kind's parameters struct, and
+  `ActionMessage::index` was read from the first option attribute whatever
+  it was. For `ct` that is `TCA_CT_ACTION`, for a `pedit` with extended keys
+  the key list, for `ctinfo` its timestamps: `dump_actions("ct")` reported
+  index 0 for an action tc lists at 1, and `del_action("ct", 0)` could not
+  find it. The parameters attribute is now found by its id, per kind. A
+  kind nlink does not know reports 0, not a guess (#967).
+- **An `fw` filter can say which mark it matches, so a declared one
+  installs.** An fw filter's handle is the mark, and `FwFilter` had nowhere
+  to put it: `add_filter` sent handle 0, which the kernel refuses with
+  options, and an fw filter in `NetworkConfig::tc` failed every apply with
+  `EINVAL`. `FwFilter::mark(mark)` carries it, `parse_params` reads tc's
+  `handle <mark>[/<mask>]`, and `to_params` writes it, so a tree in JSON
+  keeps it. The declared tree compares the mark, and an fw filter declared
+  without one says so instead of `EINVAL` (#968).
+- **`dump_actions("")` lists the actions of every kind nlink has a builder
+  for.** It was documented
+  to, and returned nothing: the kernel dumps one kind at a time and answers
+  a request that names none with an empty dump. It now asks once for each
+  kind nlink has a builder for (#968).
+- **`query_netlink_sockets` lists every netlink socket, with the right
+  fields.** `struct netlink_diag_msg` is 28 bytes and was read as 32, with
+  a two-byte protocol and a four-byte state. A socket in no multicast
+  group sends exactly 16 + 28 bytes, so it was dropped as too short; every
+  other socket's port id, peer, inode and cookie were read four bytes
+  late, its protocol read as 0, and its groups attribute was missed. In a
+  namespace with three netlink sockets the query listed two, both as
+  `proto 0 portid 0 groups 0x0`. The record is now laid out as the header
+  has it, and the groups bitmap is read as the `unsigned long` it is.
+  `SocketInfo::uid()` returns `None` for a netlink socket; it returned the
+  port id, which is not a uid (#969).
+- **`XfrmSaBuilder::nat_t_udp_encap` installs towards any peer port.** It
+  chose `UDP_ENCAP_ESPINUDP_NON_IKE`, an early draft's framing that
+  `udp.h` marks unused, whenever the destination port was not 4500, and
+  the kernel refuses that for an SA (`EINVAL`, "Unsupported encapsulation
+  type for ESP"). Behind a NAT the peer's port is rarely 4500, which is
+  the case the method is for. The encapsulation is now `espinudp`
+  (RFC 3948) whatever the ports (#971).
+- **An ICMP conntrack entry added without a reply tuple matches its
+  replies.** `add_conntrack` builds the reply tuple from the original one
+  when none is given, and it copied the ICMP type: an echo request's entry
+  (`type=8`, or `type=128` for ICMPv6) got a reply tuple of the same type,
+  where the kernel tracks the echo reply (`type=0`, `type=129`). No reply
+  packet has the request's type, so the entry stayed unreplied. The
+  synthesized reply now has the type that answers the request, by the
+  kernel's own table (echo, timestamp, information and address-mask; echo
+  and node information for ICMPv6). `ConntrackTuple::reply(proto)` is that
+  tuple; `mirror()` is unchanged and says so (found with #972).
+- **An ICMPv6 conntrack entry can be added, read and deleted.** nlink wrote
+  and read every ICMP tuple with the ICMPv4 attributes
+  (`CTA_PROTO_ICMP_ID/TYPE/CODE`); ICMPv6 has its own
+  (`CTA_PROTO_ICMPV6_*`). So `add_conntrack` of an ICMPv6 entry failed with
+  `EINVAL`, an ICMPv6 entry the kernel reported read back with
+  `icmp_type`, `icmp_code` and `icmp_id` all `None`, and
+  `del_conntrack_entry` on it could not name its tuple. The tuple is
+  written with the attributes of its protocol, and both sets are read
+  (#972).
+- **An ethtool request that names more than one bit is accepted.** nlink
+  numbered the entries of a bitset 1, 2, 3…, and the kernel takes a single
+  type there (`ETHTOOL_A_BITSET_BITS_BIT`). A second entry was `EINVAL`,
+  "only ETHTOOL_A_BITSET_BITS_BIT allowed in ETHTOOL_A_BITSET_BITS":
+  `set_link_modes` advertising two modes, `set_fec` with two encodings,
+  and every `set_wol`, which lists all eight modes. `set_features` was
+  spared: the kernel reads a features request with a parser that does not
+  check (#974).
+- **`Connection::<FibLookup>::new_in(ns)` compiles.** The protocol type
+  had no `Default`, so the constructors every other protocol has
+  (`new_in`, `Netns::connection`, a `ConnectionPool`) were not there for
+  it, and a FIB lookup could only be asked of the caller's own namespace.
+  `FibLookup` is `Default` now and uses the shared constructors (#974).
+- **`flush_sa` no longer makes the kernel log "4 bytes leftover after
+  parsing attributes".** `XFRM_MSG_FLUSHSA`'s body is `struct
+  xfrm_usersa_flush`, one byte padded to four; nlink sent eight. The
+  kernel read the last four as an attribute that is not one, flushed
+  anyway, and warned in the kernel log on every call.
+  `xfrm::XfrmUsersaFlush` is 4 bytes: its `_pad` is `[u8; 3]`, where it
+  was `[u8; 7]` (#974).
+- **MPTCP's per-connection commands reach the kernel.** `announce_addr`,
+  `del_addr`, `create_subflow` and `destroy_subflow` built their requests
+  from `MPTCP_ATTR_*`, the attributes of the events the kernel sends. The
+  commands take the path manager's `MPTCP_PM_ATTR_*`, with each address in
+  a nest, so the kernel refused every one as "missing required inputs".
+  They are written as `mptcp_pm.yaml` lists them now: a subflow's `backup`
+  and device go with its local address, and an announcement carries the
+  `signal` flag the kernel requires. Checked against a live connection
+  under a userspace path manager, with `ip mptcp monitor` on both ends
+  (#975).
+- **ethtool notifications arrive as the events of their kind.** The event
+  parser matched a notification's id against the `*_GET` commands. Those
+  are the user→kernel ids; the kernel numbers its own messages separately,
+  and a notification is `ETHTOOL_MSG_*_NTF`. A features change
+  (`FEATURES_NTF`, 13) therefore arrived as `Unknown { cmd: 13 }`, and so
+  did every other kind. They are matched on the `_NTF` ids now, and each
+  is read by the parser of the matching getter, so an event carries what
+  the getter returns: `FeaturesChanged` has the four bit sets, where it
+  had the device's name alone, and `RingsChanged`, `ChannelsChanged`,
+  `CoalesceChanged` and `PauseChanged` have every field. A notification's
+  bit sets are compact, so read a bit by its index. `LinkStateChanged` is
+  never produced: the kernel has no such notification (#976).
+- **`get_regulatory` and `get_power_save` return.** Both sent a plain
+  request and then read as a dump is read, to an `NLMSG_DONE`. The kernel
+  answers a plain request with one message and nothing after it, so each
+  call ended in a timeout after 30 seconds. They read that one message
+  now. `get_regulatory` stays a plain request and not a dump: a dump also
+  lists every self-managed wiphy's own domain, and the result is one
+  domain, the global one. Checked against the kernel's side of the
+  exchange written by hand, not against a radio (#977).
+- **devlink: `set_param`, the health-reporter requests and device events
+  work.** Three things were written as the kernel's replies are shaped,
+  not its requests:
+  - `set_param` put the configuration mode and the value in a
+    `PARAM_VALUES_LIST` / `PARAM_VALUE` nest, and a bool as one byte. The
+    request takes name, type, mode and value side by side, and a bool is a
+    flag: present and empty for `true`, absent for `false`.
+  - `health_reporter_recover` and `set_health_reporter` put the reporter's
+    name and settings in a `DEVLINK_ATTR_HEALTH_REPORTER` nest. The kernel
+    looks for them beside the device's handle.
+  - Device notifications were matched on `DEVLINK_CMD_GET`. The kernel
+    sends `DEVLINK_CMD_NEW` and `DEVLINK_CMD_DEL` (now exported), so
+    `NewDevice` and `DelDevice` were never produced.
+
+  Read against `devlink.yaml` and `devlink.h`, and tested on requests and
+  notifications written by hand: there is no `netdevsim` here (#979).
+- **`add_set_elements` and `del_set_elements` take any number of elements.**
+  One message carried the whole list. Past 65535 bytes of it, about 4095
+  IPv4 addresses, 2340 IPv6 or 1638 IPv4 ranges, the list's length was
+  clamped and the kernel read the rest of the message as attributes of its
+  own: 5000 addresses in one call were refused with `ENOENT` for a table
+  that exists, or returned `Ok` with 4095 of them added. A `Transaction` or
+  a declared set of that size failed at commit. A long list is now split
+  between several `NEWSETELEM` / `DELSETELEM` messages in the same batch,
+  as `nft` does, so it is still all or nothing; a range's start and end
+  stay in one message. Every imperative request is also checked for a nest
+  past 64 KiB before it is sent, which only `Transaction` did. And a batch
+  is one datagram: the socket's send buffer is grown to fit it
+  (`SO_SNDBUFFORCE`, then `SO_SNDBUF`), where a batch past 208 KiB, some
+  13000 addresses, used to fail with `EMSGSIZE` (#980).
+- **A set's catch-all element (`*`) is read whole, can be written, and no
+  longer breaks an apply.** `list_set_elements` returned `* : drop` as an
+  element with no key and nothing else: its verdict, timeout and comment
+  were dropped. Nothing could write one. And a declared set in the default
+  exact mode, once someone ran `nft add element … { * : drop }`, failed
+  every apply: the diff listed the kernel's catch-all for removal and the
+  writer refused it for its 0-byte key. In an interval set its empty key
+  also sorted first and read back as a range from nothing.
+  `SetElement::catchall()` builds one, with the data setters
+  (`.verdict(..)`, `.value(..)`, `.object(..)`); `add_set_elements`,
+  `del_set_elements`, transactions and declared sets write it; a read keeps
+  what it carries; and the diff compares it apart from an interval set's
+  ranges. A list with two is refused: a set holds one (#981).
+- **An nftables resync snapshot no longer fails when a table or set is
+  deleted while it is taken.** `nftables_snapshot` lists a table's sets and
+  then asks for each set's elements by name; a table or set removed in
+  between (an anonymous `__set0` going with its rule is enough) answered
+  `ENOENT`. The snapshot compared the ruleset generation only after a walk
+  that succeeded, so the error was returned, and a resync stream yielded it
+  and ended, in the situation resync is for. With another connection
+  creating and deleting a table in a loop, 93 to 147 of 400 snapshots
+  failed that way. "Not found" from a walk during which the generation
+  moved is now taken as the commit in between that it is, and the walk is
+  repeated; after five tries the error is still "dump interrupted", which
+  the stream retries (#982).
+- **A `RedirExpr` or `NatExpr` pushed with `Rule::expr` redirects to the
+  port and address it carries.** The raw expressions name a register and
+  hold the value beside it, and only the typed statements (`Rule::redirect`,
+  `dnat`, `snat`) loaded the register. So `Rule::expr(RedirExpr::new()
+  .port(3128))` after `tcp dport 80`, the form the 0.30 migration guide
+  gives, installed as `redirect to :tcp dport` and sent the connection to
+  port 80, with no error; a DNAT built this way went to whatever the
+  registers held. Lowering a rule now writes the `Immediate`s for a raw
+  redirect's port and a raw NAT's IPv4 address and port, unless the caller
+  pushed its own load of that register just ahead. `NatAddr::Reg` is
+  still the caller's to load (#983).
+- **Two adjacent ranges of an anonymous set read back as two ranges.** In
+  an interval set a start element followed by another start ends just
+  below it, and that is how `nft` writes adjacent ranges in an anonymous
+  set or map. `list_set_elements` closed the first start at the top of the
+  key space: `ip daddr vmap { 10.0.0.0/24 : jump a, 10.0.1.0/24 : jump b }`
+  listed its first range as `10.0.0.0 – 255.255.255.255`. It reads as
+  `10.0.0.0 – 10.0.0.255`, as the kernel matches it. This reached the
+  imperative list and the resync snapshot; the declarative diff does not
+  look at anonymous sets (#984).
+- **A regular chain that rules jump to can be recreated.** Recreating a
+  chain (its comment changed under `recreate_on_comment_change`, or it
+  became a base chain) sent its `DELCHAIN` while rules in other chains, and
+  verdict map elements, still jumped to it. The kernel refuses that with
+  `EBUSY`, so the apply failed, every time. What holds the chain now lets
+  go of it first, as it already did for a recreated set:
+  - a rule nlink wrote that jumps or goes to it is deleted and put back in
+    its place, shown in the chain's cascade as "the chain it jumps to is
+    recreated";
+  - a declared verdict map's elements that jump to it are removed and
+    added back;
+  - an undeclared verdict map the apply deletes is emptied first;
+  - a rule nlink did not write blocks the recreate, as `Blocked::Bound`
+    naming the chain and the rule, before anything is sent.
+
+  A map element that held a recreated object and was no longer declared
+  was also removed and added back on every apply; it stays removed (#985).
+- **A ct helper declared without an `l3proto` is no longer recreated on
+  every apply.** The kernel does not echo a helper's family: it dumps the
+  families it found the helper module for. In a bridge table that is
+  `inet`, which read back as `Some(1)` against a declared none; in an inet
+  table an IPv4-only helper (pptp, irc, netbios-ns) dumps `ip`. Either
+  way the diff saw a changed object and deleted and recreated it, with the
+  rules that assign it, each time. A helper's `inet` in a bridge table now
+  reads as none, and `ObjectConfig::is_met_by` compares a helper's family
+  only when the declaration names one (`CtHelperObject::is_met_by`). The
+  bridge case was seen, and is tested, on 6.12; the IPv4-only case is from
+  the kernel's source and a unit test. A declaration that drops its
+  `l3proto` is therefore met by the one-family helper already there
+  (#986).
+- **A chain recreate that a map jumps to is refused by name, not with the
+  kernel's `EBUSY`** (#989, from #985). Two holders were not seen: the
+  anonymous verdict map of a rule nlink did not write (`udp dport vmap
+  { 98 : jump svc }`), now a `Blocked::Bound` naming that rule; and a map
+  the apply leaves in place, one nobody declared in a shared table or one a
+  staying rule keeps, now the new `Blocked::HeldByMap { item, maps }`. Both
+  make the apply fail with `is_not_supported()` before anything is sent.
+  To see them, a diff reads the elements of every verdict map in a declared
+  table that the config does not manage: one more dump per such map.
+- **Smaller nftables fixes from the pre-release review** (#989):
+  - `SetElement::mark_range(7, 7)`, a range of one mark, goes into an
+    interval set. It was refused with "range end [] is not at or after its
+    start".
+  - Recreating an object (a limit whose rate changed) no longer fails
+    with `EBUSY` when a map nobody declared still names it: the apply
+    deletes that map, and now empties it before the object goes.
+  - A refused `destroy_table`, `destroy_chain`, `destroy_set` … reads
+    "destroy chain inet t/c: Device or resource busy — something still
+    uses it" and carries its `ErrorObject`. It read "message type 27 inet
+    t", with no object and no hint.
+  - An object notification that names its type and carries no data, as a
+    delete may, keeps its type: `ObjectInfo::object_type()` is no longer
+    `None` for it, and its event's `object_key()` is its creation's (the
+    key is by `ObjectInfo::type_number()`, new). 6.12 sends the data, so
+    this was not seen there.
+- **WireGuard: an IPv6 endpoint with flow info converges, and a failed
+  poll no longer removes every peer.**
+  - The kernel keeps the `sockaddr_in6` a peer is first given and dumps it
+    back whole. nlink read `sin6_flowinfo` back as 0 and compared it, so a
+    declared endpoint with a flow info differed from the kernel on every
+    diff and its peer was rewritten on every apply. The flow info is read
+    back now (`WgPeer::endpoint` carries it), and the diff compares
+    endpoints as the driver does, by address, port and scope: the kernel
+    never uses the flow info and does not replace an endpoint by one that
+    differs in it alone.
+  - `WireguardWatcher::next_events` took any failed poll for the interface
+    being gone: it emitted `PeerRemoved` for every peer, and `PeerAdded`
+    for each again on the next poll. Only an interface that is gone
+    (`ENODEV`, or no longer a WireGuard device) does that now. Any other
+    failure is logged, the last snapshot is kept, and the next poll that
+    works is compared with it (#1018).
+- **An fw filter with no mark and no options installs** (#1019). tc's `fw`
+  with nothing after it is the old classifier, which sends a packet to the
+  class its mark names. The kernel takes it only without `TCA_OPTIONS`, and
+  nlink sent an empty one, so `FwFilter::new()` and `nlink-tc filter add …
+  fw` failed with `EINVAL`. An fw with nothing to send now goes without
+  the attribute, as tc's does. (The kernel cannot dump such a filter:
+  `tc filter show` fails on it as well.)
+- **A detached process's exit-status file appears with the code in it.**
+  `NetnsCommand::exit_status_file` created the file and then wrote it, so a
+  caller that waited for the file to exist could read it empty. It is
+  written under a temporary name and renamed into place (#1023).
+- **devlink: a bool parameter reads back as a bool.** The kernel sends a
+  bool parameter's value as a flag: the data attribute, empty, when it is
+  true, and no attribute when it is false. nlink read true as
+  `ParamData::U32(0)` and left false out of `DevlinkParam::values`. Both
+  are `ParamData::Bool` now. Setting one was fixed in #979 (#1045).
+- **A burst is converted to ticks as tc computes it.** `calc_xmittime`
+  cut its floating-point result down, so a burst whose time came out at
+  819199.99… ticks (64 KiB at 10 mbit) was sent as 819199, where tc 6.15
+  and later round up to 819200. A police or HTB burst that tc installed
+  never matched nlink's declaration of the same line. It rounds up now,
+  as iproute2 has since its 2025 rounding fix. An object an earlier nlink
+  installed is one tick off and is replaced once on the first reconcile.
+  The TBF mtu read back from a dump is now searched for on both sides of
+  the dumped bytes (#1046).
+
+### Added
+
 - **Conntrack timeout objects.** `ObjectConfig::CtTimeout(CtTimeoutObject)`
   (`Object::ct_timeout`) declares `ct timeout <name> { protocol tcp;
   [l3proto ip;] policy = { established: 3600, … }; }`, `TcpTimeout` and
@@ -37,16 +1193,407 @@ All notable changes to this project will be documented in this file.
   declared table holds and the declaration does not have is deleted like any
   other undeclared object (in a shared table, only if nlink created it),
   where the diff reported it as `Blocked::UnmodelledObject`.
-- **An `l3proto` that names the table's own family converges.** `l3proto ip`
-  in an `ip` table, as nft(8)'s own `ct timeout` example writes it, reads
-  back as the table's family, which nlink reports as none. The diff compared
-  that with the declared `Some(2)`, so a conntrack helper declared that way
-  was deleted and created again by every apply. The declaration is compared
-  as the kernel keeps it now, for helpers and timeouts.
-- **A byte limit object's burst is compared as declared.** The diff read a
-  declared burst of 0 as 5 for every limit object; the kernel only does so
-  for a packet limit, so a byte limit declared with a burst of 5 over a
-  kernel one of 0 was left alone.
+- **`socket cgroupv2 level <n>`** (#989). `SocketMatch::Cgroupv2 { level,
+  id }` and `Field::SocketCgroupv2 { level }` match the id of a socket's
+  cgroup's ancestor at a level, which nft resolves from a path such as
+  `"user.slice"`: the id is the inode number of the cgroup's directory. The
+  kernel refuses the key without its level, which nlink could not send, so
+  such a rule was refused when it was lowered, and one nft wrote read back
+  as an unknown expression; it now installs, reads back and lifts.
+  `nft_syntax()` gives `None` for it: nft prints the cgroup's path, which
+  it finds in the host's cgroup filesystem.
+- **A purge removes the policy rules the config owns** (#990). With
+  `PlanOptions::purge`, every rule that carries the config's route protocol
+  and that no declared rule equals is removed, as a route is. A rule that
+  left the declaration used to stay unless `PlanOptions::previous` named it.
+  Another tool's rules are left alone: `ip rule add` leaves the protocol
+  `unspec`.
+- **Rule selectors `tos`, `uid_range`, `suppress_ifgroup`, and the `goto`
+  and `l3mdev` actions** (#991), on `RuleBuilder` and in a declaration
+  (`PolicyRuleBuilder::{tos, uid_range, suppress_ifgroup, goto, l3mdev}`,
+  `RuleAction::{Goto, L3mdev}`, and the matching `DeclaredRule` fields with
+  their JSON). `r.l3mdev()` is the one rule a VRF setup needs. A live rule
+  with one of these could not be read as a declaration, so it could be
+  neither declared nor put back by an undo.
+- **`vlan_tunnel` on a bridge port, and a bridge's own VLANs in a
+  declaration** (#992).
+  - `BridgePortConfig::vlan_tunnel(bool)` sets `IFLA_BRPORT_VLAN_TUNNEL`,
+    which the kernel wants on a port before `add_vlan_tunnel` maps a VLAN
+    to a VNI; it took `bridge link set … vlan_tunnel on` first. Declared
+    with `port_options(|p| p.vlan_tunnel(true))`, and `nlink-bridge link
+    set --vlan-tunnel on`.
+  - `bridge_options(|b| b.pvid(1).vlan(10).untagged(20))` declares the
+    VLANs of the bridge device itself, as `port_options` does a port's:
+    the set is exactly the declared one. An undo puts a removed bridge's
+    own VLANs back, where it refused a bridge that had any but its default
+    PVID.
+- **A VXLAN's `ttl`, `tos` and `learning` in a declaration, and `external`
+  and `vnifilter` everywhere** (#993).
+  - `LinkBuilder::{vxlan_ttl, vxlan_tos, vxlan_learning}`: compared with
+    the kernel and changed in place. They could not be declared, so a
+    recreated VXLAN, or one an undo put back, came back with the kernel's
+    defaults.
+  - `VxlanLink::{external, vnifilter}` and `LinkBuilder::{vxlan_external,
+    vxlan_vnifilter}` (`IFLA_VXLAN_COLLECT_METADATA`,
+    `IFLA_VXLAN_VNIFILTER`): metadata mode, which the bridge VLAN-to-VNI
+    mapping is for. The kernel fixes both at creation, so a declared change
+    recreates the link.
+- **A route's TOS, realms, metric locks, congestion control and expiry**
+  (#994), on the builders and in a declaration.
+  - `Ipv4Route::{tos, realm, realms}` and `Ipv6Route::expires`. A delete
+    names the TOS, which is part of an IPv4 route's key.
+  - `RouteMetrics::{lock, lock_metric, lock_mtu, congctl}` (`ip route … mtu
+    lock 1400 congctl bbr`), with the new `RouteMetric` enum, and the
+    setters the public fields never had: `rtt`, `rttvar`, `ssthresh`,
+    `cwnd`, `reordering`, `features`.
+  - `RouteBuilder::{tos, realm, realm_from, lock, lock_mtu, congctl,
+    expires}` in `NetworkConfig`, compared with the kernel, in JSON
+    (`"lock": ["mtu"]`) and put back by an undo. The expiry is compared as
+    set or not: the kernel counts it down.
+  - `RouteMessage::tos()`, and `RouteMessage::expires()` reads the expiry
+    where a dump reports it (`RTA_CACHEINFO`). It read `RTA_EXPIRES`, which
+    only a request carries, and was `None` for every route.
+- **An event of a dispatcher connection carries its group and namespace
+  id** (#995). `EventMeta::group` and `EventMeta::nsid` were `None` for
+  every event of a `with_dispatcher()` connection: the driver read the
+  datagram and dropped its control messages. With
+  `Connection::listen_all_nsid`, events from other namespaces could not be
+  told apart there. `events().await.with_meta()` and
+  `into_events().await.with_meta()` now give the same metadata in both
+  modes.
+- **`be` and `required` on `#[genl_attr(...)]`** (#996, nlink-macros).
+  `#[genl_attr(EXPR, be)]` declares an attribute in network byte order: a
+  `u16`, `u32` or `u64` field (or an `Option` of one), or a `repr` /
+  `bitflags` field of 16 or 32 bits. No derive could declare one, though
+  the runtime helpers existed. `#[genl_attr(EXPR, required)]` makes an
+  absent attribute an error that names the struct and the field, where
+  the field read as its default; a required `GenlEnum` or nested group
+  can be declared bare, without `Option`. Both work in
+  `#[derive(GenlMessage)]` and `#[derive(NetlinkAttrs)]`, and a misuse
+  (`be` on a string, `required` on an `Option`, `be` with `nested` or
+  `sint`) is a compile error at the field.
+- **`Connection::unsubscribe`, `unsubscribe_all` and `subscribed_groups`**
+  (#997). A connection could join multicast groups and never leave them:
+  only `NetlinkSocket::drop_membership` existed. `Connection::<Route>::
+  unsubscribe(&[RtnetlinkGroup])` leaves the groups named;
+  `unsubscribe_all()`, on a connection of any protocol, leaves every
+  group it joined, whatever joined it; `subscribed_groups()` lists them
+  by kernel number, as does `NetlinkSocket::memberships()`.
+- **A pooled connection its borrower dirtied is replaced** (#997). A
+  `PooledConnection` dropped after its borrower joined or left a group,
+  or with a dump not read to its end, used to go back to the pool as it
+  was: the next borrower read the previous one's notifications, or got
+  a socket with a dump in flight. It is closed now, and
+  `ConnectionPool::acquire` builds its replacement when none is idle,
+  waking a caller that was waiting.
+- **`replay::Mask`: a recording without its keys** (#998, feature
+  `replay`). A fixture is every byte a connection sent and received, in
+  clear hex, so a recorded WireGuard, XFRM, MACsec or ovpn session had
+  its private keys in a file meant to be committed.
+  `Recorder::new().mask(mask)` zeroes the payload of each attribute the
+  mask names, in what is sent, what is received and the copy of a request
+  in an acknowledgement; the fixture notes the spans (`ms` lines, in a
+  `nlink-replay v2` file), and a replay zeroes the same bytes of what the
+  code sends before comparing, so a test's key need not be the recorded
+  one. `Mask::wireguard()`, `Mask::xfrm()`, `Mask::macsec()` and
+  `Mask::ovpn()` name those families' key attributes; `Mask::genl(pred)` and
+  `Mask::new(header_len, pred)` take a predicate over `AttrAt { message_type,
+  header, path }`. `Fixture::masked_bytes()` says how much was zeroed: 0 is
+  a mask that matched nothing. The module documentation and the
+  `replay-testing` recipe now warn about secrets.
+- **`TunTap::into_async()` and `AsyncTunTap`** (#999, feature `tuntap`).
+  A TUN/TAP device could only be read and written with blocking `File`
+  calls, in a crate that is otherwise tokio-native. `into_async()` makes
+  the descriptor non-blocking and registers it with the runtime
+  (`AsyncFd::register`); `AsyncTunTap::recv(&self, &mut [u8])` and
+  `send(&self, &[u8])` read and write one packet each, and the type
+  implements `AsyncRead` and `AsyncWrite` with the same packet
+  boundaries. `into_blocking()` gives the `TunTap` back.
+- **codel, fq, fq_pie and cake can be declared.** `QdiscSpec` gains
+  `Codel`, `Fq`, `FqPie` and `Cake`, each holding the kind's config, so
+  `NetworkConfig::qdisc("eth0", |q| q.spec(CakeConfig::new()...))` and a TC
+  tree's leaves take them, a second apply changes nothing, and a replaced
+  one comes back from the undo as it was. In JSON they read
+  `{"cake": {"bandwidth": "10mbit", "flow_mode": "dual-srchost"}}`, with
+  tc-cake(8)'s words for the modes. A cake is compared in full, a parameter
+  left out being the kernel's default; for the other three only what the
+  config sets is sent and compared, as for fq_codel. fq's refill delay and
+  fq_pie's update interval are kept in jiffies and compared as such.
+  `QdiscOptions` gains `Codel(CodelOptions)` and `Fq(FqOptions)`, with a
+  `Display` in tc's words, so `TcMessage::options()` reads those two kinds
+  (#1000).
+- **`pfifo_head_drop`, a GRED's virtual queues, and more of tc's
+  spellings.**
+  - `PfifoHeadDropConfig`: the packet FIFO that drops its oldest packet
+    when full. `PfifoConfig`'s one `limit`, under the other kind.
+  - `GredVqConfig`: one GRED virtual queue's RED parameters (`limit`,
+    `min`, `max`, `avpkt`, `burst`, `bandwidth`, `probability`, `prio`,
+    `ecn`, `harddrop`), sent with `change_qdisc` after `GredConfig`'s
+    setup, one request per queue, as `tc qdisc change … gred … vq N` is.
+    The EWMA weight, the probability's log and the idle damping table are
+    derived as tc derives them. `GredConfig::parse_params` named these
+    words "not modelled"; it now names `GredVqConfig`.
+  - cake's names for a round-trip time: `datacentre`, `lan`, `metro`,
+    `regional`, `internet`, `oceanic`, `satellite`, `interplanetary`.
+  - a clock by tc's names, for etf and taprio: the `CLOCK_` prefix is
+    optional and case does not matter (`clockid tai`).
+  - `0x` and octal numbers where tc reads base 0, and a hexadecimal size
+    (`util::parse::get_size("0x10")`); see the behaviour change for which
+    numbers those are.
+
+  `nlink-tc` takes both kinds, and sends a gred line with `vq` and no
+  `setup` as the queue's change (#1001).
+- **Getters on parsed TC options, and the limiters' missing entry
+  points.**
+  - `TbfOptions` and `HtbClassOptions` report their rate's framing:
+    `overhead()`, `mpu()` and `linklayer()`.
+  - `TcMessage::class_options()` reads a class by kind, as `options()`
+    reads a qdisc: `ClassOptions::{Htb, Hfsc, Drr, Qfq}`, with
+    `HfscClassOptions` (`rt()`, `ls()`, `ul()`, each an `HfscCurve` of
+    `m1()`, `d()`, `m2()`), `DrrClassOptions::quantum()` and
+    `QfqClassOptions::{weight, lmax}`. The declarative TC tree read these
+    privately; `parse_class_options` and the per-kind parsers are public.
+  - A framed tbf's `Display` is the framed tbf: it prints `overhead`,
+    `mpu` and `linklayer atm`, and its buckets as they were given. The
+    text installed an unframed tbf, with an ATM bucket 53/48 too large.
+  - `PerHostLimiter::limit(HostMatch, rate, Option<ceil>)`: any match,
+    with a ceiling. `HostMatch` was public and no method took one, so a
+    subnet, a port or a source could not have a ceiling.
+  - `RateLimiter::new_by_index(ifindex)` and
+    `PerHostLimiter::new_by_index(ifindex, default_rate)`, as
+    `PerPeerImpairer` has. `apply`, `reconcile*` and `remove*` ask the
+    connection once what its namespace calls the index, and then are the
+    limiter made with that name, IFB included (#1002).
+- **An action takes the index it is given, and `add_action` returns the
+  one it got** (#1003). Every action builder has `.index(u32)`, tc's
+  `index N`, which `parse_params` reads and `to_params` writes: two filters
+  that name one kind and index share the action, and a filter binds to a
+  shared action made by `add_action`. Every action's parms carried index
+  0, so each filter got an action of its own. `Connection::add_action`
+  asks the kernel for its echo (`NLM_F_ECHO`) and returns the index of the
+  action it made: the one asked for, or the one the kernel picked. A
+  declared TC tree compares an index a filter's action asks for.
+- **`u32`, `basic`, `fw` and `bpf` filters carry actions** (#1004).
+  `U32Filter`, `BasicFilter`, `FwFilter` and `BpfFilter` have
+  `actions(ActionList)`, sent as `TCA_*_ACT`; only flower, matchall and
+  flow had it, so the usual IFB redirect, `u32 match … action mirred
+  egress redirect dev ifb0`, had to be written as a flower.
+  `ActionList::parse_params` reads tc's `action <kind> <words> …`, and
+  every filter's `parse_params` (flower's included, which refused
+  `action`) hands it the words from the first `action` on, so `nlink-tc
+  filter add` takes them too. A declared TC tree's u32 and fw filters
+  carry actions, in Rust and in a JSON or YAML document. A `bpf` filter
+  in direct-action mode runs no list: the kernel ignores it there.
+- **One filter by its handle, and the kernel's flush of a chain** (#1005).
+  `Connection::del_filter_by_handle` and `get_filter_by_handle` take the
+  parent, chain, protocol, priority and handle, and act on that filter
+  alone: `del_filter` names a priority, which the kernel reads as every
+  filter there, so several flowers or u32 nodes at one priority could only
+  go together. A handle or a priority of 0 is refused, since to the kernel
+  either names more than one filter. `flush_filter_chain(dev, parent,
+  chain)` empties one chain with the kernel's flush (`RTM_DELTFILTER` with
+  `tcm_info` 0); `flush_filters` empties each chain of a parent the same
+  way.
+- **tc's CONTROL words for every action, and police packet rates and
+  framing** (#1006). Every action kind that takes a verdict reads tc's
+  `goto chain N`, `jump N` and `trap`; bpf and simple take a bare verdict,
+  as tc writes them. `to_params` writes them in those words: a gact goto is
+  `goto chain N` (tc refuses `goto_chain`, which is still read), a bpf or
+  simple verdict is bare. `PoliceAction::packet_rate(per_sec, burst)` is
+  tc's `pkts_rate`/`pkts_burst`, and `overhead`, `mpu` and `linklayer` its
+  framing words, which a declared police now compares; `parse_params` reads
+  all five, and a bare exceed verdict, and refuses what tc refuses (a packet
+  rate beside a byte rate, one of the pair without the other) and framing
+  without a byte rate, which tc drops without a word.
+- **Masked flower ports, and a tunnel's source port** (#1007).
+  `FlowerFilter::src_port_masked` and `dst_port_masked` match the bits of a
+  port a mask sets, as tc's `dst_port 80/0xfff0` does, and `parse_params`
+  reads that form, both numbers as tc reads them (`0x50/0xfff0` is port
+  80). A port goes out with its mask, all-ones for an exact one, which is
+  what the kernel keeps and dumps, so a declared filter that drops a mask
+  is replaced; it compared equal to the live filter before. `enc_src_port`
+  matches a tunnel's outer UDP source port (`TCA_FLOWER_KEY_ENC_UDP_SRC_PORT`),
+  and a declared tree compares it; iproute2 has no word for it, and
+  `parse_params` reads `enc_src_port` so that `to_params` can write it.
+- **Conntrack `Update` events, and more of the entry** (#1008).
+  `ConntrackEvent::Update` is a change to an existing entry: a flow's
+  reply, a state change, a new mark, label or helper. The kernel sends
+  `IPCTNL_MSG_CT_NEW` for those as for a new entry, and both arrived as
+  `New`; the header flags tell them apart. `ConntrackEntry` gains
+  `timestamp` (`ConntrackTimestamp`: start, and stop on a destroy event;
+  needs the `nf_conntrack_timestamp` sysctl), `labels`
+  (`ConntrackLabels`, 128 bits), `helper` and `use_count`.
+  `ConntrackBuilder::labels` and `ConntrackBuilder::helper` write labels
+  and a helper on a create or an update.
+- **XFRM SA flags, lifetime limits and extended sequence numbers**
+  (#1009). `XfrmSaBuilder::flags(XfrmSaFlags)` (`nopmtudisc`,
+  `af-unspec`, …), `extra_flags(XfrmSaExtraFlags)`, `esn(window)`, which
+  sets the flag and sends the replay state the kernel requires with it,
+  and `byte_limit`, `packet_limit`, `add_expires`, `use_expires` and
+  `lifetime(XfrmLifetimeCfg)`. Every SA used to be made with no flag, no
+  limit and 32-bit sequence numbers. `SecurityAssociation` gains
+  `lifetime`, `add_time`, `use_time`, `replay_esn` (`XfrmReplayEsn`),
+  `extra_flags` and `state_flags()`; `XfrmLifetimeCfg::infinite()` is the
+  no-limit value.
+- **NFLOG group tuning, and the rest of `netlink_diag`** (#1010).
+  `Connection::<Nflog>::bind_group_with(group, &NflogGroupConfig)` sets
+  how a group delivers: `queue_threshold` (packets per batch), `timeout`,
+  `buffer_size`, `copy_range`, and the flags `sequence`,
+  `global_sequence` and `conntrack`. `configure_group` changes a group
+  that is bound. Every group used to run on the kernel's defaults, 100
+  packets or one second, so a quiet group's packet was a second late.
+  `NflogPacket` gains `seq`, `seq_global`, `conntrack` (the packet's
+  entry, a `ConntrackEntry`) and `ct_info`. A netlink socket's
+  `NetlinkSocket::flags` (`NetlinkSocketFlags`: `CAP_ACK`, `NO_ENOBUFS`,
+  `LISTEN_ALL_NSID`, …) is read by default, and `rx_ring` / `tx_ring`
+  (`NetlinkRing`) with `NetlinkFilterBuilder::show_rings`.
+  `ConntrackEntry`, `ConntrackTuple` and `ConntrackCounters` are
+  `PartialEq + Eq`.
+- **MPTCP events** (#1011). `Connection::<Mptcp>::subscribe()` joins the
+  `mptcp_pm_events` group, and `events()` / `into_events()` yield
+  `MptcpEvent`: `Created` and `Established` (`MptcpConnectionInfo`: the
+  token, the first subflow's addresses, `server_side`), `Closed`,
+  `Announced`, `Removed`, `SubflowEstablished`, `SubflowClosed` and
+  `SubflowPriority` (`MptcpSubflowInfo`: addresses, ids, backup, the
+  bound interface, the error and reset reason of a close), and
+  `ListenerCreated` / `ListenerClosed`. A userspace path manager could
+  send `announce_addr`, `del_addr`, `create_subflow` and
+  `destroy_subflow`, and had no way to learn the token they take.
+- **devlink: param, region and trap notifications** (#1012):
+  `DevlinkEvent::{NewParam, DelParam, NewRegion, DelRegion, NewTrap,
+  DelTrap}`, each read by the parser of its GET reply, and the
+  `DEVLINK_CMD_{PARAM,REGION,TRAP}_{NEW,DEL}` and
+  `DEVLINK_ATTR_REGION_SNAPSHOT_ID` constants. They were dropped.
+- **devlink: trap groups and trap policers** (#1012): `get_trap_groups`,
+  `get_trap_group(bus, device, name)`, `get_trap_policers` and
+  `get_trap_policer(bus, device, id)` read them, as `DevlinkTrapGroup`
+  (generic flag, bound policer, packet and byte counters) and
+  `DevlinkTrapPolicer` (rate, burst, drops). Their notifications arrive as
+  `DevlinkEvent::{NewTrapGroup, DelTrapGroup, NewTrapPolicer,
+  DelTrapPolicer}`; they were dropped.
+- **ethtool: MAC merge, cable tests and module firmware flash** (#1012):
+  `get_mm`/`get_mm_by_name` read the MAC merge layer (802.3 frame
+  preemption) as `MmState`, with its counters (`MmStats`) when the driver
+  keeps them, and `set_mm`/`set_mm_by_name` change it through `MmBuilder`.
+  `cable_test` and `cable_test_tdr` (`CableTestTdrBuilder`) start a test on
+  the device's PHY. Their notifications, which were `Unknown { cmd }`, are
+  `EthtoolEvent::{MmChanged, CableTest, CableTestTdr, ModuleFwFlash}`: a
+  cable test's status, each pair's result and the distance to each fault
+  (`CableTest`), a TDR test's pulse, steps and amplitudes in order
+  (`CableTestTdr`), and a firmware flash's status, message and progress
+  (`ModuleFwFlash`). The new attribute enums (`EthtoolMmAttr`,
+  `EthtoolCable*Attr`, `EthtoolModuleFwFlashAttr`) and
+  `ETHTOOL_FLAG_STATS` are public.
+- **ethtool: the remaining settings notifications have events** (#1012):
+  `EthtoolEvent::{WolChanged, EeeChanged, FecChanged, ModuleChanged,
+  PlcaChanged, DebugChanged, PrivFlagsChanged, PhyChanged}`, with the new
+  `ModulePower` (`ModulePowerModePolicy`, `ModulePowerMode`) and `Plca`
+  types. Each was `Unknown { cmd }`.
+- **MACsec XPN** (#1012): `MacsecLink::cipher_suite` and `icv_len` choose
+  the cipher at create (the kernel refuses to change it later), and
+  `MacsecSaBuilder::xpn(ssci, salt)` adds an SA to an XPN SecY with its
+  salt, its SSCI and a 64-bit packet number. `MacsecTxSa::ssci` and
+  `MacsecRxSa::ssci` read the SSCI back. A PN's width now follows the SA,
+  not its value, so a small PN on an XPN SecY, which the kernel refused,
+  goes as 64 bits. The SA examples set the key id the kernel requires,
+  and the `genl_macsec` example's apply runner deactivates its SAs before
+  deleting them; it failed at its first add.
+- **netdev: page pools and NAPI tuning** (#1012): `get_page_pool`,
+  `dump_page_pools`, `get_page_pool_stats` and `dump_page_pool_stats`
+  read a driver's page pools and, with `CONFIG_PAGE_POOL_STATS`, their
+  allocation and recycling counters; `set_napi` (Linux 6.13) sets a NAPI
+  instance's `defer_hard_irqs`, `gro_flush_timeout` and
+  `irq_suspend_timeout`, which `NetdevNapiReply` now reads back. A pool is
+  listed only when its driver names its netdev, which veth's do not.
+- **nl80211: roam, station and channel-switch events** (#1012):
+  `Nl80211Event::{Roam, NewStation, DelStation, ChannelSwitch,
+  ChannelSwitchStarted}`, the last two with a `ChannelSwitch` (frequency,
+  width, center frequencies, countdown), and the
+  `NL80211_CMD_{ROAM,CH_SWITCH_NOTIFY,CH_SWITCH_STARTED_NOTIFY}` and
+  `NL80211_ATTR_{CHANNEL_WIDTH,CENTER_FREQ1,CENTER_FREQ2,CH_SWITCH_COUNT}`
+  constants. They were dropped.
+- **Connection limit, synproxy, ct expectation and tunnel objects** (#1013).
+  Every `NFT_OBJECT_*` the kernel had at 6.12 is now an `ObjectType`, and
+  the four that read as `ObjectState::Other`, and so could not even be
+  deleted through nlink, are typed, created, read back, declared and
+  deleted:
+  - `ConnlimitObject` (`count`, `over`) and `Rule::connlimit_named`: the
+    `ct count` statement as an object, one count for every rule that names
+    it. Only in an ip, ip6 or inet table.
+  - `ObjectConfig::Synproxy(SynproxyExpr)` and `Rule::synproxy_named`
+    (`synproxy name "web"`). The kernel changes a synproxy in place, so the
+    diff updates it, as it does a quota, instead of recreating it with its
+    rules.
+  - `CtExpectObject` (protocol, family, port, timeout, size) and
+    `Rule::set_ct_expectation` (`ct expectation set "sip"`). **Its timeout
+    is in seconds, unlike nft's:** the kernel multiplies the attribute by
+    `HZ`, and nft writes milliseconds, so nft's `timeout 10m` keeps an
+    expectation 600000 s. nlink sends the seconds it is given, an object
+    nft wrote reads back with the timeout it really has, and nft lists
+    nlink's 10 s as `timeout 10ms`. An expectation with no family in an
+    inet table, which the kernel refuses with `EAFNOSUPPORT`, is refused
+    with a reason.
+  - `TunnelObject` (id, outer addresses, flow label, ports, TOS, TTL,
+    flags, and VXLAN, ERSPAN or Geneve options) and `Rule::set_tunnel`.
+  - `ObjectState::config()` is public: the configuration part of a read-back
+    state.
+
+  nft 1.1.3 has no syntax for connection limit and tunnel objects, and
+  `nft list` aborts on a table that holds one (`obj_type_name: Assertion …
+  failed`).
+
+  None of the four is an `ObjectState::Other` any more. One that a declared
+  table holds and the declaration does not have is deleted like any other
+  undeclared object (in a shared table, only if nlink created it), where
+  the diff reported it as `Blocked::UnmodelledObject`. `IpProtocol` gained
+  `From<u8>`, `u8::from`, `Hash` and, with `serde`, `Serialize`.
+- **Header existence matches, a weekly limit, and merged ports** (#1014).
+  - `Rule::match_exthdr_exists(op, kind)` and `match_exthdr_missing` are
+    nft's `tcp option sack-perm exists`, `exthdr frag missing`, `ip option
+    rr exists`, `sctp chunk data exists` and `dccp option 40 exists`: an
+    `exthdr` load with `NFT_EXTHDR_F_PRESENT`, now `Expr::Exthdr`'s
+    `present`. They read back, print and lift as nft lists them. The
+    IPv6 and IPv4 forms carry the `meta nfproto` guard nft writes in an
+    inet table.
+  - `LimitUnit::Week`: `limit rate 10/week`, which used to read back as a
+    raw expression.
+  - nlink merges what nft merges: header fields compared with values, side
+    by side, while the load fits one 32-bit register. `tcp sport 1 tcp
+    dport 2` is one 4-byte load. A `counter` between them or `!=` keeps
+    them apart; `ip saddr A ip daddr B` stays two loads, as nft 1.1.3
+    writes it too. A rule nft wrote with such a load now prints and lifts
+    as one equality per field (`tcp sport 1 tcp dport 2`, not a raw
+    payload), and lowers to the same bytes again. A rule an older nlink
+    installed as two loads is the same rule to the diff, so upgrading
+    replaces nothing.
+- **`Connection::<Devlink>::get_rates`** reads every rate object back
+  (`devlink port function rate show`): each port's leaf and each node,
+  with its `tx_share`, `tx_max` and parent (#1061). `nlink-devlink rate
+  show` prints them.
+
+### Changed
+
+- **`Connection::<FibLookup>::lookup_with_mark` is deprecated: the mark
+  never changed the answer.** `NETLINK_FIB_LOOKUP` reads the one table the
+  request names (main, for none) and does not walk the policy rules. With
+  a rule `fwmark 0x100 lookup 100`, `ip route get … mark 0x100` answers
+  from table 100 and the lookup still answers from main, as `lookup`
+  does. Use `lookup_in_table` with the table the rule selects. The docs of
+  `FibResultNl::fl_fwmark` and `for_addr_with_mark` say the same (#974).
+- **ethtool sends an interface given by index as its index** (#1012).
+  Every `Connection<Ethtool>` call that takes an `InterfaceRef` put an
+  index through an `RTM_GETLINK` to get a name and sent the name: one
+  request more, and a rename in between read another device or none. The
+  header carries `ETHTOOL_A_HEADER_DEV_INDEX` now. An index with no device
+  fails with the kernel's `ENODEV` (still `is_not_found()`).
+
+### Documentation
+
+- **Eight links in the public documentation pointed at private items** and
+  rendered as plain text on docs.rs: `Error::event_stream_active()` (six
+  places; they name `Error::is_event_stream_active` now), the
+  `config::plan` module and the `namespace::command` module. The `docs` job
+  denies `rustdoc::private_intra_doc_links` (#1017).
 
 ## [0.33.0] - 2026-10-23
 
