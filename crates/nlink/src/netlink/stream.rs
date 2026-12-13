@@ -1858,8 +1858,9 @@ mod tests {
 
         // The user→kernel GET ids are not notifications: 11 is
         // FEATURES_GET_REPLY on this side, with no event of its own, and so
-        // is 43, MM_NTF (15, PRIVFLAGS_NTF, has one since #1012).
-        for cmd in [11u8, 43] {
+        // is 42, MM_GET_REPLY (15, PRIVFLAGS_NTF, and 43, MM_NTF, have one
+        // since #1012).
+        for cmd in [11u8, 42] {
             assert!(matches!(one(cmd, &[]), E::Unknown { cmd: c } if c == cmd));
         }
         // A bit set cut short is not fatal and not `Unknown`: the getter's

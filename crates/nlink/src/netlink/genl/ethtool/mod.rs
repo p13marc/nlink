@@ -16,6 +16,9 @@
 //! - Pause/flow control
 //! - Statistics
 //! - SFP/QSFP module information
+//! - The MAC merge layer, frame preemption (`get_mm`, `set_mm`)
+//! - Cable tests, their results arriving as events (`cable_test`,
+//!   `cable_test_tdr`)
 //!
 //! # Example
 //!
@@ -190,6 +193,10 @@ pub enum EthtoolCmd {
 /// `ETHTOOL_FLAG_OMIT_REPLY`: a set or act request does not answer with
 /// its optional reply message.
 pub const ETHTOOL_FLAG_OMIT_REPLY: u32 = 1 << 1;
+
+/// `ETHTOOL_FLAG_STATS`: a get request asks for the counters the driver
+/// keeps, where the reply has them (MAC merge, pause, FEC, …).
+pub const ETHTOOL_FLAG_STATS: u32 = 1 << 2;
 
 /// Attributes for the request header (nested under ETHTOOL_A_HEADER).
 #[repr(u16)]
@@ -812,6 +819,267 @@ pub enum EthtoolPlcaAttr {
     /// Wait for a burst's next frame, in bit times (u32).
     BurstTmr = 9,
 }
+
+/// Attributes of the MAC merge layer, 802.3 frame preemption
+/// (`ETHTOOL_MSG_MM_GET`, `MM_SET`, `MM_NTF`; #1012).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolMmAttr {
+    Unspec = 0,
+    /// Request header (nested).
+    Header = 1,
+    /// The preemptible MAC is enabled (u8).
+    PmacEnabled = 2,
+    /// Sending preemptible frames is enabled (u8).
+    TxEnabled = 3,
+    /// Preemptible frames are being sent (u8).
+    TxActive = 4,
+    /// Smallest non-final fragment sent, in bytes (u32).
+    TxMinFragSize = 5,
+    /// Smallest non-final fragment received, in bytes (u32).
+    RxMinFragSize = 6,
+    /// The verification handshake is enabled (u8).
+    VerifyEnabled = 7,
+    /// The verification's state (u8, `ETHTOOL_MM_VERIFY_STATUS_*`).
+    VerifyStatus = 8,
+    /// Time between verification attempts, in ms (u32).
+    VerifyTime = 9,
+    /// The largest verify time the device takes, in ms (u32).
+    MaxVerifyTime = 10,
+    /// Counters (nested, [`EthtoolMmStatAttr`]).
+    Stats = 11,
+}
+
+/// Counters of the MAC merge layer, in [`EthtoolMmAttr::Stats`].
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolMmStatAttr {
+    Unspec = 0,
+    /// Padding.
+    Pad = 1,
+    /// aMACMergeFrameAssErrorCount (u64).
+    ReassemblyErrors = 2,
+    /// aMACMergeFrameSmdErrorCount (u64).
+    SmdErrors = 3,
+    /// aMACMergeFrameAssOkCount (u64).
+    ReassemblyOk = 4,
+    /// aMACMergeFragCountRx (u64).
+    RxFragCount = 5,
+    /// aMACMergeFragCountTx (u64).
+    TxFragCount = 6,
+    /// aMACMergeHoldCount (u64).
+    HoldCount = 7,
+}
+
+/// Attributes of a cable test request (`ETHTOOL_MSG_CABLE_TEST_ACT`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCableTestAttr {
+    Unspec = 0,
+    /// Request header (nested).
+    Header = 1,
+}
+
+/// Attributes of a cable test notification (`CABLE_TEST_NTF`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCableTestNtfAttr {
+    Unspec = 0,
+    /// Header (nested).
+    Header = 1,
+    /// Started or completed (u8).
+    Status = 2,
+    /// The results (nested, [`EthtoolCableNestAttr`]).
+    Nest = 3,
+}
+
+/// One entry of a cable test's results, in [`EthtoolCableTestNtfAttr::Nest`].
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCableNestAttr {
+    Unspec = 0,
+    /// A pair's result (nested, [`EthtoolCableResultAttr`]).
+    Result = 1,
+    /// The distance to a pair's fault (nested, [`EthtoolCableFaultLengthAttr`]).
+    FaultLength = 2,
+}
+
+/// A pair's result in a cable test.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCableResultAttr {
+    Unspec = 0,
+    /// The pair (u8, `ETHTOOL_A_CABLE_PAIR_*`).
+    Pair = 1,
+    /// The result (u8, `ETHTOOL_A_CABLE_RESULT_CODE_*`).
+    Code = 2,
+    /// What measured it (u32, `ETHTOOL_A_CABLE_INF_SRC_*`).
+    Src = 3,
+}
+
+/// The distance to a pair's fault in a cable test.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCableFaultLengthAttr {
+    Unspec = 0,
+    /// The pair (u8).
+    Pair = 1,
+    /// The distance, in cm (u32).
+    Cm = 2,
+    /// What measured it (u32).
+    Src = 3,
+}
+
+/// Attributes of a TDR cable test request (`ETHTOOL_MSG_CABLE_TEST_TDR_ACT`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCableTestTdrAttr {
+    Unspec = 0,
+    /// Request header (nested).
+    Header = 1,
+    /// What to measure (nested, [`EthtoolCableTestTdrCfgAttr`]).
+    Cfg = 2,
+}
+
+/// What a TDR cable test measures.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCableTestTdrCfgAttr {
+    Unspec = 0,
+    /// First distance, in cm (u32).
+    First = 1,
+    /// Last distance, in cm (u32).
+    Last = 2,
+    /// Step between distances, in cm (u32).
+    Step = 3,
+    /// The one pair to measure (u8).
+    Pair = 4,
+}
+
+/// Attributes of a TDR cable test notification (`CABLE_TEST_TDR_NTF`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCableTestTdrNtfAttr {
+    Unspec = 0,
+    /// Header (nested).
+    Header = 1,
+    /// Started or completed (u8).
+    Status = 2,
+    /// The measurements (nested, [`EthtoolCableTdrNestAttr`]).
+    Nest = 3,
+}
+
+/// One TDR measurement, in [`EthtoolCableTestTdrNtfAttr::Nest`].
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCableTdrNestAttr {
+    Unspec = 0,
+    /// The distances the amplitudes after it are at (nested, [`EthtoolCableStepAttr`]).
+    Step = 1,
+    /// A reflection's amplitude (nested, [`EthtoolCableAmplitudeAttr`]).
+    Amplitude = 2,
+    /// The pulse's amplitude (nested, [`EthtoolCablePulseAttr`]).
+    Pulse = 3,
+}
+
+/// The distances of a TDR measurement.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCableStepAttr {
+    Unspec = 0,
+    /// First distance, in cm (u32).
+    FirstDistance = 1,
+    /// Last distance, in cm (u32).
+    LastDistance = 2,
+    /// Step between distances, in cm (u32).
+    StepDistance = 3,
+}
+
+/// A reflection measured by TDR.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCableAmplitudeAttr {
+    Unspec = 0,
+    /// The pair (u8).
+    Pair = 1,
+    /// Amplitude, in mV (s16; the kernel spells it `_mV`).
+    Mv = 2,
+}
+
+/// The pulse a TDR measurement sent.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolCablePulseAttr {
+    Unspec = 0,
+    /// Amplitude, in mV (s16; the kernel spells it `_mV`).
+    Mv = 1,
+}
+
+/// Attributes of a module firmware flash (`ETHTOOL_MSG_MODULE_FW_FLASH_ACT`,
+/// `MODULE_FW_FLASH_NTF`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EthtoolModuleFwFlashAttr {
+    Unspec = 0,
+    /// Header (nested).
+    Header = 1,
+    /// The firmware file (string, request).
+    FileName = 2,
+    /// The module's password (u32, request).
+    Password = 3,
+    /// Where the flash is (u32, `ETHTOOL_MODULE_FW_FLASH_STATUS_*`).
+    Status = 4,
+    /// The driver's message (string).
+    StatusMsg = 5,
+    /// Work done (uint).
+    Done = 6,
+    /// Work in all (uint).
+    Total = 7,
+}
+
+// Values of the attributes above, as `include/uapi/linux/ethtool*.h` names
+// them; the UAPI audit checks each.
+pub(crate) const ETHTOOL_A_CABLE_TEST_NTF_STATUS_STARTED: u8 = 1;
+pub(crate) const ETHTOOL_A_CABLE_TEST_NTF_STATUS_COMPLETED: u8 = 2;
+pub(crate) const ETHTOOL_A_CABLE_RESULT_CODE_UNSPEC: u8 = 0;
+pub(crate) const ETHTOOL_A_CABLE_RESULT_CODE_OK: u8 = 1;
+pub(crate) const ETHTOOL_A_CABLE_RESULT_CODE_OPEN: u8 = 2;
+pub(crate) const ETHTOOL_A_CABLE_RESULT_CODE_SAME_SHORT: u8 = 3;
+pub(crate) const ETHTOOL_A_CABLE_RESULT_CODE_CROSS_SHORT: u8 = 4;
+pub(crate) const ETHTOOL_A_CABLE_RESULT_CODE_IMPEDANCE_MISMATCH: u8 = 5;
+pub(crate) const ETHTOOL_A_CABLE_RESULT_CODE_NOISE: u8 = 6;
+pub(crate) const ETHTOOL_A_CABLE_RESULT_CODE_RESOLUTION_NOT_POSSIBLE: u8 = 7;
+pub(crate) const ETHTOOL_A_CABLE_PAIR_A: u8 = 0;
+pub(crate) const ETHTOOL_A_CABLE_PAIR_B: u8 = 1;
+pub(crate) const ETHTOOL_A_CABLE_PAIR_C: u8 = 2;
+pub(crate) const ETHTOOL_A_CABLE_PAIR_D: u8 = 3;
+pub(crate) const ETHTOOL_A_CABLE_INF_SRC_TDR: u32 = 1;
+pub(crate) const ETHTOOL_A_CABLE_INF_SRC_ALCD: u32 = 2;
+pub(crate) const ETHTOOL_MM_VERIFY_STATUS_UNKNOWN: u8 = 0;
+pub(crate) const ETHTOOL_MM_VERIFY_STATUS_INITIAL: u8 = 1;
+pub(crate) const ETHTOOL_MM_VERIFY_STATUS_VERIFYING: u8 = 2;
+pub(crate) const ETHTOOL_MM_VERIFY_STATUS_SUCCEEDED: u8 = 3;
+pub(crate) const ETHTOOL_MM_VERIFY_STATUS_FAILED: u8 = 4;
+pub(crate) const ETHTOOL_MM_VERIFY_STATUS_DISABLED: u8 = 5;
+pub(crate) const ETHTOOL_MODULE_FW_FLASH_STATUS_STARTED: u32 = 1;
+pub(crate) const ETHTOOL_MODULE_FW_FLASH_STATUS_IN_PROGRESS: u32 = 2;
+pub(crate) const ETHTOOL_MODULE_FW_FLASH_STATUS_COMPLETED: u32 = 3;
+pub(crate) const ETHTOOL_MODULE_FW_FLASH_STATUS_ERROR: u32 = 4;
 
 /// Attributes for the driver's message mask (`ETHTOOL_MSG_DEBUG_*`).
 #[repr(u16)]

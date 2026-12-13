@@ -2,5 +2,4 @@
   `EthtoolEvent::{WolChanged, EeeChanged, FecChanged, ModuleChanged,
   PlcaChanged, DebugChanged, PrivFlagsChanged, PhyChanged}`, with the new
   `ModulePower` (`ModulePowerModePolicy`, `ModulePowerMode`) and `Plca`
-  types. Each was `Unknown { cmd }`. MAC merge, cable test and module
-  firmware flash notifications stay `Unknown`.
+  types. Each was `Unknown { cmd }`.

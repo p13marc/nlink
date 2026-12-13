@@ -1242,6 +1242,438 @@ pub struct Plca {
     pub burst_timer: Option<u32>,
 }
 
+/// The MAC merge layer, IEEE 802.3 clause 99 frame preemption
+/// (`ethtool --show-mm`, #1012). Times are in milliseconds, sizes in
+/// bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MmState {
+    /// Interface name.
+    pub ifname: Option<String>,
+    /// Interface index.
+    pub ifindex: Option<u32>,
+    /// The preemptible MAC is enabled: preemptible frames are received.
+    pub pmac_enabled: Option<bool>,
+    /// Sending preemptible frames is enabled (the setting).
+    pub tx_enabled: Option<bool>,
+    /// Preemptible frames are being sent (the state).
+    pub tx_active: Option<bool>,
+    /// The smallest non-final fragment sent.
+    pub tx_min_frag_size: Option<u32>,
+    /// The smallest non-final fragment received.
+    pub rx_min_frag_size: Option<u32>,
+    /// The verification handshake with the link partner is enabled.
+    pub verify_enabled: Option<bool>,
+    /// Where the verification is.
+    pub verify_status: Option<MmVerifyStatus>,
+    /// Time between verification attempts.
+    pub verify_time: Option<u32>,
+    /// The largest verify time the device takes.
+    pub max_verify_time: Option<u32>,
+    /// The counters, when the driver keeps them.
+    pub stats: Option<MmStats>,
+}
+
+/// The MAC merge layer's counters (`ethtool --include-statistics
+/// --show-mm`). A counter the driver does not keep is `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MmStats {
+    /// Frames with reassembly errors (aMACMergeFrameAssErrorCount).
+    pub reassembly_errors: Option<u64>,
+    /// Frames with an unknown SMD, or a fragment without a start
+    /// (aMACMergeFrameSmdErrorCount).
+    pub smd_errors: Option<u64>,
+    /// Frames reassembled (aMACMergeFrameAssOkCount).
+    pub reassembly_ok: Option<u64>,
+    /// Fragments received (aMACMergeFragCountRx).
+    pub rx_frag_count: Option<u64>,
+    /// Fragments sent (aMACMergeFragCountTx).
+    pub tx_frag_count: Option<u64>,
+    /// Times the MAC held preemptible traffic (aMACMergeHoldCount).
+    pub hold_count: Option<u64>,
+}
+
+/// Where the MAC merge verification is (`enum ethtool_mm_verify_status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MmVerifyStatus {
+    /// The device does not say.
+    Unknown,
+    /// Not started.
+    Initial,
+    /// Verify frames sent, waiting for a response.
+    Verifying,
+    /// The link partner answered: preemption can be used.
+    Succeeded,
+    /// No answer after the attempts allowed.
+    Failed,
+    /// Verification is off; preemption is used without it.
+    Disabled,
+    /// A value nlink does not know.
+    Other(u8),
+}
+
+impl MmVerifyStatus {
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            super::ETHTOOL_MM_VERIFY_STATUS_UNKNOWN => Self::Unknown,
+            super::ETHTOOL_MM_VERIFY_STATUS_INITIAL => Self::Initial,
+            super::ETHTOOL_MM_VERIFY_STATUS_VERIFYING => Self::Verifying,
+            super::ETHTOOL_MM_VERIFY_STATUS_SUCCEEDED => Self::Succeeded,
+            super::ETHTOOL_MM_VERIFY_STATUS_FAILED => Self::Failed,
+            super::ETHTOOL_MM_VERIFY_STATUS_DISABLED => Self::Disabled,
+            v => Self::Other(v),
+        }
+    }
+}
+
+/// What [`set_mm`](crate::netlink::Connection::set_mm) changes (`ethtool
+/// --set-mm`). Only what is set is sent.
+#[derive(Debug, Clone, Default)]
+#[must_use = "builders do nothing unless used"]
+pub struct MmBuilder {
+    pub(crate) pmac_enabled: Option<bool>,
+    pub(crate) tx_enabled: Option<bool>,
+    pub(crate) verify_enabled: Option<bool>,
+    pub(crate) verify_time: Option<u32>,
+    pub(crate) tx_min_frag_size: Option<u32>,
+}
+
+impl MmBuilder {
+    /// Create a new builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enable or disable the preemptible MAC (`pmac-enabled`).
+    pub fn pmac_enabled(mut self, on: bool) -> Self {
+        self.pmac_enabled = Some(on);
+        self
+    }
+
+    /// Enable or disable sending preemptible frames (`tx-enabled`).
+    pub fn tx_enabled(mut self, on: bool) -> Self {
+        self.tx_enabled = Some(on);
+        self
+    }
+
+    /// Enable or disable the verification handshake (`verify-enabled`).
+    pub fn verify_enabled(mut self, on: bool) -> Self {
+        self.verify_enabled = Some(on);
+        self
+    }
+
+    /// Time between verification attempts, in ms (`verify-time`); the
+    /// kernel takes 1 up to the device's `max_verify_time`.
+    pub fn verify_time(mut self, ms: u32) -> Self {
+        self.verify_time = Some(ms);
+        self
+    }
+
+    /// The smallest non-final fragment to send, in bytes
+    /// (`tx-min-frag-size`): 60, 124, 188 or 252.
+    pub fn tx_min_frag_size(mut self, bytes: u32) -> Self {
+        self.tx_min_frag_size = Some(bytes);
+        self
+    }
+}
+
+/// Whether a cable test has started or finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CableTestStatus {
+    /// The PHY started the test.
+    Started,
+    /// The test finished; the notification has its results.
+    Completed,
+    /// A value nlink does not know.
+    Other(u8),
+}
+
+impl CableTestStatus {
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            super::ETHTOOL_A_CABLE_TEST_NTF_STATUS_STARTED => Self::Started,
+            super::ETHTOOL_A_CABLE_TEST_NTF_STATUS_COMPLETED => Self::Completed,
+            v => Self::Other(v),
+        }
+    }
+}
+
+/// A twisted pair of the cable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CablePair {
+    /// Pair A.
+    A,
+    /// Pair B.
+    B,
+    /// Pair C.
+    C,
+    /// Pair D.
+    D,
+    /// A value nlink does not know.
+    Other(u8),
+}
+
+impl CablePair {
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            super::ETHTOOL_A_CABLE_PAIR_A => Self::A,
+            super::ETHTOOL_A_CABLE_PAIR_B => Self::B,
+            super::ETHTOOL_A_CABLE_PAIR_C => Self::C,
+            super::ETHTOOL_A_CABLE_PAIR_D => Self::D,
+            v => Self::Other(v),
+        }
+    }
+
+    /// The kernel's number for the pair.
+    pub fn number(self) -> u8 {
+        match self {
+            Self::A => super::ETHTOOL_A_CABLE_PAIR_A,
+            Self::B => super::ETHTOOL_A_CABLE_PAIR_B,
+            Self::C => super::ETHTOOL_A_CABLE_PAIR_C,
+            Self::D => super::ETHTOOL_A_CABLE_PAIR_D,
+            Self::Other(v) => v,
+        }
+    }
+}
+
+/// What a cable test found on a pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CableResultCode {
+    /// No result.
+    Unspec,
+    /// The pair is fine.
+    Ok,
+    /// The pair is open.
+    Open,
+    /// The pair is shorted to itself.
+    SameShort,
+    /// The pair is shorted to another pair.
+    CrossShort,
+    /// A reflection from a part of the wrong impedance.
+    ImpedanceMismatch,
+    /// Too much noise to measure.
+    Noise,
+    /// The fault cannot be placed: out of range or too close.
+    ResolutionNotPossible,
+    /// A value nlink does not know.
+    Other(u8),
+}
+
+impl CableResultCode {
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            super::ETHTOOL_A_CABLE_RESULT_CODE_UNSPEC => Self::Unspec,
+            super::ETHTOOL_A_CABLE_RESULT_CODE_OK => Self::Ok,
+            super::ETHTOOL_A_CABLE_RESULT_CODE_OPEN => Self::Open,
+            super::ETHTOOL_A_CABLE_RESULT_CODE_SAME_SHORT => Self::SameShort,
+            super::ETHTOOL_A_CABLE_RESULT_CODE_CROSS_SHORT => Self::CrossShort,
+            super::ETHTOOL_A_CABLE_RESULT_CODE_IMPEDANCE_MISMATCH => Self::ImpedanceMismatch,
+            super::ETHTOOL_A_CABLE_RESULT_CODE_NOISE => Self::Noise,
+            super::ETHTOOL_A_CABLE_RESULT_CODE_RESOLUTION_NOT_POSSIBLE => Self::ResolutionNotPossible,
+            v => Self::Other(v),
+        }
+    }
+}
+
+/// What measured a cable test's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CableInfoSource {
+    /// Time domain reflectometry.
+    Tdr,
+    /// Active link cable diagnostics, on a link that is up.
+    Alcd,
+    /// A value nlink does not know.
+    Other(u32),
+}
+
+impl CableInfoSource {
+    pub(crate) fn from_u32(v: u32) -> Self {
+        match v {
+            super::ETHTOOL_A_CABLE_INF_SRC_TDR => Self::Tdr,
+            super::ETHTOOL_A_CABLE_INF_SRC_ALCD => Self::Alcd,
+            v => Self::Other(v),
+        }
+    }
+}
+
+/// A pair's result in a cable test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CablePairResult {
+    /// The pair.
+    pub pair: CablePair,
+    /// What was found.
+    pub code: CableResultCode,
+    /// What measured it, when the PHY says.
+    pub source: Option<CableInfoSource>,
+}
+
+/// The distance to a fault on a pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CableFaultLength {
+    /// The pair.
+    pub pair: CablePair,
+    /// The distance, in cm.
+    pub cm: u32,
+    /// What measured it, when the PHY says.
+    pub source: Option<CableInfoSource>,
+}
+
+/// A cable test's notification (`ethtool --cable-test`, #1012): one when
+/// it starts, one with the results when it completes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CableTest {
+    /// Interface name.
+    pub ifname: Option<String>,
+    /// Interface index.
+    pub ifindex: Option<u32>,
+    /// Started or completed.
+    pub status: Option<CableTestStatus>,
+    /// Each pair's result, in the order the PHY reported them.
+    pub results: Vec<CablePairResult>,
+    /// The distance to each fault found.
+    pub fault_lengths: Vec<CableFaultLength>,
+}
+
+/// One entry of a TDR cable test's measurements, in the order the PHY
+/// reports them: amplitudes follow the step that places them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CableTdrEntry {
+    /// The pulse sent, in mV.
+    Pulse {
+        /// Amplitude, in mV.
+        mv: i16,
+    },
+    /// The distances of the amplitudes after it, in cm.
+    Step {
+        /// First distance.
+        first_cm: u32,
+        /// Last distance.
+        last_cm: u32,
+        /// Step between distances.
+        step_cm: u32,
+    },
+    /// A reflection's amplitude on a pair, in mV.
+    Amplitude {
+        /// The pair.
+        pair: CablePair,
+        /// Amplitude, in mV.
+        mv: i16,
+    },
+}
+
+/// A TDR cable test's notification (`ethtool --cable-test-tdr`, #1012).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CableTestTdr {
+    /// Interface name.
+    pub ifname: Option<String>,
+    /// Interface index.
+    pub ifindex: Option<u32>,
+    /// Started or completed.
+    pub status: Option<CableTestStatus>,
+    /// The measurements, in order.
+    pub entries: Vec<CableTdrEntry>,
+}
+
+/// What a TDR cable test measures (`ethtool --cable-test-tdr … first N
+/// last N step N pair N`). Distances are in cm; what is unset is the
+/// PHY's default.
+#[derive(Debug, Clone, Default)]
+#[must_use = "builders do nothing unless used"]
+pub struct CableTestTdrBuilder {
+    pub(crate) first_cm: Option<u32>,
+    pub(crate) last_cm: Option<u32>,
+    pub(crate) step_cm: Option<u32>,
+    pub(crate) pair: Option<CablePair>,
+}
+
+impl CableTestTdrBuilder {
+    /// Create a new builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The first distance to measure at, in cm.
+    pub fn first_cm(mut self, cm: u32) -> Self {
+        self.first_cm = Some(cm);
+        self
+    }
+
+    /// The last distance to measure at, in cm.
+    pub fn last_cm(mut self, cm: u32) -> Self {
+        self.last_cm = Some(cm);
+        self
+    }
+
+    /// The step between distances, in cm.
+    pub fn step_cm(mut self, cm: u32) -> Self {
+        self.step_cm = Some(cm);
+        self
+    }
+
+    /// Measure one pair only.
+    pub fn pair(mut self, pair: CablePair) -> Self {
+        self.pair = Some(pair);
+        self
+    }
+}
+
+/// Where a module firmware flash is (`enum ethtool_module_fw_flash_status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ModuleFwFlashStatus {
+    /// The flash started.
+    Started,
+    /// The flash is going on; `done` and `total` say how far.
+    InProgress,
+    /// The flash completed.
+    Completed,
+    /// The flash stopped on an error; the message says which.
+    Error,
+    /// A value nlink does not know.
+    Other(u32),
+}
+
+impl ModuleFwFlashStatus {
+    pub(crate) fn from_u32(v: u32) -> Self {
+        match v {
+            super::ETHTOOL_MODULE_FW_FLASH_STATUS_STARTED => Self::Started,
+            super::ETHTOOL_MODULE_FW_FLASH_STATUS_IN_PROGRESS => Self::InProgress,
+            super::ETHTOOL_MODULE_FW_FLASH_STATUS_COMPLETED => Self::Completed,
+            super::ETHTOOL_MODULE_FW_FLASH_STATUS_ERROR => Self::Error,
+            v => Self::Other(v),
+        }
+    }
+}
+
+/// A module firmware flash's progress (`MODULE_FW_FLASH_NTF`, #1012).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ModuleFwFlash {
+    /// Interface name.
+    pub ifname: Option<String>,
+    /// Interface index.
+    pub ifindex: Option<u32>,
+    /// Where the flash is.
+    pub status: Option<ModuleFwFlashStatus>,
+    /// The driver's message.
+    pub message: Option<String>,
+    /// Work done, in the driver's units.
+    pub done: Option<u64>,
+    /// Work in all, in the same units.
+    pub total: Option<u64>,
+}
+
 /// Ethtool event received from the monitor multicast group.
 ///
 /// Each carries what the matching getter returns, as the kernel sends it
@@ -1369,8 +1801,38 @@ pub enum EthtoolEvent {
         /// What `get_phys` returns for it.
         phy: PhyInfo,
     },
-    /// Unknown or unhandled event: the MAC merge (`MM_NTF`), cable test
-    /// and module firmware flash notifications, which nlink has no API for.
+    /// The MAC merge layer's settings changed (`MM_NTF`, #1012).
+    MmChanged {
+        /// Interface name.
+        ifname: Option<String>,
+        /// What [`get_mm`](crate::netlink::Connection::get_mm) returns, without
+        /// the counters.
+        mm: MmState,
+    },
+    /// A cable test started or completed (`CABLE_TEST_NTF`, #1012).
+    CableTest {
+        /// Interface name.
+        ifname: Option<String>,
+        /// The test, with its results once it completes.
+        test: CableTest,
+    },
+    /// A TDR cable test started or completed (`CABLE_TEST_TDR_NTF`,
+    /// #1012).
+    CableTestTdr {
+        /// Interface name.
+        ifname: Option<String>,
+        /// The test, with its measurements once it completes.
+        tdr: CableTestTdr,
+    },
+    /// A module firmware flash's progress (`MODULE_FW_FLASH_NTF`, #1012).
+    ModuleFwFlash {
+        /// Interface name.
+        ifname: Option<String>,
+        /// Where the flash is.
+        flash: ModuleFwFlash,
+    },
+    /// A notification nlink has no event for, by its kernel→user message
+    /// id.
     Unknown {
         /// Command that generated this event.
         cmd: u8,

@@ -4,13 +4,18 @@
 //! settings using the ethtool netlink interface.
 
 use super::{
-    ETHTOOL_FLAG_OMIT_REPLY, ETHTOOL_GENL_NAME, ETHTOOL_GENL_VERSION, ETHTOOL_MCGRP_MONITOR, EthtoolBitsetAttr,
+    ETHTOOL_FLAG_OMIT_REPLY, ETHTOOL_FLAG_STATS, ETHTOOL_GENL_NAME, ETHTOOL_GENL_VERSION,
+    ETHTOOL_MCGRP_MONITOR, EthtoolBitsetAttr,
     EthtoolChannelsAttr, EthtoolCmd, EthtoolCoalesceAttr, EthtoolEeeAttr, EthtoolFeaturesAttr,
     EthtoolFecAttr, EthtoolHeaderAttr, EthtoolLinkinfoAttr, EthtoolLinkmodesAttr,
     EthtoolLinkstateAttr, EthtoolModuleEepromAttr, EthtoolPauseAttr, EthtoolRingsAttr,
     EthtoolRssAttr, EthtoolStatsAttr, EthtoolStatsGrpAttr, EthtoolStringAttr,
     EthtoolPhyAttr, EthtoolStringSet, EthtoolStringsetAttr, EthtoolStrsetAttr, EthtoolTsinfoAttr,
     EthtoolWolAttr, EthtoolModuleAttr, EthtoolPlcaAttr, EthtoolDebugAttr, EthtoolPrivflagsAttr,
+    EthtoolMmAttr, EthtoolMmStatAttr, EthtoolCableTestNtfAttr, EthtoolCableNestAttr,
+    EthtoolCableResultAttr, EthtoolCableFaultLengthAttr, EthtoolCableTestTdrAttr,
+    EthtoolCableTestTdrCfgAttr, EthtoolCableTestTdrNtfAttr, EthtoolCableTdrNestAttr,
+    EthtoolCableStepAttr, EthtoolCableAmplitudeAttr, EthtoolCablePulseAttr, EthtoolModuleFwFlashAttr,
     WOL_MODE_NAMES,
     bitset::EthtoolBitset,
     stats_group, types::*,
@@ -79,6 +84,112 @@ const ETHTOOL_MSG_FEC_NTF: u8 = 31;
 const ETHTOOL_MSG_MODULE_NTF: u8 = 36;
 const ETHTOOL_MSG_PLCA_NTF: u8 = 41;
 const ETHTOOL_MSG_PHY_NTF: u8 = 46;
+const ETHTOOL_MSG_CABLE_TEST_NTF: u8 = 27;
+const ETHTOOL_MSG_CABLE_TEST_TDR_NTF: u8 = 28;
+const ETHTOOL_MSG_MM_NTF: u8 = 43;
+const ETHTOOL_MSG_MODULE_FW_FLASH_NTF: u8 = 44;
+
+/// A u32 attribute, if it has its four bytes.
+fn ne_u32(p: &[u8]) -> Option<u32> {
+    p.get(..4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()))
+}
+
+/// A `uint` attribute (`nla_put_uint`), or a u64 one: eight bytes, or
+/// four when the value fits.
+fn ne_uint(p: &[u8]) -> Option<u64> {
+    match p.len() {
+        8.. => Some(u64::from_ne_bytes(p[..8].try_into().unwrap())),
+        4..=7 => ne_u32(p).map(u64::from),
+        _ => None,
+    }
+}
+
+/// An s16 attribute in mV, if it has its two bytes.
+fn ne_mv(p: &[u8]) -> Option<i16> {
+    p.get(..2).map(|b| i16::from_ne_bytes([b[0], b[1]]))
+}
+
+/// `ETHTOOL_A_CABLE_NEST_RESULT`: a pair and its code. The kernel sends
+/// both; an entry without one says nothing.
+fn cable_result(entry: &[u8]) -> Option<CablePairResult> {
+    let (mut pair, mut code, mut source) = (None, None, None);
+    for (kind, v) in AttrIter::new(entry) {
+        match kind {
+            k if k == EthtoolCableResultAttr::Pair as u16 => pair = v.first().copied(),
+            k if k == EthtoolCableResultAttr::Code as u16 => code = v.first().copied(),
+            k if k == EthtoolCableResultAttr::Src as u16 => source = ne_u32(v).map(CableInfoSource::from_u32),
+            _ => {}
+        }
+    }
+    Some(CablePairResult {
+        pair: CablePair::from_u8(pair?),
+        code: CableResultCode::from_u8(code?),
+        source,
+    })
+}
+
+/// `ETHTOOL_A_CABLE_NEST_FAULT_LENGTH`: a pair and the distance to its
+/// fault.
+fn cable_fault_length(entry: &[u8]) -> Option<CableFaultLength> {
+    let (mut pair, mut cm, mut source) = (None, None, None);
+    for (kind, v) in AttrIter::new(entry) {
+        match kind {
+            k if k == EthtoolCableFaultLengthAttr::Pair as u16 => pair = v.first().copied(),
+            k if k == EthtoolCableFaultLengthAttr::Cm as u16 => cm = ne_u32(v),
+            k if k == EthtoolCableFaultLengthAttr::Src as u16 => {
+                source = ne_u32(v).map(CableInfoSource::from_u32);
+            }
+            _ => {}
+        }
+    }
+    Some(CableFaultLength {
+        pair: CablePair::from_u8(pair?),
+        cm: cm?,
+        source,
+    })
+}
+
+/// One entry of `ETHTOOL_A_CABLE_TEST_TDR_NTF_NEST`; `None` for one that
+/// lacks a value, or of a kind nlink does not know.
+fn tdr_entry(kind: u16, entry: &[u8]) -> Option<CableTdrEntry> {
+    match kind {
+        k if k == EthtoolCableTdrNestAttr::Pulse as u16 => {
+            let (_, v) = AttrIter::new(entry).find(|&(k, _)| k == EthtoolCablePulseAttr::Mv as u16)?;
+            Some(CableTdrEntry::Pulse { mv: ne_mv(v)? })
+        }
+        k if k == EthtoolCableTdrNestAttr::Step as u16 => {
+            let (mut first, mut last, mut step) = (None, None, None);
+            for (kind, v) in AttrIter::new(entry) {
+                match kind {
+                    k if k == EthtoolCableStepAttr::FirstDistance as u16 => first = ne_u32(v),
+                    k if k == EthtoolCableStepAttr::LastDistance as u16 => last = ne_u32(v),
+                    k if k == EthtoolCableStepAttr::StepDistance as u16 => step = ne_u32(v),
+                    _ => {}
+                }
+            }
+            Some(CableTdrEntry::Step {
+                first_cm: first?,
+                last_cm: last?,
+                step_cm: step?,
+            })
+        }
+        k if k == EthtoolCableTdrNestAttr::Amplitude as u16 => {
+            let (mut pair, mut mv) = (None, None);
+            for (kind, v) in AttrIter::new(entry) {
+                match kind {
+                    k if k == EthtoolCableAmplitudeAttr::Pair as u16 => pair = v.first().copied(),
+                    k if k == EthtoolCableAmplitudeAttr::Mv as u16 => mv = ne_mv(v),
+                    _ => {}
+                }
+            }
+            Some(CableTdrEntry::Amplitude {
+                pair: CablePair::from_u8(pair?),
+                mv: mv?,
+            })
+        }
+        _ => None,
+    }
+}
 
 impl AsyncProtocolInit for Ethtool {
     async fn resolve_async(socket: &NetlinkSocket) -> Result<Self> {
@@ -1902,6 +2013,144 @@ impl Connection<Ethtool> {
     }
 
     // =========================================================================
+    // MAC merge (ethtool --show-mm / --set-mm)
+    // =========================================================================
+
+    /// Read the MAC merge layer, 802.3 frame preemption (`ethtool
+    /// --include-statistics --show-mm`, #1012), with its counters when the
+    /// driver keeps them. A device without one is `is_not_supported()`.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_mm"))]
+    pub async fn get_mm(&self, iface: impl Into<InterfaceRef>) -> Result<MmState> {
+        let iface = iface.into();
+        self.get_mm_at(Dev::from(&iface)).await
+    }
+
+    /// Read the MAC merge layer by interface name.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_mm_by_name"))]
+    pub async fn get_mm_by_name(&self, ifname: &str) -> Result<MmState> {
+        self.get_mm_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_mm_at(&self, ifname: Dev<'_>) -> Result<MmState> {
+        let response = self
+            .ethtool_doit(EthtoolCmd::MmGet, EthtoolMmAttr::Header as u16, ETHTOOL_FLAG_STATS, ifname, |_| {})
+            .await?;
+        let mut mm = MmState::default();
+        if response.len() >= GENL_HDRLEN {
+            Self::parse_mm(&response[GENL_HDRLEN..], &mut mm)?;
+        }
+        Ok(mm)
+    }
+
+    /// Change the MAC merge layer (`ethtool --set-mm`, #1012). Only what
+    /// the builder sets is sent.
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let conn = nlink::Connection::<nlink::netlink::Ethtool>::new_async().await?;
+    /// // Preempt once the link partner answers the verification.
+    /// conn.set_mm("eth0", |m| m.pmac_enabled(true).tx_enabled(true).verify_enabled(true)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "set_mm"))]
+    pub async fn set_mm(
+        &self,
+        iface: impl Into<InterfaceRef>,
+        configure: impl FnOnce(MmBuilder) -> MmBuilder,
+    ) -> Result<()> {
+        let iface = iface.into();
+        self.set_mm_at(Dev::from(&iface), configure).await
+    }
+
+    /// Change the MAC merge layer by interface name.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "set_mm_by_name"))]
+    pub async fn set_mm_by_name(
+        &self,
+        ifname: &str,
+        configure: impl FnOnce(MmBuilder) -> MmBuilder,
+    ) -> Result<()> {
+        self.set_mm_at(Dev::Name(ifname), configure).await
+    }
+
+    async fn set_mm_at(
+        &self,
+        ifname: Dev<'_>,
+        configure: impl FnOnce(MmBuilder) -> MmBuilder,
+    ) -> Result<()> {
+        let config = configure(MmBuilder::new());
+        self.ethtool_set(EthtoolCmd::MmSet, ifname, move |builder| {
+            for (attr, on) in [
+                (EthtoolMmAttr::VerifyEnabled, config.verify_enabled),
+                (EthtoolMmAttr::TxEnabled, config.tx_enabled),
+                (EthtoolMmAttr::PmacEnabled, config.pmac_enabled),
+            ] {
+                if let Some(on) = on {
+                    builder.append_attr_u8(attr as u16, on as u8);
+                }
+            }
+            if let Some(ms) = config.verify_time {
+                builder.append_attr_u32(EthtoolMmAttr::VerifyTime as u16, ms);
+            }
+            if let Some(bytes) = config.tx_min_frag_size {
+                builder.append_attr_u32(EthtoolMmAttr::TxMinFragSize as u16, bytes);
+            }
+        })
+        .await
+    }
+
+    // =========================================================================
+    // Cable test (ethtool --cable-test / --cable-test-tdr)
+    // =========================================================================
+
+    /// Start a cable test on the device's PHY (`ethtool --cable-test`,
+    /// #1012). The results come as [`EthtoolEvent::CableTest`]: one event
+    /// when it starts, one with each pair's result when it completes, on a
+    /// connection subscribed to the monitor group before this call. A
+    /// device without a PHY is `is_not_supported()`; the link goes down
+    /// while the test runs.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "cable_test"))]
+    pub async fn cable_test(&self, iface: impl Into<InterfaceRef>) -> Result<()> {
+        let iface = iface.into();
+        self.ethtool_set(EthtoolCmd::CableTestAct, Dev::from(&iface), |_| {}).await
+    }
+
+    /// Start a time domain reflectometry test on the device's PHY
+    /// (`ethtool --cable-test-tdr`, #1012). The measurements come as
+    /// [`EthtoolEvent::CableTestTdr`], as for [`cable_test`](Self::cable_test).
+    /// What the builder leaves unset is the PHY's default.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "cable_test_tdr"))]
+    pub async fn cable_test_tdr(
+        &self,
+        iface: impl Into<InterfaceRef>,
+        configure: impl FnOnce(CableTestTdrBuilder) -> CableTestTdrBuilder,
+    ) -> Result<()> {
+        let iface = iface.into();
+        let config = configure(CableTestTdrBuilder::new());
+        self.ethtool_set(EthtoolCmd::CableTestTdrAct, Dev::from(&iface), move |builder| {
+            let CableTestTdrBuilder { first_cm, last_cm, step_cm, pair } = config;
+            if first_cm.is_none() && last_cm.is_none() && step_cm.is_none() && pair.is_none() {
+                return;
+            }
+            let cfg = builder.nest_start(EthtoolCableTestTdrAttr::Cfg as u16 | NLA_F_NESTED);
+            for (attr, cm) in [
+                (EthtoolCableTestTdrCfgAttr::First, first_cm),
+                (EthtoolCableTestTdrCfgAttr::Last, last_cm),
+                (EthtoolCableTestTdrCfgAttr::Step, step_cm),
+            ] {
+                if let Some(cm) = cm {
+                    builder.append_attr_u32(attr as u16, cm);
+                }
+            }
+            if let Some(pair) = pair {
+                builder.append_attr_u8(EthtoolCableTestTdrCfgAttr::Pair as u16, pair.number());
+            }
+            builder.nest_end(cfg);
+        })
+        .await
+    }
+
+    // =========================================================================
     // Module EEPROM (ethtool -m)
     // =========================================================================
 
@@ -2095,7 +2344,7 @@ impl Connection<Ethtool> {
     /// sent as a dump, ethtool answered for every device and the first,
     /// `lo`, was kept, whatever the name (#773).
     async fn ethtool_stats_get(&self, ifname: Dev<'_>) -> Result<Vec<u8>> {
-        self.ethtool_doit(EthtoolCmd::StatsGet, EthtoolStatsAttr::Header as u16, ifname, |builder| {
+        self.ethtool_doit(EthtoolCmd::StatsGet, EthtoolStatsAttr::Header as u16, 0, ifname, |builder| {
             // Groups bitset (compact, no-mask): the 4 standardized groups
             // (bits 0..=3 set => 0x0F).
             let groups = builder.nest_start(EthtoolStatsAttr::Groups as u16 | NLA_F_NESTED);
@@ -2278,6 +2527,38 @@ impl Connection<Ethtool> {
             ETHTOOL_MSG_PHY_NTF => EthtoolEvent::PhyChanged {
                 phy: phy_from_reply(attrs),
             },
+            ETHTOOL_MSG_MM_NTF => {
+                let mut mm = MmState::default();
+                skipped(cmd, Self::parse_mm(attrs, &mut mm))?;
+                EthtoolEvent::MmChanged {
+                    ifname: mm.ifname.clone(),
+                    mm,
+                }
+            }
+            ETHTOOL_MSG_CABLE_TEST_NTF => {
+                let mut test = CableTest::default();
+                skipped(cmd, Self::parse_cable_test(attrs, &mut test))?;
+                EthtoolEvent::CableTest {
+                    ifname: test.ifname.clone(),
+                    test,
+                }
+            }
+            ETHTOOL_MSG_CABLE_TEST_TDR_NTF => {
+                let mut tdr = CableTestTdr::default();
+                skipped(cmd, Self::parse_cable_test_tdr(attrs, &mut tdr))?;
+                EthtoolEvent::CableTestTdr {
+                    ifname: tdr.ifname.clone(),
+                    tdr,
+                }
+            }
+            ETHTOOL_MSG_MODULE_FW_FLASH_NTF => {
+                let mut flash = ModuleFwFlash::default();
+                skipped(cmd, Self::parse_module_fw_flash(attrs, &mut flash))?;
+                EthtoolEvent::ModuleFwFlash {
+                    ifname: flash.ifname.clone(),
+                    flash,
+                }
+            }
             cmd => EthtoolEvent::Unknown { cmd },
         })
     }
@@ -2338,6 +2619,117 @@ impl Connection<Ethtool> {
         Ok(())
     }
 
+    /// `ETHTOOL_MSG_MM_GET_REPLY` and `MM_NTF`.
+    pub(crate) fn parse_mm(data: &[u8], mm: &mut MmState) -> Result<()> {
+        let flag = |p: &[u8]| p.first().map(|&b| b != 0);
+        for (attr_type, payload) in AttrIter::new(data) {
+            match attr_type & !NLA_F_NESTED {
+                t if t == EthtoolMmAttr::Header as u16 => {
+                    Self::parse_header(payload, &mut mm.ifname, &mut mm.ifindex)?;
+                }
+                t if t == EthtoolMmAttr::PmacEnabled as u16 => mm.pmac_enabled = flag(payload),
+                t if t == EthtoolMmAttr::TxEnabled as u16 => mm.tx_enabled = flag(payload),
+                t if t == EthtoolMmAttr::TxActive as u16 => mm.tx_active = flag(payload),
+                t if t == EthtoolMmAttr::TxMinFragSize as u16 => mm.tx_min_frag_size = ne_u32(payload),
+                t if t == EthtoolMmAttr::RxMinFragSize as u16 => mm.rx_min_frag_size = ne_u32(payload),
+                t if t == EthtoolMmAttr::VerifyEnabled as u16 => mm.verify_enabled = flag(payload),
+                t if t == EthtoolMmAttr::VerifyStatus as u16 => {
+                    mm.verify_status = payload.first().map(|&b| MmVerifyStatus::from_u8(b));
+                }
+                t if t == EthtoolMmAttr::VerifyTime as u16 => mm.verify_time = ne_u32(payload),
+                t if t == EthtoolMmAttr::MaxVerifyTime as u16 => mm.max_verify_time = ne_u32(payload),
+                t if t == EthtoolMmAttr::Stats as u16 => {
+                    let mut stats = MmStats::default();
+                    for (kind, value) in AttrIter::new(payload) {
+                        use EthtoolMmStatAttr as S;
+                        let slot = match kind {
+                            k if k == S::ReassemblyErrors as u16 => &mut stats.reassembly_errors,
+                            k if k == S::SmdErrors as u16 => &mut stats.smd_errors,
+                            k if k == S::ReassemblyOk as u16 => &mut stats.reassembly_ok,
+                            k if k == S::RxFragCount as u16 => &mut stats.rx_frag_count,
+                            k if k == S::TxFragCount as u16 => &mut stats.tx_frag_count,
+                            k if k == S::HoldCount as u16 => &mut stats.hold_count,
+                            _ => continue,
+                        };
+                        *slot = ne_uint(value);
+                    }
+                    mm.stats = Some(stats);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `CABLE_TEST_NTF`: the status, then, once completed, a nest of each
+    /// pair's result and the distance to each fault.
+    pub(crate) fn parse_cable_test(data: &[u8], test: &mut CableTest) -> Result<()> {
+        for (attr_type, payload) in AttrIter::new(data) {
+            match attr_type & !NLA_F_NESTED {
+                t if t == EthtoolCableTestNtfAttr::Header as u16 => {
+                    Self::parse_header(payload, &mut test.ifname, &mut test.ifindex)?;
+                }
+                t if t == EthtoolCableTestNtfAttr::Status as u16 => {
+                    test.status = payload.first().map(|&b| CableTestStatus::from_u8(b));
+                }
+                t if t == EthtoolCableTestNtfAttr::Nest as u16 => {
+                    for (kind, entry) in AttrIter::new(payload) {
+                        if kind == EthtoolCableNestAttr::Result as u16 {
+                            test.results.extend(cable_result(entry));
+                        } else if kind == EthtoolCableNestAttr::FaultLength as u16 {
+                            test.fault_lengths.extend(cable_fault_length(entry));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `CABLE_TEST_TDR_NTF`: the status, then, once completed, the pulse,
+    /// steps and amplitudes in the order the PHY reported them.
+    pub(crate) fn parse_cable_test_tdr(data: &[u8], tdr: &mut CableTestTdr) -> Result<()> {
+        for (attr_type, payload) in AttrIter::new(data) {
+            match attr_type & !NLA_F_NESTED {
+                t if t == EthtoolCableTestTdrNtfAttr::Header as u16 => {
+                    Self::parse_header(payload, &mut tdr.ifname, &mut tdr.ifindex)?;
+                }
+                t if t == EthtoolCableTestTdrNtfAttr::Status as u16 => {
+                    tdr.status = payload.first().map(|&b| CableTestStatus::from_u8(b));
+                }
+                t if t == EthtoolCableTestTdrNtfAttr::Nest as u16 => {
+                    let entries = AttrIter::new(payload).filter_map(|(kind, entry)| tdr_entry(kind, entry));
+                    tdr.entries.extend(entries);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `MODULE_FW_FLASH_NTF`.
+    pub(crate) fn parse_module_fw_flash(data: &[u8], flash: &mut ModuleFwFlash) -> Result<()> {
+        for (attr_type, payload) in AttrIter::new(data) {
+            match attr_type & !NLA_F_NESTED {
+                t if t == EthtoolModuleFwFlashAttr::Header as u16 => {
+                    Self::parse_header(payload, &mut flash.ifname, &mut flash.ifindex)?;
+                }
+                t if t == EthtoolModuleFwFlashAttr::Status as u16 => {
+                    flash.status = ne_u32(payload).map(ModuleFwFlashStatus::from_u32);
+                }
+                t if t == EthtoolModuleFwFlashAttr::StatusMsg as u16 => {
+                    flash.message = Some(String::from_utf8_lossy(payload).trim_end_matches('\0').to_string());
+                }
+                // `nla_put_uint`: 4 bytes when the value fits, else 8.
+                t if t == EthtoolModuleFwFlashAttr::Done as u16 => flash.done = ne_uint(payload),
+                t if t == EthtoolModuleFwFlashAttr::Total as u16 => flash.total = ne_uint(payload),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Parse the common header (interface name and index).
     pub(crate) fn parse_header(
         data: &[u8],
@@ -2386,7 +2778,7 @@ impl Connection<Ethtool> {
         build_attrs: impl FnOnce(&mut MessageBuilder),
     ) -> Result<Vec<u8>> {
         // ETHTOOL_A_*_HEADER = 1, for every message but STATS.
-        self.ethtool_doit(cmd, 1, ifname, build_attrs).await
+        self.ethtool_doit(cmd, 1, 0, ifname, build_attrs).await
     }
 
     /// An ethtool GET for one device, as a `doit`, with its header in
@@ -2396,6 +2788,7 @@ impl Connection<Ethtool> {
         &self,
         cmd: EthtoolCmd,
         header: u16,
+        header_flags: u32,
         ifname: Dev<'_>,
         build_attrs: impl FnOnce(&mut MessageBuilder),
     ) -> Result<Vec<u8>> {
@@ -2408,6 +2801,9 @@ impl Connection<Ethtool> {
 
         let header_token = builder.nest_start(header | NLA_F_NESTED);
         ifname.append_to(&mut builder);
+        if header_flags != 0 {
+            builder.append_attr_u32(EthtoolHeaderAttr::Flags as u16, header_flags);
+        }
         builder.nest_end(header_token);
 
         build_attrs(&mut builder);
@@ -2937,9 +3333,166 @@ mod notification_tests {
             panic!("a PhyChanged");
         };
         assert_eq!((phy.ifindex, phy.index), (Some(7), 4));
-        // MM_NTF (43): no API for MAC merge yet.
-        assert!(matches!(parse(43, &header()), Some(EthtoolEvent::Unknown { cmd: 43 })));
+        // An id with no event of its own stays Unknown.
+        assert!(matches!(parse(99, &header()), Some(EthtoolEvent::Unknown { cmd: 99 })));
         // A message mask notification without its mask is skipped.
         assert!(parse(8, &header()).is_none(), "{:?}", parse(8, &header()));
+    }
+
+    /// MM_NTF (43) and the MM_GET reply (42): ETHTOOL_A_MM_PMAC_ENABLED (2),
+    /// TX_ENABLED (3), TX_ACTIVE (4) u8; TX_MIN_FRAG_SIZE (5),
+    /// RX_MIN_FRAG_SIZE (6) u32; VERIFY_ENABLED (7), VERIFY_STATUS (8) u8;
+    /// VERIFY_TIME (9), MAX_VERIFY_TIME (10) u32; STATS (11), a nest of
+    /// ETHTOOL_A_MM_STAT_PAD (1) and REASSEMBLY_ERRORS (2) … HOLD_COUNT (7),
+    /// u64. ETHTOOL_MM_VERIFY_STATUS_SUCCEEDED is 3.
+    #[test]
+    fn a_mac_merge_notification_and_reply_read_as_the_header_lays_them_out() {
+        let settings = [
+            header(),
+            nla(2, &[1]),
+            nla(3, &[1]),
+            nla(4, &[0]),
+            nla(5, &60u32.to_ne_bytes()),
+            nla(6, &124u32.to_ne_bytes()),
+            nla(7, &[1]),
+            nla(8, &[3]),
+            nla(9, &10u32.to_ne_bytes()),
+            nla(10, &128u32.to_ne_bytes()),
+        ]
+        .concat();
+        let Some(EthtoolEvent::MmChanged { ifname, mm }) = parse(43, &settings) else {
+            panic!("message 43 is MM_NTF");
+        };
+        assert_eq!((ifname.as_deref(), mm.ifindex), (Some("sfp0"), Some(7)));
+        assert_eq!((mm.pmac_enabled, mm.tx_enabled, mm.tx_active), (Some(true), Some(true), Some(false)));
+        assert_eq!((mm.tx_min_frag_size, mm.rx_min_frag_size), (Some(60), Some(124)));
+        assert_eq!((mm.verify_enabled, mm.verify_status), (Some(true), Some(MmVerifyStatus::Succeeded)));
+        assert_eq!((mm.verify_time, mm.max_verify_time, mm.stats), (Some(10), Some(128), None));
+        // The reply to a get that asked for counters has them. A counter
+        // the driver does not keep is not sent.
+        let stats = [
+            nla(1, &[]),
+            nla(2, &1u64.to_ne_bytes()),
+            nla(3, &2u64.to_ne_bytes()),
+            nla(4, &3u64.to_ne_bytes()),
+            nla(5, &4u64.to_ne_bytes()),
+            nla(7, &6u64.to_ne_bytes()),
+        ]
+        .concat();
+        let reply = [settings, nla(11 | NESTED, &stats)].concat();
+        let mut mm = MmState::default();
+        Connection::<Ethtool>::parse_mm(&reply, &mut mm).unwrap();
+        let stats = mm.stats.expect("the reply has counters");
+        assert_eq!(
+            (stats.reassembly_errors, stats.smd_errors, stats.reassembly_ok),
+            (Some(1), Some(2), Some(3))
+        );
+        assert_eq!((stats.rx_frag_count, stats.tx_frag_count, stats.hold_count), (Some(4), None, Some(6)));
+        // A status the kernel adds later is kept as its number.
+        let Some(EthtoolEvent::MmChanged { mm, .. }) = parse(43, &[header(), nla(8, &[9])].concat()) else {
+            panic!("an MmChanged");
+        };
+        assert_eq!(mm.verify_status, Some(MmVerifyStatus::Other(9)));
+    }
+
+    /// CABLE_TEST_NTF (27): ETHTOOL_A_CABLE_TEST_NTF_STATUS (2) u8, COMPLETED
+    /// = 2; NEST (3) of ETHTOOL_A_CABLE_NEST_RESULT (1) {PAIR (1) u8, CODE
+    /// (2) u8, SRC (3) u32} and FAULT_LENGTH (2) {PAIR (1) u8, CM (2) u32,
+    /// SRC (3) u32}. Pairs A..D are 0..3; codes OK 1, OPEN 2, CROSS_SHORT 4;
+    /// sources TDR 1, ALCD 2.
+    #[test]
+    fn a_cable_test_notification_has_each_pairs_result_and_fault() {
+        let results = [
+            nla(1 | NESTED, &[nla(1, &[0]), nla(2, &[2]), nla(3, &1u32.to_ne_bytes())].concat()),
+            nla(1 | NESTED, &[nla(1, &[1]), nla(2, &[1])].concat()),
+            nla(1 | NESTED, &[nla(1, &[3]), nla(2, &[4])].concat()),
+            nla(
+                2 | NESTED,
+                &[nla(1, &[0]), nla(2, &250u32.to_ne_bytes()), nla(3, &2u32.to_ne_bytes())].concat(),
+            ),
+        ]
+        .concat();
+        let attrs = [header(), nla(2, &[2]), nla(3 | NESTED, &results)].concat();
+        let Some(EthtoolEvent::CableTest { ifname, test }) = parse(27, &attrs) else {
+            panic!("message 27 is CABLE_TEST_NTF");
+        };
+        assert_eq!((ifname.as_deref(), test.status), (Some("sfp0"), Some(CableTestStatus::Completed)));
+        let results: Vec<_> = test.results.iter().map(|r| (r.pair, r.code, r.source)).collect();
+        assert_eq!(
+            results,
+            [
+                (CablePair::A, CableResultCode::Open, Some(CableInfoSource::Tdr)),
+                (CablePair::B, CableResultCode::Ok, None),
+                (CablePair::D, CableResultCode::CrossShort, None),
+            ]
+        );
+        let faults: Vec<_> = test.fault_lengths.iter().map(|f| (f.pair, f.cm, f.source)).collect();
+        assert_eq!(faults, [(CablePair::A, 250, Some(CableInfoSource::Alcd))]);
+        // The first notification only says it started (1).
+        let Some(EthtoolEvent::CableTest { test, .. }) = parse(27, &[header(), nla(2, &[1])].concat()) else {
+            panic!("a CableTest");
+        };
+        assert_eq!((test.status, test.results.len()), (Some(CableTestStatus::Started), 0));
+    }
+
+    /// CABLE_TEST_TDR_NTF (28): STATUS (2), NEST (3) of
+    /// ETHTOOL_A_CABLE_TDR_NEST_STEP (1) {FIRST_DISTANCE (1), LAST_DISTANCE
+    /// (2), STEP_DISTANCE (3), u32}, AMPLITUDE (2) {PAIR (1) u8, mV (2)
+    /// s16} and PULSE (3) {mV (1) s16}.
+    #[test]
+    fn a_tdr_notification_keeps_the_pulse_steps_and_amplitudes_in_order() {
+        let step = [
+            nla(1, &100u32.to_ne_bytes()),
+            nla(2, &500u32.to_ne_bytes()),
+            nla(3, &100u32.to_ne_bytes()),
+        ]
+        .concat();
+        let nest = [
+            nla(3 | NESTED, &nla(1, &1000i16.to_ne_bytes())),
+            nla(1 | NESTED, &step),
+            nla(2 | NESTED, &[nla(1, &[0]), nla(2, &(-12i16).to_ne_bytes())].concat()),
+            nla(2 | NESTED, &[nla(1, &[2]), nla(2, &40i16.to_ne_bytes())].concat()),
+        ]
+        .concat();
+        let attrs = [header(), nla(2, &[2]), nla(3 | NESTED, &nest)].concat();
+        let Some(EthtoolEvent::CableTestTdr { ifname, tdr }) = parse(28, &attrs) else {
+            panic!("message 28 is CABLE_TEST_TDR_NTF");
+        };
+        assert_eq!((ifname.as_deref(), tdr.status), (Some("sfp0"), Some(CableTestStatus::Completed)));
+        assert_eq!(
+            tdr.entries,
+            [
+                CableTdrEntry::Pulse { mv: 1000 },
+                CableTdrEntry::Step { first_cm: 100, last_cm: 500, step_cm: 100 },
+                CableTdrEntry::Amplitude { pair: CablePair::A, mv: -12 },
+                CableTdrEntry::Amplitude { pair: CablePair::C, mv: 40 },
+            ]
+        );
+    }
+
+    /// MODULE_FW_FLASH_NTF (44): ETHTOOL_A_MODULE_FW_FLASH_STATUS (4) u32,
+    /// IN_PROGRESS = 2, ERROR = 4; STATUS_MSG (5) string; DONE (6) and
+    /// TOTAL (7) uint, four bytes or eight.
+    #[test]
+    fn a_firmware_flash_notification_has_its_progress() {
+        let attrs = [
+            header(),
+            nla(4, &2u32.to_ne_bytes()),
+            nla(5, b"Writing\0"),
+            nla(6, &30u32.to_ne_bytes()),
+            nla(7, &(1u64 << 33).to_ne_bytes()),
+        ]
+        .concat();
+        let Some(EthtoolEvent::ModuleFwFlash { ifname, flash }) = parse(44, &attrs) else {
+            panic!("message 44 is MODULE_FW_FLASH_NTF");
+        };
+        assert_eq!((ifname.as_deref(), flash.status), (Some("sfp0"), Some(ModuleFwFlashStatus::InProgress)));
+        assert_eq!(flash.message.as_deref(), Some("Writing"));
+        assert_eq!((flash.done, flash.total), (Some(30), Some(1 << 33)));
+        let failed = [header(), nla(4, &4u32.to_ne_bytes())].concat();
+        let Some(EthtoolEvent::ModuleFwFlash { flash, .. }) = parse(44, &failed) else {
+            panic!("a ModuleFwFlash");
+        };
+        assert_eq!((flash.status, flash.done), (Some(ModuleFwFlashStatus::Error), None));
     }
 }
