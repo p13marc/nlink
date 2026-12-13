@@ -165,6 +165,10 @@ impl RulesetSnapshot {
                         ObjectConfig::CtHelper(h) => ObjectState::CtHelper(h),
                         ObjectConfig::CtTimeout(t) => ObjectState::CtTimeout(t),
                         ObjectConfig::Secmark(c) => ObjectState::Secmark(c),
+                        ObjectConfig::Connlimit(c) => ObjectState::Connlimit(c),
+                        ObjectConfig::CtExpect(e) => ObjectState::CtExpect(e),
+                        ObjectConfig::Synproxy(s) => ObjectState::Synproxy(s),
+                        ObjectConfig::Tunnel(t) => ObjectState::Tunnel(t),
                     },
                     comment: None,
                     managed: true,
@@ -486,6 +490,38 @@ mod tests {
             ["our_counter", "our_set", "ours", "their_counter", "their_set", "theirs"],
             "{owned}"
         );
+    }
+
+    /// #1013: an object of a kind nlink cannot name — every kind up to
+    /// 6.12's has a name now, so a later kernel's — is kept and said, and
+    /// one of a kind it names is deleted when undeclared. Before #1013 a
+    /// synproxy, a connection limit, an expectation or a tunnel was the
+    /// first.
+    #[test]
+    fn an_undeclared_object_nlink_cannot_name_is_kept_and_said() {
+        use crate::netlink::nftables::config::Blocked;
+        use crate::netlink::nftables::{ObjectState, SynproxyExpr};
+        let declared = NftablesConfig::new().table("f", Family::Ip, |t| t.chain("input", |c| c));
+        let held = NftablesConfig::new().table("f", Family::Ip, |t| {
+            t.chain("input", |c| c)
+                .object("syn", ObjectConfig::Synproxy(SynproxyExpr::new().mss(1460).wscale(7)))
+                .object("later", ObjectConfig::Counter)
+        });
+        let mut snapshot = RulesetSnapshot::from_config(&held);
+        for o in snapshot.objects.iter_mut().filter(|o| o.name == "later") {
+            o.state = ObjectState::Other {
+                object_type: 11,
+                data: Vec::new(),
+            };
+        }
+        let diff = declared.diff_snapshot(&snapshot, &NftDiffOptions::default()).unwrap();
+        let deleted: Vec<_> = diff.objects_to_delete.iter().map(|(_, _, o, ty)| (o.as_str(), *ty)).collect();
+        assert_eq!(deleted, [("syn", crate::netlink::nftables::ObjectType::Synproxy)], "{diff}");
+        let [Blocked::UnmodelledObject { name, object_type, .. }] = diff.blocked.as_slice() else {
+            panic!("one unmodelled object: {diff}");
+        };
+        assert_eq!((name.as_str(), *object_type), ("later", 11), "{diff}");
+        assert!(diff.to_string().contains("object Ip f/later kept: nlink does not model its type (11)"), "{diff}");
     }
 
     /// #708 — a rule in the diff's JSON is what nft would list, so a

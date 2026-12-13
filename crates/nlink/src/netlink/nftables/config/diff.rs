@@ -1283,7 +1283,7 @@ pub(super) fn references_chain(rule: &RuleInfo, chain: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 enum ObjectChange {
     Nothing,
-    /// Update in place (a quota).
+    /// Update in place (a quota, a synproxy).
     Update,
     /// Delete and create (a limit, or a state nlink cannot read).
     Recreate,
@@ -1299,7 +1299,12 @@ fn object_change(
 ) -> ObjectChange {
     match current {
         Some(current) if declared.echoed(family).is_met_by(&current) => ObjectChange::Nothing,
+        // The kinds with an update operation: a quota keeps its
+        // consumption, a synproxy takes its new options (#1013).
         Some(ObjectConfig::Quota(_)) => ObjectChange::Update,
+        Some(ObjectConfig::Synproxy(_)) if matches!(declared, ObjectConfig::Synproxy(_)) => {
+            ObjectChange::Update
+        }
         _ => ObjectChange::Recreate,
     }
 }

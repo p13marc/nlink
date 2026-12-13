@@ -8,7 +8,8 @@
 //! now refuses it with `NotSupported`, naming the set, and nothing changes.
 
 use nlink::netlink::Nftables;
-use nlink::netlink::nftables::config::{Blocked, NftDiffOptions, NftItem, NftablesConfig};
+use nlink::netlink::nftables::ObjectType;
+use nlink::netlink::nftables::config::{Blocked, Change, NftDiffOptions, NftItem, NftablesConfig};
 use nlink::netlink::nftables::types::{
     BaseChain, Family, FilterHook, PacketField, Priority, SetKeyType,
 };
@@ -187,10 +188,11 @@ async fn a_table_holding_foreign_rules_is_not_recreated() -> nlink::Result<()> {
     Ok(())
 }
 
-/// An object nlink does not model is said, kept and not counted; the apply
-/// goes on around it.
+/// #1013: a synproxy nft added to a table nlink owns is deleted, like any
+/// undeclared object, now that nlink models synproxies; it used to be kept
+/// as `Blocked::UnmodelledObject`, which only a kind after 6.12's still is.
 #[tokio::test]
-async fn an_object_nlink_does_not_model_is_kept_and_said() -> nlink::Result<()> {
+async fn an_undeclared_object_of_a_newly_modelled_kind_is_deleted() -> nlink::Result<()> {
     nlink::require_root!();
     nlink::require_modules!("nf_tables", "nft_synproxy");
     let ns = TestNamespace::new("nft-blocked-obj")?;
@@ -199,22 +201,17 @@ async fn an_object_nlink_does_not_model_is_kept_and_said() -> nlink::Result<()> 
     cfg.diff(&conn).await?.apply(&conn).await?;
     nft(&ns, "add synproxy ip t syn { mss 1460 wscale 7 }")?;
     let diff = cfg.diff(&conn).await?;
-    let [
-        Blocked::UnmodelledObject {
-            name, object_type, ..
-        },
-    ] = diff.blocked.as_slice()
-    else {
-        panic!("one unmodelled object: {diff}");
-    };
-    // NFT_OBJECT_SYNPROXY.
-    assert_eq!((name.as_str(), *object_type), ("syn", 10), "{diff}");
-    assert!(diff.is_empty(), "{diff}");
-    assert!(
-        diff.to_string()
-            .contains("object Ip t/syn kept: nlink does not model its type (10)")
-    );
+    assert!(diff.blocked.is_empty(), "{diff}");
+    let removed: Vec<_> = diff
+        .objects()
+        .map(|c| match c {
+            Change::Remove(o) => (o.name.as_str(), o.config.object_type()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(removed, [("syn", ObjectType::Synproxy)], "{diff}");
     diff.apply(&conn).await?;
-    assert!(nft(&ns, "list table ip t")?.contains("synproxy syn"));
+    assert!(!nft(&ns, "list table ip t")?.contains("synproxy syn"));
+    assert!(cfg.diff(&conn).await?.is_empty());
     Ok(())
 }

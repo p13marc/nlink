@@ -960,6 +960,8 @@ pub enum OsfTtl {
 /// connection to it once the client's ACK proves the address (#703).
 /// Allowed in `input` and `forward` filter chains; the SYN must come
 /// untracked (`notrack` in a raw chain) or `ct state invalid`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SynproxyExpr {
@@ -1724,13 +1726,10 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
             }
             builder.nest_end(data);
         }
-        // What `nft_synproxy_dump` echoes: all three, always.
         Expr::Synproxy(s) => {
             builder.append_attr_str(NFTA_EXPR_NAME, "synproxy");
             let data = builder.nest_start(NFTA_EXPR_DATA | 0x8000);
-            builder.append_attr_u16_be(NFTA_SYNPROXY_MSS, s.mss.unwrap_or(0));
-            builder.append_attr(NFTA_SYNPROXY_WSCALE, &[s.wscale.unwrap_or(0)]);
-            builder.append_attr_u32_be(NFTA_SYNPROXY_FLAGS, s.flags());
+            write_synproxy_attrs(builder, s);
             builder.nest_end(data);
         }
         Expr::Dup { sreg_addr, sreg_dev } => {
@@ -1954,6 +1953,14 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
 }
 
 /// The attributes of a packet `limit`, as an expression or a limit object.
+/// A synproxy's attributes, the statement's and the object's alike: what
+/// `nft_synproxy_dump` echoes, all three always.
+pub(crate) fn write_synproxy_attrs(builder: &mut MessageBuilder, s: &SynproxyExpr) {
+    builder.append_attr_u16_be(NFTA_SYNPROXY_MSS, s.mss.unwrap_or(0));
+    builder.append_attr(NFTA_SYNPROXY_WSCALE, &[s.wscale.unwrap_or(0)]);
+    builder.append_attr_u32_be(NFTA_SYNPROXY_FLAGS, s.flags());
+}
+
 pub(crate) fn write_limit_attrs(builder: &mut MessageBuilder, limit: &LimitExpr) {
     builder.append_attr_u64_be(NFTA_LIMIT_RATE, limit.rate);
     builder.append_attr_u64_be(NFTA_LIMIT_UNIT, limit.unit.to_u64());
@@ -2929,8 +2936,9 @@ fn parse_osf(data: &[u8]) -> Option<RuleExpr> {
     })
 }
 
-/// A `synproxy`: its announced options, by its flags.
-fn parse_synproxy(data: &[u8]) -> Option<RuleExpr> {
+/// A `synproxy`: its announced options, by its flags. The object's data
+/// is the statement's.
+pub(crate) fn parse_synproxy(data: &[u8]) -> Option<RuleExpr> {
     let flags = u32_attr(data, NFTA_SYNPROXY_FLAGS).unwrap_or(0);
     let known = NF_SYNPROXY_OPT_MSS
         | NF_SYNPROXY_OPT_WSCALE
@@ -2942,9 +2950,13 @@ fn parse_synproxy(data: &[u8]) -> Option<RuleExpr> {
     let attr = |id| AttrIter::new(data).find(|(t, _)| t & 0x7FFF == id).map(|(_, p)| p);
     let mss = attr(NFTA_SYNPROXY_MSS).and_then(|p| get::u16_be(p).ok());
     let wscale = attr(NFTA_SYNPROXY_WSCALE).and_then(|p| p.first().copied());
+    // An option its flags leave off needs no attribute: `then_some(mss?)`
+    // would demand one either way.
+    let mss = if flags & NF_SYNPROXY_OPT_MSS != 0 { Some(mss?) } else { None };
+    let wscale = if flags & NF_SYNPROXY_OPT_WSCALE != 0 { Some(wscale?) } else { None };
     Some(RuleExpr::Synproxy(SynproxyExpr {
-        mss: (flags & NF_SYNPROXY_OPT_MSS != 0).then_some(mss?),
-        wscale: (flags & NF_SYNPROXY_OPT_WSCALE != 0).then_some(wscale?),
+        mss,
+        wscale,
         timestamp: flags & NF_SYNPROXY_OPT_TIMESTAMP != 0,
         sack_perm: flags & NF_SYNPROXY_OPT_SACK_PERM != 0,
     }))

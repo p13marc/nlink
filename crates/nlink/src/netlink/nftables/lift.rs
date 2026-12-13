@@ -1515,8 +1515,10 @@ impl Lifter {
                     ObjectType::CtHelper => "ct helper set",
                     ObjectType::CtTimeout => "ct timeout set",
                     ObjectType::Secmark => "meta secmark set",
-                    #[allow(unreachable_patterns)]
-                    _ => return None,
+                    ObjectType::CtExpect => "ct expectation set",
+                    ObjectType::Synproxy => "synproxy name",
+                    // No nft syntax names these.
+                    ObjectType::Connlimit | ObjectType::Tunnel => return None,
                 };
                 self.push(format!("{what} \"{name}\""));
                 Some(())

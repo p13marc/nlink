@@ -2830,10 +2830,11 @@ impl Transaction {
     }
 
     /// Update an existing object in place: `NFT_MSG_NEWOBJ` without
-    /// `NLM_F_EXCL`. Only a quota can be updated — its size and `over`
-    /// change and its consumption stays. For a counter or a limit the
-    /// kernel accepts the message and changes **nothing** (they have no
-    /// update operation), so a changed limit must be deleted and created.
+    /// `NLM_F_EXCL`. Only a quota and a synproxy can be updated — a quota's
+    /// size and `over` change and its consumption stays; a synproxy takes
+    /// its new options. For the other kinds the kernel accepts the message
+    /// and changes **nothing** (they have no update operation), so a
+    /// changed limit must be deleted and created.
     pub fn update_object(mut self, object: &Object) -> Self {
         let mut builder = MessageBuilder::new(nft_msg_type(NFT_MSG_NEWOBJ), NLM_F_REQUEST);
         if let Err(e) = append_object(&mut builder, object) {
@@ -2950,8 +2951,11 @@ impl RawMessage {
 
 /// Append an object's table, name, type and data: a NEWOBJ's attributes.
 fn append_object(builder: &mut MessageBuilder, object: &Object) -> Result<()> {
-    if let super::object::ObjectConfig::CtTimeout(timeout) = &object.config {
-        timeout.check()?;
+    match &object.config {
+        super::object::ObjectConfig::CtTimeout(timeout) => timeout.check()?,
+        super::object::ObjectConfig::CtExpect(expect) => expect.check(object.family)?,
+        super::object::ObjectConfig::Tunnel(tunnel) => tunnel.check()?,
+        _ => {}
     }
     append_object_key(
         builder,

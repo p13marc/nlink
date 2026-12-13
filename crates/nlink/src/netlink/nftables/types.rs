@@ -3419,6 +3419,37 @@ impl Rule {
         self.objref(super::object::ObjectType::CtTimeout, name)
     }
 
+    /// `ct expectation set "<name>"`: have the packet's connection expect
+    /// the one the named [`CtExpectObject`](super::CtExpectObject)
+    /// describes (#1013). The kernel adds it only while the connection is
+    /// unconfirmed, on its first packet, and drops a packet whose
+    /// expectation clashes with one already there.
+    pub fn set_ct_expectation(self, name: &str) -> Self {
+        self.objref(super::object::ObjectType::CtExpect, name)
+    }
+
+    /// Check against the named connection limit
+    /// ([`ConnlimitObject`](super::ConnlimitObject), #1013): the rule goes
+    /// on while it matches. nft has no syntax for it.
+    pub fn connlimit_named(self, name: &str) -> Self {
+        self.objref(super::object::ObjectType::Connlimit, name)
+    }
+
+    /// `synproxy name "<name>"`: answer the SYN with the named SYN proxy's
+    /// options ([`ObjectConfig::Synproxy`](super::ObjectConfig::Synproxy),
+    /// #1013). Like the statement, in an input or forward chain only.
+    pub fn synproxy_named(self, name: &str) -> Self {
+        self.objref(super::object::ObjectType::Synproxy, name)
+    }
+
+    /// Give the packet the named tunnel's metadata
+    /// ([`TunnelObject`](super::TunnelObject), #1013), for a
+    /// collect-metadata device to encapsulate it with. nft (1.1.3) has no
+    /// syntax for it.
+    pub fn set_tunnel(self, name: &str) -> Self {
+        self.objref(super::object::ObjectType::Tunnel, name)
+    }
+
     /// `counter name <field> map @<map>` (and the same for quotas and
     /// limits): use the object the object map holds for `field` — one
     /// counter per address, ipset's per-element `counters`. A packet whose
