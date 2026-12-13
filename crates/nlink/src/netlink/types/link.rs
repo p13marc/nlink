@@ -49,8 +49,8 @@ impl IfInfoMsg {
     }
 
     /// Parse from bytes.
-    pub fn from_bytes(data: &[u8]) -> Result<&Self> {
-        Self::ref_from_prefix(data)
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        Self::read_from_prefix(data)
             .map(|(r, _)| r)
             .map_err(|_| Error::from(crate::netlink::ErrorDetail::Truncated {
                 expected: Self::SIZE,
@@ -536,8 +536,8 @@ impl BridgeVlanInfo {
     }
 
     /// Parse from bytes.
-    pub fn from_bytes(data: &[u8]) -> Option<&Self> {
-        Self::ref_from_prefix(data).map(|(r, _)| r).ok()
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        Self::read_from_prefix(data).map(|(r, _)| r).ok()
     }
 }
 
@@ -592,8 +592,8 @@ impl BrVlanMsg {
 
     /// Parse from bytes (accept-larger-than-expected: reads the prefix,
     /// ignores trailing bytes a future kernel may append).
-    pub fn from_bytes(data: &[u8]) -> Option<&Self> {
-        Self::ref_from_prefix(data).map(|(r, _)| r).ok()
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        Self::read_from_prefix(data).map(|(r, _)| r).ok()
     }
 }
 

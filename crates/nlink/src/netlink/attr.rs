@@ -70,8 +70,11 @@ impl NlAttr {
     }
 
     /// Parse from bytes.
-    pub fn from_bytes(data: &[u8]) -> Result<&Self> {
-        Self::ref_from_prefix(data)
+    ///
+    /// The header is copied out, so `data` may start at any address
+    /// (#1049). Bytes past the header are ignored.
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        Self::read_from_prefix(data)
             .map(|(r, _)| r)
             .map_err(|_| Error::from(crate::netlink::ErrorDetail::Truncated {
                 expected: std::mem::size_of::<Self>(),

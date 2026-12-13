@@ -284,7 +284,7 @@ impl FromNetlink for RuleMessage {
     fn parse(input: &mut &[u8]) -> PResult<Self> {
         // Parse the fixed header
         let header_bytes: &[u8] = take(FibRuleHdr::SIZE).parse_next(input)?;
-        let header = *FibRuleHdr::ref_from_bytes(header_bytes)
+        let header = FibRuleHdr::read_from_bytes(header_bytes)
             .map_err(|_| winnow::error::ErrMode::Cut(winnow::error::ContextError::new()))?;
 
         let mut msg = RuleMessage {
@@ -381,7 +381,7 @@ impl FromNetlink for RuleMessage {
                 }
                 attr_ids::FRA_UID_RANGE => {
                     if let Some(range) = FibRuleUidRange::from_bytes(attr_data) {
-                        msg.uid_range = Some(*range);
+                        msg.uid_range = Some(range);
                     }
                 }
                 attr_ids::FRA_PROTOCOL if !attr_data.is_empty() => {
@@ -392,12 +392,12 @@ impl FromNetlink for RuleMessage {
                 }
                 attr_ids::FRA_SPORT_RANGE => {
                     if let Some(range) = FibRulePortRange::from_bytes(attr_data) {
-                        msg.sport_range = Some(*range);
+                        msg.sport_range = Some(range);
                     }
                 }
                 attr_ids::FRA_DPORT_RANGE => {
                     if let Some(range) = FibRulePortRange::from_bytes(attr_data) {
-                        msg.dport_range = Some(*range);
+                        msg.dport_range = Some(range);
                     }
                 }
                 _ => {}

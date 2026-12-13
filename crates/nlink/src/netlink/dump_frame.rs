@@ -62,7 +62,7 @@ pub(crate) enum Classification<'a> {
 /// `expected_seq` is the sequence number this dump was sent with;
 /// anything else is [`Classification::SkipSeq`].
 pub(crate) fn classify<'a>(
-    header: &NlMsgHdr,
+    header: NlMsgHdr,
     payload: &'a [u8],
     expected_seq: u32,
 ) -> Classification<'a> {
@@ -104,7 +104,7 @@ pub(crate) fn classify<'a>(
 /// [`classify`] has said [`Error::dump_interrupted()`], the frames that follow
 /// are skipped up to this one, whatever flags they carry (the `DONE` itself
 /// can carry `NLM_F_DUMP_INTR`).
-pub(crate) fn ends_dump(header: &NlMsgHdr, seq: u32) -> bool {
+pub(crate) fn ends_dump(header: NlMsgHdr, seq: u32) -> bool {
     header.nlmsg_seq == seq && (header.is_done() || header.is_error())
 }
 
@@ -158,18 +158,18 @@ mod tests {
     fn ends_dump_is_this_dumps_done_or_error() {
         let done = NlMsgType::DONE;
         let error = NlMsgType::ERROR;
-        assert!(ends_dump(&hdr(done, 7, 0), 7));
-        assert!(ends_dump(&hdr(done, 7, NLM_F_DUMP_INTR), 7));
-        assert!(ends_dump(&hdr(error, 7, 0), 7));
-        assert!(!ends_dump(&hdr(done, 8, 0), 7));
-        assert!(!ends_dump(&hdr(16, 7, NLM_F_DUMP_INTR), 7));
+        assert!(ends_dump(hdr(done, 7, 0), 7));
+        assert!(ends_dump(hdr(done, 7, NLM_F_DUMP_INTR), 7));
+        assert!(ends_dump(hdr(error, 7, 0), 7));
+        assert!(!ends_dump(hdr(done, 8, 0), 7));
+        assert!(!ends_dump(hdr(16, 7, NLM_F_DUMP_INTR), 7));
     }
 
     #[test]
     fn a_frame_from_another_request_is_skipped() {
         let h = hdr(NlMsgType::DONE, 7, 0);
         assert!(matches!(
-            classify(&h, &[], 9),
+            classify(h, &[], 9),
             Classification::SkipSeq
         ));
     }
@@ -178,7 +178,7 @@ mod tests {
     fn done_with_a_zero_payload_is_success() {
         // `RTM_GETLINK` on this kernel: nlmsg_len=20, payload 00000000.
         let h = hdr(NlMsgType::DONE, 1, 0);
-        match classify(&h, &0i32.to_ne_bytes(), 1) {
+        match classify(h, &0i32.to_ne_bytes(), 1) {
             Classification::Done(Ok(())) => {}
             other => panic!("expected Done(Ok), got {other:?}"),
         }
@@ -188,7 +188,7 @@ mod tests {
     fn done_with_an_empty_payload_is_success() {
         // A dump that ends with nlmsg_len == 16 carries no result code.
         let h = hdr(NlMsgType::DONE, 1, 0);
-        match classify(&h, &[], 1) {
+        match classify(h, &[], 1) {
             Classification::Done(Ok(())) => {}
             other => panic!("expected Done(Ok), got {other:?}"),
         }
@@ -200,7 +200,7 @@ mod tests {
         // This became `Ok(vec![])` — "no sockets found" — for a query
         // the kernel refused (#267).
         let h = hdr(NlMsgType::DONE, 1, 0);
-        match classify(&h, &(-2i32).to_ne_bytes(), 1) {
+        match classify(h, &(-2i32).to_ne_bytes(), 1) {
             Classification::Done(Err(e)) => {
                 assert!(e.is_not_found(), "expected ENOENT, got {e:?}");
             }
@@ -213,7 +213,7 @@ mod tests {
         // Only a negative code is a failure; `netlink_dump` can leave a
         // non-negative byte count there.
         let h = hdr(NlMsgType::DONE, 1, 0);
-        match classify(&h, &17i32.to_ne_bytes(), 1) {
+        match classify(h, &17i32.to_ne_bytes(), 1) {
             Classification::Done(Ok(())) => {}
             other => panic!("expected Done(Ok), got {other:?}"),
         }
@@ -223,7 +223,7 @@ mod tests {
     fn a_torn_snapshot_is_an_error_whatever_else_the_frame_is() {
         for ty in [NlMsgType::DONE, NlMsgType::ERROR, 16 /* RTM_NEWLINK */] {
             let h = hdr(ty, 1, NLM_F_DUMP_INTR);
-            match classify(&h, &[], 1) {
+            match classify(h, &[], 1) {
                 Classification::Error(e) => assert!(e.is_dump_interrupted()),
                 other => panic!("type {ty}: expected Error, got {other:?}"),
             }
@@ -235,7 +235,7 @@ mod tests {
         // The seq filter comes first: another request's torn dump is
         // not this dump's problem.
         let h = hdr(16, 7, NLM_F_DUMP_INTR);
-        assert!(matches!(classify(&h, &[], 9), Classification::SkipSeq));
+        assert!(matches!(classify(h, &[], 9), Classification::SkipSeq));
     }
 
     #[test]
@@ -244,7 +244,7 @@ mod tests {
         let mut payload = 0i32.to_ne_bytes().to_vec();
         payload.extend_from_slice(hdr(16, 1, 0).as_bytes());
         assert!(matches!(
-            classify(&h, &payload, 1),
+            classify(h, &payload, 1),
             Classification::Ack
         ));
     }
@@ -254,7 +254,7 @@ mod tests {
         let h = hdr(NlMsgType::ERROR, 1, 0);
         let mut payload = (-22i32).to_ne_bytes().to_vec();
         payload.extend_from_slice(hdr(16, 1, 0).as_bytes());
-        match classify(&h, &payload, 1) {
+        match classify(h, &payload, 1) {
             Classification::Error(e) => assert!(e.is_invalid_argument()),
             other => panic!("expected Error, got {other:?}"),
         }
@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn anything_else_is_data() {
         let h = hdr(16, 1, 0);
-        match classify(&h, &[1, 2, 3, 4], 1) {
+        match classify(h, &[1, 2, 3, 4], 1) {
             Classification::Data { payload } => assert_eq!(payload, &[1, 2, 3, 4]),
             other => panic!("expected Data, got {other:?}"),
         }

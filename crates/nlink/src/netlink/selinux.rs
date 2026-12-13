@@ -165,7 +165,7 @@ impl Connection<SELinux> {
                         return Err(Error::invalid_message("setenforce payload too short"));
                     }
 
-                    let (msg, _) = SelnlMsgSetenforce::ref_from_prefix(payload)
+                    let (msg, _) = SelnlMsgSetenforce::read_from_prefix(payload)
                         .map_err(|_| Error::invalid_message("failed to parse setenforce"))?;
 
                     return Ok(SELinuxEvent::SetEnforce {
@@ -177,7 +177,7 @@ impl Connection<SELinux> {
                         return Err(Error::invalid_message("policyload payload too short"));
                     }
 
-                    let (msg, _) = SelnlMsgPolicyload::ref_from_prefix(payload)
+                    let (msg, _) = SelnlMsgPolicyload::read_from_prefix(payload)
                         .map_err(|_| Error::invalid_message("failed to parse policyload"))?;
 
                     return Ok(SELinuxEvent::PolicyLoad { seqno: msg.seqno });

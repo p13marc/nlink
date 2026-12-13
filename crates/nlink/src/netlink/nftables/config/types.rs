@@ -477,12 +477,6 @@ pub struct DeclaredChain {
     pub(crate) exclusive: bool,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub(crate) comment: Option<String>,
-    /// Why the chain's parts describe no chain (a policy without a hook, a
-    /// nat chain on forward), which [`validate`](NftablesConfig::validate)
-    /// reports. Only the chain setters 0.34 removed could write such parts
-    /// (#1015); [`base`](DeclaredChainBuilder::base) cannot.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    pub(crate) invalid: Option<String>,
 }
 
 impl DeclaredChain {
@@ -546,11 +540,7 @@ impl DeclaredChain {
 
 pub struct DeclaredChainBuilder {
     name: String,
-    hook: Option<Hook>,
-    priority: Option<Priority>,
-    policy: Option<Policy>,
-    chain_type: Option<ChainType>,
-    devices: Vec<String>,
+    kind: ChainKind,
     exclusive: bool,
     comment: Option<String>,
 }
@@ -559,11 +549,7 @@ impl DeclaredChainBuilder {
     fn new(name: String) -> Self {
         Self {
             name,
-            hook: None,
-            priority: None,
-            policy: None,
-            chain_type: None,
-            devices: Vec::new(),
+            kind: ChainKind::Regular,
             exclusive: false,
             comment: None,
         }
@@ -604,31 +590,16 @@ impl DeclaredChainBuilder {
     /// # Ok::<(), nlink::Error>(())
     /// ```
     pub fn base(mut self, base: BaseChain) -> Self {
-        self.hook = Some(base.hook());
-        self.priority = Some(base.priority());
-        self.chain_type = Some(base.chain_type());
-        self.policy = base.default_policy();
-        self.devices = base.devices().to_vec();
+        self.kind = ChainKind::Base(base);
         self
     }
 
     fn into_chain(self) -> DeclaredChain {
-        let (kind, invalid) = match ChainKind::from_parts(
-            self.hook,
-            self.chain_type,
-            self.priority,
-            self.policy,
-            &self.devices,
-        ) {
-            Ok(kind) => (kind, None),
-            Err(why) => (ChainKind::Regular, Some(why)),
-        };
         DeclaredChain {
             name: self.name,
-            kind,
+            kind: self.kind,
             exclusive: self.exclusive,
             comment: self.comment,
-            invalid,
         }
     }
 }

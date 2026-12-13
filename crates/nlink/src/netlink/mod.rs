@@ -159,6 +159,9 @@ pub(crate) mod tc_recipe_internals;
 /// `action` test modules.
 #[cfg(test)]
 pub(crate) mod test_support;
+/// Every parser reads the same at any address (#1049).
+#[cfg(test)]
+mod unaligned;
 pub mod types;
 pub mod netdev;
 pub mod uevent;

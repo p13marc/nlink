@@ -50,8 +50,8 @@ impl GenlMsgHdr {
     /// Create a header from a byte slice.
     ///
     /// Returns `None` if the slice is too short.
-    pub fn from_bytes(data: &[u8]) -> Option<&Self> {
-        Self::ref_from_prefix(data).map(|(r, _)| r).ok()
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        Self::read_from_prefix(data).map(|(r, _)| r).ok()
     }
 
     /// Get the header as a byte slice.

@@ -95,11 +95,12 @@ fn ne_u32(p: &[u8]) -> Option<u32> {
 }
 
 /// A `uint` attribute (`nla_put_uint`), or a u64 one: eight bytes, or
-/// four when the value fits.
+/// four when the value fits. Any other length is malformed, not a value
+/// to read the first bytes of.
 fn ne_uint(p: &[u8]) -> Option<u64> {
     match p.len() {
-        8.. => Some(u64::from_ne_bytes(p[..8].try_into().unwrap())),
-        4..=7 => ne_u32(p).map(u64::from),
+        8 => Some(u64::from_ne_bytes(p.try_into().unwrap())),
+        4 => ne_u32(p).map(u64::from),
         _ => None,
     }
 }
@@ -3494,5 +3495,17 @@ mod notification_tests {
             panic!("a ModuleFwFlash");
         };
         assert_eq!((flash.status, flash.done), (Some(ModuleFwFlashStatus::Error), None));
+    }
+
+    /// A kernel `uint` is four bytes or eight (review of #1057). A payload
+    /// of any other length is malformed, so it reads as nothing rather
+    /// than as its first four or eight bytes.
+    #[test]
+    fn a_uint_is_four_bytes_or_eight() {
+        assert_eq!(ne_uint(&7u32.to_ne_bytes()), Some(7));
+        assert_eq!(ne_uint(&(1u64 << 40).to_ne_bytes()), Some(1 << 40));
+        for len in [0, 2, 3, 5, 6, 7, 9, 12, 16] {
+            assert_eq!(ne_uint(&vec![1; len]), None, "{len} bytes");
+        }
     }
 }

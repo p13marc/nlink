@@ -474,85 +474,10 @@ impl Connection<Audit> {
                     continue;
                 }
 
-                return self.parse_status_response(&data);
+                return parse_status_response(&data);
             }
         })
         .await
-    }
-
-    /// Parse status response.
-    fn parse_status_response(&self, data: &[u8]) -> Result<AuditStatus> {
-        if data.len() < NLMSG_HDRLEN {
-            return Err(Error::invalid_message("response too short"));
-        }
-
-        let nlmsg_type = u16::from_ne_bytes([data[4], data[5]]);
-
-        if nlmsg_type != AUDIT_GET {
-            return Err(Error::invalid_message(format!(
-                "unexpected message type: {}",
-                nlmsg_type
-            )));
-        }
-
-        if data.len() < NLMSG_HDRLEN + std::mem::size_of::<AuditStatus>() {
-            // Plan 232 B15 — older / future kernels can emit any
-            // size between 32 bytes and `size_of::<AuditStatus>()`.
-            // Walk each field's offset individually with a per-field
-            // bounds check so we tolerate any size ≥ 32 (CLAUDE.md
-            // "Parser robustness" rule 1, accept-larger-than-expected
-            // applied per-field instead of fixed-prefix only).
-            let mut status = AuditStatus::default();
-            let payload = &data[NLMSG_HDRLEN..];
-
-            // Helper: read a u32 at `offset` if there are enough bytes.
-            // Returns the existing default on short input — the field
-            // is "not present" in the kernel's response.
-            let read_u32 = |off: usize| -> Option<u32> {
-                if payload.len() >= off + 4 {
-                    Some(u32::from_ne_bytes([
-                        payload[off],
-                        payload[off + 1],
-                        payload[off + 2],
-                        payload[off + 3],
-                    ]))
-                } else {
-                    None
-                }
-            };
-
-            if let Some(v) = read_u32(0) {
-                status.mask = v;
-            }
-            if let Some(v) = read_u32(4) {
-                status.enabled = v;
-            }
-            if let Some(v) = read_u32(8) {
-                status.failure = v;
-            }
-            if let Some(v) = read_u32(12) {
-                status.pid = v;
-            }
-            if let Some(v) = read_u32(16) {
-                status.rate_limit = v;
-            }
-            if let Some(v) = read_u32(20) {
-                status.backlog_limit = v;
-            }
-            if let Some(v) = read_u32(24) {
-                status.lost = v;
-            }
-            if let Some(v) = read_u32(28) {
-                status.backlog = v;
-            }
-
-            return Ok(status);
-        }
-
-        let (status, _) = AuditStatus::ref_from_prefix(&data[NLMSG_HDRLEN..])
-            .map_err(|_| Error::invalid_message("failed to parse audit status"))?;
-
-        Ok(*status)
     }
 
     /// Get the TTY auditing status.
@@ -630,12 +555,12 @@ impl Connection<Audit> {
                         ));
                     }
 
-                    let (status, _) = AuditTtyStatus::ref_from_prefix(&data[NLMSG_HDRLEN..])
+                    let (status, _) = AuditTtyStatus::read_from_prefix(&data[NLMSG_HDRLEN..])
                         .map_err(|_| {
                             Error::invalid_message("failed to parse TTY status")
                         })?;
 
-                    return Ok(*status);
+                    return Ok(status);
                 }
 
                 return Err(Error::invalid_message(format!(
@@ -723,12 +648,12 @@ impl Connection<Audit> {
                         ));
                     }
 
-                    let (features, _) = AuditFeatures::ref_from_prefix(&data[NLMSG_HDRLEN..])
+                    let (features, _) = AuditFeatures::read_from_prefix(&data[NLMSG_HDRLEN..])
                         .map_err(|_| {
                             Error::invalid_message("failed to parse features")
                         })?;
 
-                    return Ok(*features);
+                    return Ok(features);
                 }
 
                 return Err(Error::invalid_message(format!(
@@ -772,6 +697,81 @@ const _: () = {
     let _ = AUDIT_STATUS_BACKLOG_WAIT_TIME;
     let _ = AUDIT_STATUS_LOST;
 };
+
+/// Parse an `AUDIT_GET` reply: the whole message, `nlmsghdr` first.
+pub(crate) fn parse_status_response(data: &[u8]) -> Result<AuditStatus> {
+    if data.len() < NLMSG_HDRLEN {
+        return Err(Error::invalid_message("response too short"));
+    }
+
+    let nlmsg_type = u16::from_ne_bytes([data[4], data[5]]);
+
+    if nlmsg_type != AUDIT_GET {
+        return Err(Error::invalid_message(format!(
+            "unexpected message type: {}",
+            nlmsg_type
+        )));
+    }
+
+    if data.len() < NLMSG_HDRLEN + std::mem::size_of::<AuditStatus>() {
+        // Plan 232 B15 — older / future kernels can emit any
+        // size between 32 bytes and `size_of::<AuditStatus>()`.
+        // Walk each field's offset individually with a per-field
+        // bounds check so we tolerate any size ≥ 32 (CLAUDE.md
+        // "Parser robustness" rule 1, accept-larger-than-expected
+        // applied per-field instead of fixed-prefix only).
+        let mut status = AuditStatus::default();
+        let payload = &data[NLMSG_HDRLEN..];
+
+        // Helper: read a u32 at `offset` if there are enough bytes.
+        // Returns the existing default on short input — the field
+        // is "not present" in the kernel's response.
+        let read_u32 = |off: usize| -> Option<u32> {
+            if payload.len() >= off + 4 {
+                Some(u32::from_ne_bytes([
+                    payload[off],
+                    payload[off + 1],
+                    payload[off + 2],
+                    payload[off + 3],
+                ]))
+            } else {
+                None
+            }
+        };
+
+        if let Some(v) = read_u32(0) {
+            status.mask = v;
+        }
+        if let Some(v) = read_u32(4) {
+            status.enabled = v;
+        }
+        if let Some(v) = read_u32(8) {
+            status.failure = v;
+        }
+        if let Some(v) = read_u32(12) {
+            status.pid = v;
+        }
+        if let Some(v) = read_u32(16) {
+            status.rate_limit = v;
+        }
+        if let Some(v) = read_u32(20) {
+            status.backlog_limit = v;
+        }
+        if let Some(v) = read_u32(24) {
+            status.lost = v;
+        }
+        if let Some(v) = read_u32(28) {
+            status.backlog = v;
+        }
+
+        return Ok(status);
+    }
+
+    let (status, _) = AuditStatus::read_from_prefix(&data[NLMSG_HDRLEN..])
+        .map_err(|_| Error::invalid_message("failed to parse audit status"))?;
+
+    Ok(status)
+}
 
 #[cfg(test)]
 mod tests {

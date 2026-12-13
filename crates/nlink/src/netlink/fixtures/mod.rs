@@ -3,8 +3,8 @@
 //! This module contains pre-captured netlink messages for testing
 //! message parsing without requiring network access.
 //!
-//! The fixtures are provided as functions that return Vec<u8> to ensure
-//! proper alignment for the parser.
+//! The fixtures are provided as functions that return `Vec<u8>`. The
+//! parsers read them at any address (#1049, `unaligned.rs`).
 
 /// Link message for loopback interface.
 /// Captured from: ip link show lo

@@ -2593,7 +2593,7 @@ pub(crate) fn parse_sa_payload(msg_data: &[u8]) -> Option<SecurityAssociation> {
     if msg_data.len() < std::mem::size_of::<XfrmUsersaInfo>() {
         return None;
     }
-    let (info, _) = XfrmUsersaInfo::ref_from_prefix(msg_data).ok()?;
+    let (info, _) = XfrmUsersaInfo::read_from_prefix(msg_data).ok()?;
 
     let mut sa = SecurityAssociation {
         src_addr: info.saddr.to_ip(info.family),
@@ -2645,16 +2645,16 @@ pub(crate) fn parse_sa_payload(msg_data: &[u8]) -> Option<SecurityAssociation> {
                 }
                 XFRMA_ENCAP => {
                     if attr_data.len() >= std::mem::size_of::<XfrmEncapTmpl>()
-                        && let Ok((encap, _)) = XfrmEncapTmpl::ref_from_prefix(attr_data)
+                        && let Ok((encap, _)) = XfrmEncapTmpl::read_from_prefix(attr_data)
                     {
-                        sa.encap = Some(*encap);
+                        sa.encap = Some(encap);
                     }
                 }
                 XFRMA_MARK => {
                     if attr_data.len() >= std::mem::size_of::<XfrmMark>()
-                        && let Ok((mark, _)) = XfrmMark::ref_from_prefix(attr_data)
+                        && let Ok((mark, _)) = XfrmMark::read_from_prefix(attr_data)
                     {
-                        sa.mark = Some(*mark);
+                        sa.mark = Some(mark);
                     }
                 }
                 XFRMA_REPLAY_ESN_VAL => {
@@ -2701,7 +2701,7 @@ pub(crate) fn parse_sp_payload(msg_data: &[u8]) -> Option<SecurityPolicy> {
     if msg_data.len() < std::mem::size_of::<XfrmUserpolicyInfo>() {
         return None;
     }
-    let (info, _) = XfrmUserpolicyInfo::ref_from_prefix(msg_data).ok()?;
+    let (info, _) = XfrmUserpolicyInfo::read_from_prefix(msg_data).ok()?;
 
     let mut policy = SecurityPolicy {
         selector: TrafficSelector::from_selector(info.sel),
@@ -2722,9 +2722,9 @@ pub(crate) fn parse_sp_payload(msg_data: &[u8]) -> Option<SecurityPolicy> {
             match attr_type {
                 XFRMA_MARK => {
                     if attr_data.len() >= std::mem::size_of::<XfrmMark>()
-                        && let Ok((mark, _)) = XfrmMark::ref_from_prefix(attr_data)
+                        && let Ok((mark, _)) = XfrmMark::read_from_prefix(attr_data)
                     {
-                        policy.mark = Some(*mark);
+                        policy.mark = Some(mark);
                     }
                 }
                 XFRMA_IF_ID if attr_data.len() >= 4 => {
@@ -2945,7 +2945,7 @@ fn parse_xfrm_event(msg_type: u16, body: &[u8]) -> Option<XfrmEvent> {
     match msg_type {
         XFRM_MSG_NEWSA | XFRM_MSG_UPDSA => parse_sa_payload(body).map(XfrmEvent::NewSa),
         XFRM_MSG_DELSA => {
-            let (id, _) = XfrmUsersaId::ref_from_prefix(body).ok()?;
+            let (id, _) = XfrmUsersaId::read_from_prefix(body).ok()?;
             Some(XfrmEvent::DelSa(XfrmSaId {
                 dst_addr: id.daddr.to_ip(id.family),
                 spi: u32::from_be(id.spi),
@@ -2963,7 +2963,7 @@ fn parse_xfrm_event(msg_type: u16, body: &[u8]) -> Option<XfrmEvent> {
         }
         XFRM_MSG_NEWPOLICY | XFRM_MSG_UPDPOLICY => parse_sp_payload(body).map(XfrmEvent::NewPolicy),
         XFRM_MSG_DELPOLICY => {
-            let (id, _) = XfrmUserpolicyId::ref_from_prefix(body).ok()?;
+            let (id, _) = XfrmUserpolicyId::read_from_prefix(body).ok()?;
             Some(XfrmEvent::DelPolicy(XfrmPolicyId {
                 selector: TrafficSelector::from_selector(id.sel),
                 index: id.index,
@@ -2978,7 +2978,7 @@ fn parse_xfrm_event(msg_type: u16, body: &[u8]) -> Option<XfrmEvent> {
             Some(XfrmEvent::ExpirePolicy { policy, hard })
         }
         XFRM_MSG_ACQUIRE => {
-            let (acq, _) = XfrmUserAcquire::ref_from_prefix(body).ok()?;
+            let (acq, _) = XfrmUserAcquire::read_from_prefix(body).ok()?;
             let selector = TrafficSelector::from_selector(acq.sel);
             // The embedded policy is followed by the algorithm bitmasks,
             // not attrs — slice to exactly the policy struct so
@@ -2994,10 +2994,10 @@ fn parse_xfrm_event(msg_type: u16, body: &[u8]) -> Option<XfrmEvent> {
             // xfrm_user_report = u8 proto + xfrm_selector. The selector
             // is u32-aligned, so it begins at offset 4 (3 pad bytes).
             let proto = *body.first()?;
-            let (sel, _) = XfrmSelector::ref_from_prefix(body.get(4..)?).ok()?;
+            let (sel, _) = XfrmSelector::read_from_prefix(body.get(4..)?).ok()?;
             Some(XfrmEvent::Report {
                 protocol: IpsecProtocol::from_u8(proto),
-                selector: TrafficSelector::from_selector(*sel),
+                selector: TrafficSelector::from_selector(sel),
             })
         }
         XFRM_MSG_FLUSHSA => Some(XfrmEvent::FlushSa),
@@ -3484,7 +3484,7 @@ mod tests {
         // Frame layout: 16-byte nlmsghdr + 24-byte XfrmUsersaId.
         assert!(frame.len() >= 16 + 24);
         let id_bytes = &frame[16..16 + 24];
-        let (got, _) = XfrmUsersaId::ref_from_prefix(id_bytes).unwrap();
+        let (got, _) = XfrmUsersaId::read_from_prefix(id_bytes).unwrap();
         assert_eq!(
             got.daddr.to_ip(libc::AF_INET as u16),
             Some(IpAddr::V4("10.0.0.2".parse().unwrap()))
@@ -3809,7 +3809,7 @@ mod tests {
         assert!(flags & NLM_F_REQUEST != 0);
 
         // XfrmUsersaId at offset 16..40
-        let (got, _) = XfrmUsersaId::ref_from_prefix(&frame[16..16 + 24]).unwrap();
+        let (got, _) = XfrmUsersaId::read_from_prefix(&frame[16..16 + 24]).unwrap();
         assert_eq!(u32::from_be(got.spi), 0x1234_5678);
         assert_eq!(got.proto, IpsecProtocol::Ah.number());
     }
@@ -3844,7 +3844,7 @@ mod tests {
         let mut b = MessageBuilder::new(XFRM_MSG_DELSA, NLM_F_REQUEST | NLM_F_ACK);
         key.mark(5, 0xff).write_into(&mut b);
         let frame = b.finish();
-        let (id, _) = XfrmUsersaId::ref_from_prefix(&frame[16..]).unwrap();
+        let (id, _) = XfrmUsersaId::read_from_prefix(&frame[16..]).unwrap();
         assert_eq!(
             (u32::from_be(id.spi), id.proto, id.family),
             (0x1234_5678, IPPROTO_ESP, 2)
@@ -3880,7 +3880,7 @@ mod tests {
         };
 
         let frame = frame_of(XfrmPolicyKey::new(sel, PolicyDirection::Out));
-        let (id, _) = XfrmUserpolicyId::ref_from_prefix(&frame[16..]).unwrap();
+        let (id, _) = XfrmUserpolicyId::read_from_prefix(&frame[16..]).unwrap();
         let (index, dir, prefix) = (id.index, id.dir, id.sel.prefixlen_d);
         assert_eq!((index, dir, prefix), (0, XFRM_POLICY_OUT, 24));
         assert!(
@@ -3893,7 +3893,7 @@ mod tests {
             .if_id(7)
             .policy_type(XfrmPolicyType::Sub);
         let frame = frame_of(key);
-        let (id, _) = XfrmUserpolicyId::ref_from_prefix(&frame[16..]).unwrap();
+        let (id, _) = XfrmUserpolicyId::read_from_prefix(&frame[16..]).unwrap();
         let (index, dir) = (id.index, id.dir);
         assert_eq!((index, dir), (0x19, XFRM_POLICY_OUT));
         let attrs = attrs_after(&frame, header);

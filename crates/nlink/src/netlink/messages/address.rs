@@ -215,7 +215,7 @@ impl FromNetlink for AddressMessage {
         }
 
         let header_bytes: &[u8] = take(IfAddrMsg::SIZE).parse_next(input)?;
-        let header = *IfAddrMsg::from_bytes(header_bytes)
+        let header = IfAddrMsg::from_bytes(header_bytes)
             .map_err(|_| winnow::error::ErrMode::Cut(winnow::error::ContextError::new()))?;
 
         let mut msg = AddressMessage {
