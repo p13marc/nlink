@@ -348,8 +348,8 @@ impl TryFrom<&DeclaredFilter> for FilterRepr {
         let (words, actions) = match &f.spec {
             FilterSpec::Flower(x) => (x.to_params(), x.action_list()),
             FilterSpec::Matchall(x) => (x.to_params(), x.action_list()),
-            FilterSpec::Fw(x) => (x.to_params(), None),
-            FilterSpec::U32(x) => (x.to_params(), None),
+            FilterSpec::Fw(x) => (x.to_params(), x.action_list()),
+            FilterSpec::U32(x) => (x.to_params(), x.action_list()),
             FilterSpec::RedirectTo(dev) => {
                 repr.kind = None;
                 repr.redirect_to = Some(dev.clone());
@@ -423,15 +423,19 @@ impl TryFrom<FilterRepr> for DeclaredFilter {
                     None => f,
                 })
             }
-            (Some(kind @ ("fw" | "u32")), None) => {
-                if !r.actions.is_empty() || r.estimator.is_some() {
-                    return Err(invalid(format!("{at}: a {kind} filter carries no actions")));
-                }
-                if kind == "fw" {
-                    FilterSpec::Fw(FwFilter::parse_params(&words)?)
-                } else {
-                    FilterSpec::U32(U32Filter::parse_params(&words)?)
-                }
+            (Some("fw"), None) => {
+                let f = FwFilter::parse_params(&words)?;
+                FilterSpec::Fw(match actions()? {
+                    Some(list) => f.actions(list),
+                    None => f,
+                })
+            }
+            (Some("u32"), None) => {
+                let f = U32Filter::parse_params(&words)?;
+                FilterSpec::U32(match actions()? {
+                    Some(list) => f.actions(list),
+                    None => f,
+                })
             }
             (Some(other), None) => {
                 return Err(invalid(format!(
@@ -663,6 +667,27 @@ mod tests {
         assert_eq!(NetworkConfig::from_json_str(&json).unwrap().tc_trees(), cfg.tc_trees());
     }
 
+    /// #1004: a u32 and an fw filter carry actions in a document, as a
+    /// flower does.
+    #[test]
+    fn a_u32_and_an_fw_filters_actions_read_back_as_written() {
+        let doc = r#"{"tc":[{"dev":"d0","filters":[
+            {"parent":"clsact-ingress","priority":1,"protocol":"ip","kind":"u32","params":"match ip dport 80 0xffff",
+             "actions":[{"kind":"skbedit","params":"mark 6 pipe"},{"kind":"mirred","params":"egress redirect dev ifb0"}]},
+            {"parent":"clsact-ingress","priority":2,"protocol":"ip","kind":"fw","params":"handle 0x6",
+             "actions":[{"kind":"gact","params":"drop index 7"}]}]}]}"#;
+        let cfg = NetworkConfig::from_json_str(doc).unwrap();
+        let json = cfg.to_json_string().unwrap();
+        for want in [
+            // `pipe` is skbedit's default, so it is not written back.
+            r#""actions":[{"kind":"skbedit","params":"mark 6"},{"kind":"mirred","params":"egress redirect dev ifb0"}]"#,
+            r#""actions":[{"kind":"gact","params":"drop index 7"}]"#,
+        ] {
+            assert!(json.contains(want), "{want}\nmissing from\n{json}");
+        }
+        assert_eq!(NetworkConfig::from_json_str(&json).unwrap(), cfg);
+    }
+
     /// What a document cannot mean is refused as it is read.
     #[test]
     fn a_tree_document_that_cannot_mean_anything_is_refused() {
@@ -672,8 +697,9 @@ mod tests {
         for (doc, says) in [
             (doc(r#""kind":"basic""#), "kind `basic`"),
             (doc(r#""kind":"flower","params":"dst_port""#), "requires a value"),
-            (doc(r#""kind":"fw","actions":[{"kind":"gact","params":"drop"}]"#), "carries no actions"),
-            (doc(r#""kind":"fw","estimator":"1s 8s""#), "carries no actions"),
+            (doc(r#""kind":"fw","params":"handle 6","estimator":"1s 8s""#), "it has none"),
+            // A u32's actions go through the kinds' parsers, as a flower's do.
+            (doc(r#""kind":"u32","params":"match ip dport 80 0xffff","actions":[{"kind":"gact","params":"frob"}]"#), "gact"),
             (doc(r#""kind":"matchall","estimator":"1s 8s""#), "it has none"),
             (doc(r#""redirect-to":"ifb0","estimator":"1s 8s""#), "a filter of its own"),
             (doc(r#""kind":"matchall","estimator":"9s 80s","actions":[{"kind":"gact","params":"pass"}]"#), "at most 8s"),

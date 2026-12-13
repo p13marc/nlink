@@ -711,8 +711,19 @@ enum ActionSummary {
     /// probability (`TCA_GACT_PROB`: type, value, verdict), #791.
     Gact { action: i32, prob: Option<(u16, u16, i32)> },
     /// Its rate, burst and mtu, its exceed and conform verdicts, peakrate
-    /// and average rate (#791).
-    Police { rate: u64, burst: u32, mtu: u32, action: i32, conform: u32, peakrate: u32, avrate: u32 },
+    /// and average rate (#791); its packet rate and burst, and the rate's
+    /// overhead, mpu and link layer (#1006).
+    Police {
+        rate: u64,
+        burst: u32,
+        mtu: u32,
+        action: i32,
+        conform: u32,
+        peakrate: u32,
+        avrate: u32,
+        pkt_rate: Option<(u64, u64)>,
+        framing: (u16, u16, u8),
+    },
     /// A gate's schedule as the kernel keeps it (#813): its verdict,
     /// priority, base time, cycle and extension, flags and clock, and each
     /// entry's state, interval, IPV and octet limit, with the kernel's
@@ -972,6 +983,7 @@ fn split_filter(kind: &str, options: &[u8]) -> (BTreeMap<u16, Vec<u8>>, Vec<Acti
                             .and_then(|b| b.get(..8))
                             .map(|b| u64::from_ne_bytes(b.try_into().unwrap()));
                         let u32_of = |id| find(id).and_then(|b| b.get(..4)).map(|b| u32::from_ne_bytes(b.try_into().unwrap()));
+                        let u64_of = |id| find(id).and_then(|b| b.get(..8)).map(|b| u64::from_ne_bytes(b.try_into().unwrap()));
                         ActionSummary::Police {
                             rate: rate64.unwrap_or(u64::from(p.rate.rate)),
                             burst: p.burst,
@@ -988,6 +1000,10 @@ fn split_filter(kind: &str, options: &[u8]) -> (BTreeMap<u16, Vec<u8>>, Vec<Acti
                             conform: u32_of(police::TCA_POLICE_RESULT).unwrap_or(0),
                             peakrate: p.peakrate.rate,
                             avrate: u32_of(police::TCA_POLICE_AVRATE).unwrap_or(0),
+                            // The kernel keeps the burst in ticks, as sent.
+                            pkt_rate: u64_of(police::TCA_POLICE_PKTRATE64)
+                                .map(|r| (r, u64_of(police::TCA_POLICE_PKTBURST64).unwrap_or(0))),
+                            framing: (p.rate.overhead, p.rate.mpu, p.rate.linklayer),
                         }
                     }),
                 _ => None,
@@ -1043,6 +1059,7 @@ fn value_keys(kind: &str) -> Vec<u16> {
                 flower::TCA_FLOWER_KEY_ENC_IPV4_DST,
                 flower::TCA_FLOWER_KEY_ENC_IPV6_SRC,
                 flower::TCA_FLOWER_KEY_ENC_IPV6_DST,
+                flower::TCA_FLOWER_KEY_ENC_UDP_SRC_PORT,
                 flower::TCA_FLOWER_KEY_ENC_UDP_DST_PORT,
                 flower::TCA_FLOWER_KEY_ENC_IP_TOS,
                 flower::TCA_FLOWER_KEY_ENC_IP_TTL,
@@ -1146,7 +1163,41 @@ impl DeclaredFilter {
                 .all(|id| !have_attrs.contains_key(id) || want_attrs.contains_key(id))
             && want_actions.len() == have_actions.len()
             && want_actions.iter().zip(&have_actions).all(|(w, h)| action_matches(w, h))
+            // An index the declaration asks for is the action's own; one
+            // it leaves to the kernel is whatever the kernel picked (#1003).
+            && action_indexes(kind, &b.as_bytes()[start..])
+                .iter()
+                .zip(action_indexes(kind, live.raw_options().unwrap_or(&[])))
+                .all(|(want, have)| *want == 0 || *want == have)
     }
+}
+
+/// The index of each of a filter's actions, from its `TCA_OPTIONS`; 0 for
+/// an action whose kind nlink does not know.
+fn action_indexes(kind: &str, options: &[u8]) -> Vec<u32> {
+    use crate::netlink::types::tc::action::{TCA_ACT_KIND, TCA_ACT_OPTIONS};
+    let act = act_attr(kind);
+    let mut indexes = Vec::new();
+    for (_, payload) in AttrIter::new(options).filter(|(ty, _)| Some(ty & 0x7FFF) == act) {
+        for (_, slot) in AttrIter::new(payload) {
+            let mut action = String::new();
+            let mut opts: &[u8] = &[];
+            for (t, p) in AttrIter::new(slot) {
+                match t & 0x7FFF {
+                    TCA_ACT_KIND => action = String::from_utf8_lossy(p).trim_end_matches('\0').to_string(),
+                    TCA_ACT_OPTIONS => opts = p,
+                    _ => {}
+                }
+            }
+            let parms = crate::netlink::action::parms_attrs(&action).unwrap_or(&[]);
+            let index = AttrIter::new(opts)
+                .find(|(t, _)| parms.contains(&(t & 0x7FFF)))
+                .and_then(|(_, p)| p.get(..4)?.try_into().ok())
+                .map_or(0, u32::from_ne_bytes);
+            indexes.push(index);
+        }
+    }
+    indexes
 }
 
 /// What the apply changes in one device's tree.

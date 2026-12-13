@@ -536,11 +536,10 @@ fn split_attrs(mut input: &[u8]) -> BTreeMap<u16, &[u8]> {
 /// (`TCA_FLOWER_KEY_ETH_TYPE` derived from the filter's protocol,
 /// `TCA_FLOWER_FLAGS`, `TCA_FLOWER_IN_HW_COUNT`) and treating those as
 /// a mismatch would rewrite the filter on every reconcile pass. And it
-/// carries no `_MASK` ids: `fl_set_key_val` fills an absent mask with
-/// all-ones and dumps it back, so a port rule — where nlink sends the
-/// value and no mask — would otherwise always look narrowed. A mask
-/// never appears without its value here, so checking the values is
-/// enough.
+/// carries no `_MASK` ids: a mask never appears without its value, and
+/// nlink sends a port's mask with it, all-ones for an exact port, as the
+/// kernel dumps it (#1007), so the byte comparison of what nlink would
+/// write covers it.
 pub(crate) const RECIPE_FLOWER_VALUE_KEYS: &[u16] = {
     use super::types::tc::filter::flower::*;
     &[

@@ -385,6 +385,8 @@ mod regress_tc;
 
 #[path = "integration/regress_filters.rs"]
 mod regress_filters;
+#[path = "integration/tc_filter_features.rs"]
+mod tc_filter_features;
 
 #[path = "integration/regress_sockets.rs"]
 mod regress_sockets;

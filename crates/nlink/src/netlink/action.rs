@@ -44,7 +44,7 @@ use super::{
     builder::MessageBuilder,
     connection::dump_request,
     error::{Error, Result},
-    message::{NLM_F_ACK, NLM_F_CREATE, NLM_F_REQUEST, NlMsgType},
+    message::{NLM_F_ACK, NLM_F_CREATE, NLM_F_ECHO, NLM_F_REQUEST, NlMsgType},
     protocol::Route,
     types::tc::{
         TCA_ACT_TAB, TcaMsg,
@@ -94,6 +94,86 @@ pub trait ActionConfig: Send + Sync {
     }
 }
 
+/// An action's parameters struct with its index set. Every one starts
+/// with it: `struct tc_gen`'s first field, and `struct tc_police`'s.
+fn indexed(parms: &[u8], index: u32) -> Vec<u8> {
+    let mut parms = parms.to_vec();
+    if let Some(head) = parms.get_mut(..4) {
+        head.copy_from_slice(&index.to_ne_bytes());
+    }
+    parms
+}
+
+/// `params` without a closing `index N`, and that index (0 without one):
+/// tc's word for the index an action asks for, which every kind takes
+/// after its own (#1003).
+fn split_index_param<'a, 'b>(kind: &str, params: &'a [&'b str]) -> Result<(&'a [&'b str], u32)> {
+    match params {
+        [.., "index"] => Err(Error::invalid_message(format!("{kind}: `index` requires a value"))),
+        [rest @ .., "index", value] => {
+            let index = value.parse::<u32>().map_err(|_| {
+                Error::invalid_message(format!(
+                    "{kind}: invalid index `{value}` (expected unsigned integer)"
+                ))
+            })?;
+            Ok((rest, index))
+        }
+        _ => Ok((params, 0)),
+    }
+}
+
+/// An action's own words, as its kind's parser reads them: without a
+/// closing `index N` ([`split_index_param`]), and with tc's CONTROLs that
+/// take more than one word, `goto chain N` and `jump N`, joined into one
+/// token, which [`is_verdict`] and [`parse_gact_verdict`] read as a
+/// verdict (#1006). So every kind that takes a bare verdict takes those.
+struct ActionWords<'b> {
+    words: Vec<std::borrow::Cow<'b, str>>,
+    index: u32,
+}
+
+impl<'b> ActionWords<'b> {
+    fn new(kind: &str, params: &[&'b str]) -> Result<Self> {
+        let (params, index) = split_index_param(kind, params)?;
+        let mut words = Vec::with_capacity(params.len());
+        let mut i = 0;
+        while i < params.len() {
+            // Only the exact shapes are joined, and never in a value slot:
+            // `simple sdata jump 5` is the string `jump`, as tc reads it.
+            // Anything else is left for the kind to read, `simple sdata
+            // goto` included.
+            let value_slot = i > 0 && params[i - 1] == "sdata";
+            match params[i..] {
+                ["goto", "chain", n, ..] if !value_slot && n.parse::<u32>().is_ok() => {
+                    words.push(format!("goto chain {n}").into());
+                    i += 3;
+                }
+                ["jump", n, ..] if !value_slot && n.parse::<u32>().is_ok() => {
+                    words.push(format!("jump {n}").into());
+                    i += 2;
+                }
+                _ => {
+                    words.push(params[i].into());
+                    i += 1;
+                }
+            }
+        }
+        Ok(Self { words, index })
+    }
+
+    fn tokens(&self) -> Vec<&str> {
+        self.words.iter().map(|w| w.as_ref()).collect()
+    }
+}
+
+/// An action's tokens with `index N` after them, when it asks for one.
+fn with_index_param(mut params: Vec<String>, index: u32) -> Result<Vec<String>> {
+    if index != 0 {
+        params.extend(["index".to_string(), index.to_string()]);
+    }
+    Ok(params)
+}
+
 /// The token a verdict is written as: what `parse_params` reads for it
 /// (`pass`, `drop`, `pipe`, `reclassify`, `stolen`, `continue`). `None`
 /// for one the grammars have no word for (a goto, `queued`, …).
@@ -105,8 +185,22 @@ pub(crate) fn verdict_token(action: i32) -> Option<&'static str> {
         action::TC_ACT_RECLASSIFY => "reclassify",
         action::TC_ACT_STOLEN => "stolen",
         action::TC_ACT_UNSPEC => "continue",
+        action::TC_ACT_TRAP => "trap",
         _ => return None,
     })
+}
+
+/// The words a verdict is written as, tc's CONTROL: one of
+/// [`verdict_token`]'s, `goto chain N` or `jump N` (#1006).
+fn verdict_params(kind: &str, verdict: i32) -> Result<Vec<String>> {
+    use super::types::tc::action::{TC_ACT_EXT_VAL_MASK, TC_ACT_JUMP, is_goto_chain, tc_act_chain};
+    if is_goto_chain(verdict) {
+        return Ok(vec!["goto".to_string(), "chain".to_string(), tc_act_chain(verdict).to_string()]);
+    }
+    if verdict & !TC_ACT_EXT_VAL_MASK == TC_ACT_JUMP {
+        return Ok(vec!["jump".to_string(), (verdict & TC_ACT_EXT_VAL_MASK).to_string()]);
+    }
+    Ok(vec![verdict_param(kind, verdict)?])
 }
 
 /// The error for a goto to a chain past the 28 bits a verdict carries
@@ -138,15 +232,16 @@ fn verdict_param(kind: &str, action: i32) -> Result<String> {
 fn is_verdict(tok: &str) -> bool {
     matches!(
         tok,
-        "pass" | "ok" | "drop" | "shot" | "pipe" | "reclassify" | "stolen" | "continue"
-    )
+        "pass" | "ok" | "drop" | "shot" | "pipe" | "reclassify" | "stolen" | "continue" | "trap"
+    ) || tok.starts_with("goto chain ")
+        || tok.starts_with("jump ")
 }
 
 /// Push `action`'s bare verdict token onto `out`, unless it is the
 /// `default` the grammar gives without one.
 fn push_verdict(out: &mut Vec<String>, kind: &str, action: i32, default: i32) -> Result<()> {
     if action != default {
-        out.push(verdict_param(kind, action)?);
+        out.extend(verdict_params(kind, action)?);
     }
     Ok(())
 }
@@ -220,12 +315,23 @@ pub struct GactAction {
     /// The chain [`goto_chain`](Self::goto_chain) was given, when a verdict
     /// has no room for it: the action is refused when it is written.
     chain_past_limit: Option<u32>,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl GactAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new gact action with the specified action.
     pub fn new(action: i32) -> Self {
         Self {
+            index: 0,
             action,
             prob_type: gact::PGACT_NONE,
             prob_val: 0,
@@ -339,36 +445,25 @@ impl GactAction {
     /// tokens, missing values, and unparseable verdicts return
     /// `Error::invalid_message("gact: ...")`.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("gact", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         // Default to TC_ACT_OK (pass).
         let mut act = Self::pass();
         let mut i = 0;
         while i < params.len() {
             let key = params[i];
             match key {
-                "pass" | "ok" => {
-                    act = Self::new(action::TC_ACT_OK);
+                // tc's CONTROL, `goto chain N`, `jump N` and `trap`
+                // included (#1006).
+                v if is_verdict(v) => {
+                    act = Self::new(parse_gact_verdict(v)?);
                     i += 1;
                 }
-                "drop" | "shot" => {
-                    act = Self::new(action::TC_ACT_SHOT);
-                    i += 1;
-                }
-                "pipe" => {
-                    act = Self::new(action::TC_ACT_PIPE);
-                    i += 1;
-                }
-                "reclassify" => {
-                    act = Self::new(action::TC_ACT_RECLASSIFY);
-                    i += 1;
-                }
-                "stolen" => {
-                    act = Self::new(action::TC_ACT_STOLEN);
-                    i += 1;
-                }
-                "continue" => {
-                    act = Self::new(action::TC_ACT_UNSPEC);
-                    i += 1;
-                }
+                // nlink's older spelling of `goto chain N`.
                 "goto_chain" => {
                     let s = action_need_value(params, i, "gact", key)?;
                     let chain = action_parse_u32("gact", "goto_chain", s)?;
@@ -413,7 +508,7 @@ impl GactAction {
                 }
                 other => {
                     return Err(Error::invalid_message(format!(
-                        "gact: unknown token `{other}` (recognised: pass/drop/pipe/reclassify/stolen/continue, goto_chain <n>, random determ|netrand <verdict> <val>)"
+                        "gact: unknown token `{other}` (recognised: pass/drop/pipe/reclassify/stolen/continue/trap, goto chain <n>, jump <n>, random determ|netrand <verdict> <val>)"
                     )));
                 }
             }
@@ -433,13 +528,31 @@ impl ActionConfig for GactAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
-        use super::types::tc::action::{is_goto_chain, tc_act_chain};
+        with_index_param(self.own_params()?, self.index)
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
         self.check_chain()?;
-        let mut out = if is_goto_chain(self.action) {
-            vec!["goto_chain".to_string(), tc_act_chain(self.action).to_string()]
-        } else {
-            vec![verdict_param("gact", self.action)?]
-        };
+        let parms = gact::TcGact::new(self.action);
+        builder.append_attr(gact::TCA_GACT_PARMS, &indexed(parms.as_bytes(), self.index));
+
+        // Add probability if set
+        if self.prob_type != gact::PGACT_NONE {
+            let prob = gact::TcGactP::new(self.prob_type, self.prob_val, self.prob_action);
+            builder.append_attr(gact::TCA_GACT_PROB, prob.as_bytes());
+        }
+
+        Ok(())
+    }
+}
+
+impl GactAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
+        self.check_chain()?;
+        // tc's words, `goto chain N` for a goto (#1006): tc refuses
+        // `goto_chain`, which `parse_params` still reads.
+        let mut out = verdict_params("gact", self.action)?;
         let kind = match self.prob_type {
             gact::PGACT_NONE => return Ok(out),
             gact::PGACT_DETERM => "determ",
@@ -457,27 +570,10 @@ impl ActionConfig for GactAction {
                 self.prob_val
             )));
         }
-        out.extend([
-            "random".to_string(),
-            kind.to_string(),
-            verdict_param("gact", self.prob_action)?,
-            self.prob_val.to_string(),
-        ]);
+        out.extend(["random".to_string(), kind.to_string()]);
+        out.extend(verdict_params("gact", self.prob_action)?);
+        out.push(self.prob_val.to_string());
         Ok(out)
-    }
-
-    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        self.check_chain()?;
-        let parms = gact::TcGact::new(self.action);
-        builder.append_attr(gact::TCA_GACT_PARMS, parms.as_bytes());
-
-        // Add probability if set
-        if self.prob_type != gact::PGACT_NONE {
-            let prob = gact::TcGactP::new(self.prob_type, self.prob_val, self.prob_action);
-            builder.append_attr(gact::TCA_GACT_PROB, prob.as_bytes());
-        }
-
-        Ok(())
     }
 }
 
@@ -519,9 +615,19 @@ pub struct MirredAction {
     dev: Option<String>,
     /// Action result after mirred.
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl MirredAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new mirred action.
     fn new_with_ifindex(eaction: i32, ifindex: u32) -> Self {
         // Default action is TC_ACT_STOLEN for redirect, TC_ACT_PIPE for mirror
@@ -533,6 +639,7 @@ impl MirredAction {
         };
 
         Self {
+            index: 0,
             eaction,
             ifindex,
             dev: None,
@@ -670,6 +777,12 @@ impl MirredAction {
     /// `dev` and `ifindex` are mutually exclusive; the parser
     /// rejects both being set.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("mirred", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut direction_ingress = false;
         let mut op_mirror = false;
         let mut ifindex: Option<u32> = None;
@@ -771,7 +884,7 @@ impl ActionConfig for MirredAction {
             )));
         }
         let parms = mirred::TcMirred::new(self.eaction, self.ifindex, self.action);
-        builder.append_attr(mirred::TCA_MIRRED_PARMS, parms.as_bytes());
+        builder.append_attr(mirred::TCA_MIRRED_PARMS, &indexed(parms.as_bytes(), self.index));
         Ok(())
     }
 
@@ -780,6 +893,22 @@ impl ActionConfig for MirredAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
+        with_index_param(self.own_params()?, self.index)
+    }
+
+    fn resolve_devices(&mut self, ifindexes: &HashMap<String, u32>) -> Result<()> {
+        if let Some(dev) = &self.dev {
+            self.ifindex = *ifindexes
+                .get(dev)
+                .ok_or_else(|| Error::interface_not_found(dev).with_context("mirred"))?;
+        }
+        Ok(())
+    }
+}
+
+impl MirredAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
         let (direction, op) = match self.eaction {
             mirred::TCA_EGRESS_REDIR => ("egress", "redirect"),
             mirred::TCA_EGRESS_MIRROR => ("egress", "mirror"),
@@ -798,18 +927,9 @@ impl ActionConfig for MirredAction {
         }
         // The verdict when it is not the one the constructor gives.
         if self.action != Self::new_with_ifindex(self.eaction, 0).action {
-            out.push(verdict_param("mirred", self.action)?);
+            out.extend(verdict_params("mirred", self.action)?);
         }
         Ok(out)
-    }
-
-    fn resolve_devices(&mut self, ifindexes: &HashMap<String, u32>) -> Result<()> {
-        if let Some(dev) = &self.dev {
-            self.ifindex = *ifindexes
-                .get(dev)
-                .ok_or_else(|| Error::interface_not_found(dev).with_context("mirred"))?;
-        }
-        Ok(())
     }
 }
 
@@ -858,6 +978,17 @@ pub struct PoliceAction {
     exceed_action: i32,
     /// Average rate for exceed action.
     avrate: Option<u32>,
+    /// A packet rate and its burst, in packets (#1006): tc's `pkts_rate`
+    /// and `pkts_burst`, instead of a byte rate.
+    pkt_rate: Option<(u64, u64)>,
+    /// Bytes each packet is charged on top of its size (#1006).
+    overhead: u16,
+    /// The least size a packet is charged as (#1006).
+    mpu: u16,
+    /// The link layer the rate table is for (#1006).
+    linklayer: crate::netlink::psched::LinkLayer,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl Default for PoliceAction {
@@ -867,9 +998,18 @@ impl Default for PoliceAction {
 }
 
 impl PoliceAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new police action builder.
     pub fn new() -> Self {
         Self {
+            index: 0,
             rate: 0,
             peakrate: None,
             burst: 0,
@@ -877,7 +1017,42 @@ impl PoliceAction {
             conform_action: action::TC_ACT_OK,
             exceed_action: action::TC_ACT_SHOT,
             avrate: None,
+            pkt_rate: None,
+            overhead: 0,
+            mpu: 0,
+            linklayer: crate::netlink::psched::LinkLayer::Ethernet,
         }
+    }
+
+    /// Police a packet rate instead of a byte rate (#1006): `per_sec`
+    /// packets a second, with a bucket of `burst` packets. tc's `pkts_rate`
+    /// and `pkts_burst`. The kernel takes both or neither, and refuses them
+    /// beside a byte [`rate`](Self::rate) or [`peakrate`](Self::peakrate).
+    pub fn packet_rate(mut self, per_sec: u64, burst: u64) -> Self {
+        self.pkt_rate = Some((per_sec, burst));
+        self
+    }
+
+    /// Charge each packet `bytes` more than its size, for the framing a
+    /// link adds (#1006). tc's `overhead`. With a byte rate only.
+    pub fn overhead(mut self, bytes: u16) -> Self {
+        self.overhead = bytes;
+        self
+    }
+
+    /// Charge a packet smaller than `bytes` as `bytes` (#1006). tc's `mpu`.
+    /// With a byte rate only.
+    pub fn mpu(mut self, bytes: u16) -> Self {
+        self.mpu = bytes;
+        self
+    }
+
+    /// The link layer the rate table is for (#1006): ATM charges whole
+    /// 53-byte cells. tc's `linklayer`. Ethernet, the default, charges a
+    /// packet's size.
+    pub fn linklayer(mut self, linklayer: crate::netlink::psched::LinkLayer) -> Self {
+        self.linklayer = linklayer;
+        self
     }
 
     /// Set the rate. A typed [`Rate`](crate::Rate) since 0.32: this took
@@ -973,6 +1148,12 @@ impl PoliceAction {
     ///   kernel takes that as `255 << cell_log` with a rate and as no limit
     ///   without one (#800).
     /// - `avrate <tc-rate>` — optional stateful average rate.
+    /// - `pkts_rate <n> pkts_burst <n>` — a packet rate and its burst in
+    ///   packets, both or neither, and not with `rate` or `peakrate`
+    ///   (#1006).
+    /// - `overhead <bytes>`, `mpu <size>`, `linklayer ethernet|atm|adsl` —
+    ///   how a packet is charged, with `rate` (#1006).
+    /// - a bare verdict, tc's CONTROL: the exceed verdict.
     /// - `conform-exceed <exceed>[/<conform>]` — as tc-police(8) reads
     ///   it, the exceed action first (`drop/pipe` drops what exceeds and
     ///   pipes what conforms; it was read the other way round until
@@ -981,11 +1162,30 @@ impl PoliceAction {
     ///   Without them, what exceeds is reclassified, as tc(8) does, not
     ///   dropped as [`new`](Self::new)'s default is (#800).
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("police", params)?;
+        let act = Self::parse_own_params(&words.tokens())?;
+        // m_police.c reads `index` anywhere in the line; a closing one has
+        // been taken off already, any other is read in the loop.
+        Ok(if words.index != 0 { act.index(words.index) } else { act })
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut act = Self::tc_defaults();
+        let mut pkt_words: Vec<&str> = Vec::new();
+        let mut framing: Vec<&str> = Vec::new();
         let mut i = 0;
         while i < params.len() {
             let key = params[i];
             match key {
+                "index" => {
+                    let s = action_need_value(params, i, "police", key)?;
+                    let index = s.parse::<u32>().map_err(|_| {
+                        Error::invalid_message(format!("police: invalid index `{s}` (expected unsigned integer)"))
+                    })?;
+                    act = act.index(index);
+                    i += 2;
+                }
                 "rate" => {
                     let s = action_need_value(params, i, "police", key)?;
                     let r = crate::util::Rate::parse(s).map_err(|_| {
@@ -1052,6 +1252,67 @@ impl PoliceAction {
                     act = act.avrate(r);
                     i += 2;
                 }
+                "pkts_rate" | "pkts_burst" => {
+                    let s = action_need_value(params, i, "police", key)?;
+                    let n = s.parse::<u64>().map_err(|_| {
+                        Error::invalid_message(format!(
+                            "police: invalid {key} `{s}` (expected a count of packets)"
+                        ))
+                    })?;
+                    let (mut rate, mut burst) = act.pkt_rate.unwrap_or((0, 0));
+                    if key == "pkts_rate" {
+                        rate = n;
+                    } else {
+                        burst = n;
+                    }
+                    act.pkt_rate = Some((rate, burst));
+                    pkt_words.push(key);
+                    i += 2;
+                }
+                "overhead" => {
+                    let s = action_need_value(params, i, "police", key)?;
+                    act.overhead = s.parse::<u16>().map_err(|_| {
+                        Error::invalid_message(format!(
+                            "police: invalid overhead `{s}` (expected bytes, at most 65535)"
+                        ))
+                    })?;
+                    framing.push(key);
+                    i += 2;
+                }
+                "mpu" => {
+                    let s = action_need_value(params, i, "police", key)?;
+                    act.mpu = crate::util::parse::get_size(s)
+                        .ok()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .ok_or_else(|| {
+                            Error::invalid_message(format!(
+                                "police: invalid mpu `{s}` (expected a size, at most 65535 bytes)"
+                            ))
+                        })?;
+                    framing.push(key);
+                    i += 2;
+                }
+                "linklayer" => {
+                    let s = action_need_value(params, i, "police", key)?;
+                    act.linklayer = match s {
+                        "ethernet" => crate::netlink::psched::LinkLayer::Ethernet,
+                        "atm" | "adsl" => crate::netlink::psched::LinkLayer::Atm,
+                        _ => {
+                            return Err(Error::invalid_message(format!(
+                                "police: invalid linklayer `{s}` (expected ethernet, atm or adsl)"
+                            )));
+                        }
+                    };
+                    framing.push(key);
+                    i += 2;
+                }
+                // tc's CONTROL after the police words: the exceed verdict.
+                v if is_verdict(v) => {
+                    act = act.exceed(parse_gact_verdict(v).map_err(|e| {
+                        Error::invalid_message(e.to_string().replace("gact:", "police:"))
+                    })?);
+                    i += 1;
+                }
                 "conform-exceed" => {
                     // tc-police(8): `conform-exceed EXCEEDACT[/NOTEXCEEDACT]`,
                     // the exceed action first. It was read conform-first,
@@ -1090,10 +1351,37 @@ impl PoliceAction {
                 }
                 other => {
                     return Err(Error::invalid_message(format!(
-                        "police: unknown token `{other}` (recognised: rate, burst/buffer/maxburst, peakrate, mtu, avrate, conform-exceed <exceed>[/<conform>], conform, exceed)"
+                        "police: unknown token `{other}` (recognised: rate, burst/buffer/maxburst, peakrate, mtu, avrate, pkts_rate, pkts_burst, overhead, mpu, linklayer, a verdict, conform-exceed <exceed>[/<conform>], conform, exceed)"
                     )));
                 }
             }
+        }
+        // m_police.c's rules for a packet rate, and nlink's for the
+        // framing words, which only a byte rate's table uses: tc drops
+        // them without one, which is a silent skip.
+        if let Some((rate, burst)) = act.pkt_rate {
+            if !(pkt_words.contains(&"pkts_rate") && pkt_words.contains(&"pkts_burst")) {
+                return Err(Error::invalid_message(
+                    "police: `pkts_rate` and `pkts_burst` go together".to_string(),
+                ));
+            }
+            if act.rate != 0 || act.peakrate.is_some() {
+                return Err(Error::invalid_message(
+                    "police: `pkts_rate` cannot be used with `rate` or `peakrate`".to_string(),
+                ));
+            }
+            if rate == 0 || burst == 0 {
+                return Err(Error::invalid_message(
+                    "police: `pkts_rate` and `pkts_burst` must not be 0".to_string(),
+                ));
+            }
+        }
+        if let Some(word) = framing.first()
+            && act.rate == 0
+        {
+            return Err(Error::invalid_message(format!(
+                "police: `{word}` requires `rate` (it shapes the byte rate's table)"
+            )));
         }
         // m_police.c: "When the TB policer is used, burst is required".
         // Without one the action installed `burst 0b`, a bucket every
@@ -1131,28 +1419,7 @@ impl ActionConfig for PoliceAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
-        let default = Self::tc_defaults();
-        let mut out = Vec::new();
-        out.extend(kv("rate", rate_param("police", "rate", self.rate)?));
-        out.extend(kv("burst", size_param("police", "burst", self.burst.into())?));
-        if let Some(rate) = self.peakrate {
-            out.extend(kv("peakrate", rate_param("police", "peakrate", rate)?));
-        }
-        if self.mtu != default.mtu {
-            out.extend(kv("mtu", size_param("police", "mtu", self.mtu.into())?));
-        }
-        if let Some(rate) = self.avrate {
-            out.extend(kv("avrate", rate_param("police", "avrate", rate.into())?));
-        }
-        // Each on its own: tc(8)'s `conform-exceed` pair is written exceed
-        // first, and the two spellings must not be confused.
-        if self.conform_action != default.conform_action {
-            out.extend(kv("conform", verdict_param("police", self.conform_action)?));
-        }
-        if self.exceed_action != default.exceed_action {
-            out.extend(kv("exceed", verdict_param("police", self.exceed_action)?));
-        }
-        Ok(out)
+        with_index_param(self.own_params()?, self.index)
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
@@ -1168,17 +1435,27 @@ impl ActionConfig for PoliceAction {
         //    rate and fails the action when it returns NULL — which it does
         //    both when the attribute is absent *and* when the ratespec's
         //    cell_log is 0. tc_calc_rtable() fixes both by construction.
-        let linklayer = psched::LinkLayer::default();
+        let linklayer = self.linklayer;
 
-        let mut rate = TcRateSpec {
-            rate: self.rate.min(u32::MAX as u64) as u32,
+        // The framing goes in each rate's spec, as tc puts it (#1006): the
+        // table charges the mpu and the link layer, the kernel the
+        // overhead. Without a byte rate there is no table, and tc sends
+        // none of it, so nothing is.
+        let framed = |rate: u64| TcRateSpec {
+            rate: rate.min(u32::MAX as u64) as u32,
+            overhead: self.overhead,
+            mpu: self.mpu,
             ..Default::default()
         };
+        let mut rate = if self.rate > 0 { framed(self.rate) } else { TcRateSpec::default() };
         let rtab = psched::tc_calc_rtable(&mut rate, self.rate, self.mtu, linklayer);
+        if self.rate == 0 {
+            rate = TcRateSpec::default();
+        }
 
         let mut peakrate = TcRateSpec::default();
         let ptab = self.peakrate.map(|pr| {
-            peakrate.rate = pr.min(u32::MAX as u64) as u32;
+            peakrate = framed(pr);
             psched::tc_calc_rtable(&mut peakrate, pr, self.mtu, linklayer)
         });
 
@@ -1191,7 +1468,7 @@ impl ActionConfig for PoliceAction {
             ..Default::default()
         };
 
-        builder.append_attr(police::TCA_POLICE_TBF, parms.as_bytes());
+        builder.append_attr(police::TCA_POLICE_TBF, &indexed(parms.as_bytes(), self.index));
 
         // Mandatory whenever a rate is set — see (2) above.
         if self.rate > 0 {
@@ -1220,7 +1497,71 @@ impl ActionConfig for PoliceAction {
             builder.append_attr_u32(police::TCA_POLICE_AVRATE, avrate);
         }
 
+        // A packet rate (#1006): the burst in psched ticks, the time the
+        // bucket takes to fill at the rate, as for the byte burst
+        // (`tcf_police_init`: `PSCHED_TICKS2NS(ppsburst)`).
+        if let Some((per_sec, burst)) = self.pkt_rate {
+            // As `parse_params` refuses them: a zero rate or burst, or a
+            // burst the kernel's 32-bit tick count cannot hold.
+            if per_sec == 0 || burst == 0 {
+                return Err(Error::invalid_message("police: a packet rate and its burst must not be 0"));
+            }
+            let burst = u32::try_from(burst).map_err(|_| {
+                Error::invalid_message(format!("police: a packet burst of {burst} is over {}", u32::MAX))
+            })?;
+            let ticks = psched::tc_calc_xmittime(per_sec, burst);
+            builder.append_attr_u64(police::TCA_POLICE_PKTRATE64, per_sec);
+            builder.append_attr_u64(police::TCA_POLICE_PKTBURST64, u64::from(ticks));
+        }
+
         Ok(())
+    }
+}
+
+impl PoliceAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
+        let default = Self::tc_defaults();
+        let mut out = Vec::new();
+        if let Some((per_sec, burst)) = self.pkt_rate {
+            out.extend(kv("pkts_rate", per_sec));
+            out.extend(kv("pkts_burst", burst));
+        }
+        if self.rate != 0 || self.pkt_rate.is_none() {
+            out.extend(kv("rate", rate_param("police", "rate", self.rate)?));
+            out.extend(kv("burst", size_param("police", "burst", self.burst.into())?));
+        }
+        if self.overhead != 0 {
+            out.extend(kv("overhead", self.overhead));
+        }
+        if self.mpu != 0 {
+            out.extend(kv("mpu", self.mpu));
+        }
+        match self.linklayer {
+            crate::netlink::psched::LinkLayer::Ethernet => {}
+            crate::netlink::psched::LinkLayer::Atm => out.extend(kv("linklayer", "atm")),
+            other => {
+                return Err(Error::not_supported(format!("police: linklayer {other:?} has no token")));
+            }
+        }
+        if let Some(rate) = self.peakrate {
+            out.extend(kv("peakrate", rate_param("police", "peakrate", rate)?));
+        }
+        if self.mtu != default.mtu {
+            out.extend(kv("mtu", size_param("police", "mtu", self.mtu.into())?));
+        }
+        if let Some(rate) = self.avrate {
+            out.extend(kv("avrate", rate_param("police", "avrate", rate.into())?));
+        }
+        // Each on its own: tc(8)'s `conform-exceed` pair is written exceed
+        // first, and the two spellings must not be confused.
+        if self.conform_action != default.conform_action {
+            out.extend(kv("conform", verdict_param("police", self.conform_action)?));
+        }
+        if self.exceed_action != default.exceed_action {
+            out.extend(kv("exceed", verdict_param("police", self.exceed_action)?));
+        }
+        Ok(out)
     }
 }
 
@@ -1258,12 +1599,23 @@ pub struct VlanAction {
     vlan_proto: u16,
     /// Action result.
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl VlanAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a pop VLAN action.
     pub fn pop() -> Self {
         Self {
+            index: 0,
             v_action: vlan::TCA_VLAN_ACT_POP,
             vlan_id: None,
             vlan_prio: None,
@@ -1275,6 +1627,7 @@ impl VlanAction {
     /// Create a push VLAN action with the specified VLAN ID.
     pub fn push(vlan_id: u16) -> Self {
         Self {
+            index: 0,
             v_action: vlan::TCA_VLAN_ACT_PUSH,
             vlan_id: Some(vlan_id),
             vlan_prio: None,
@@ -1286,6 +1639,7 @@ impl VlanAction {
     /// Create a modify VLAN action with the specified VLAN ID.
     pub fn modify(vlan_id: u16) -> Self {
         Self {
+            index: 0,
             v_action: vlan::TCA_VLAN_ACT_MODIFY,
             vlan_id: Some(vlan_id),
             vlan_prio: None,
@@ -1330,6 +1684,12 @@ impl VlanAction {
     /// - A verdict (`pass`, `drop`, `pipe`, `reclassify`, `stolen`,
     ///   `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("vlan", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let vlan_vid = |s: &str| -> Result<u16> {
             let id = action_parse_u32("vlan", "id", s)?;
             if id > 4095 {
@@ -1448,6 +1808,37 @@ impl ActionConfig for VlanAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
+        with_index_param(self.own_params()?, self.index)
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        let parms = vlan::TcVlan::new(self.v_action, self.action);
+        builder.append_attr(vlan::TCA_VLAN_PARMS, &indexed(parms.as_bytes(), self.index));
+
+        if let Some(id) = self.vlan_id {
+            builder.append_attr(vlan::TCA_VLAN_PUSH_VLAN_ID, &id.to_ne_bytes());
+        }
+
+        if let Some(prio) = self.vlan_prio {
+            builder.append_attr(vlan::TCA_VLAN_PUSH_VLAN_PRIORITY, &[prio]);
+        }
+
+        // A push's or modify's alone, as tc(8) sends it: a pop has none,
+        // and the kernel neither reads nor reports one (#791).
+        if matches!(self.v_action, vlan::TCA_VLAN_ACT_PUSH | vlan::TCA_VLAN_ACT_MODIFY) {
+            builder.append_attr(
+                vlan::TCA_VLAN_PUSH_VLAN_PROTOCOL,
+                &self.vlan_proto.to_be_bytes(),
+            );
+        }
+
+        Ok(())
+    }
+}
+
+impl VlanAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
         let op = match self.v_action {
             vlan::TCA_VLAN_ACT_POP => "pop",
             vlan::TCA_VLAN_ACT_PUSH => "push",
@@ -1493,30 +1884,6 @@ impl ActionConfig for VlanAction {
         push_verdict(&mut out, "vlan", self.action, action::TC_ACT_PIPE)?;
         Ok(out)
     }
-
-    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        let parms = vlan::TcVlan::new(self.v_action, self.action);
-        builder.append_attr(vlan::TCA_VLAN_PARMS, parms.as_bytes());
-
-        if let Some(id) = self.vlan_id {
-            builder.append_attr(vlan::TCA_VLAN_PUSH_VLAN_ID, &id.to_ne_bytes());
-        }
-
-        if let Some(prio) = self.vlan_prio {
-            builder.append_attr(vlan::TCA_VLAN_PUSH_VLAN_PRIORITY, &[prio]);
-        }
-
-        // A push's or modify's alone, as tc(8) sends it: a pop has none,
-        // and the kernel neither reads nor reports one (#791).
-        if matches!(self.v_action, vlan::TCA_VLAN_ACT_PUSH | vlan::TCA_VLAN_ACT_MODIFY) {
-            builder.append_attr(
-                vlan::TCA_VLAN_PUSH_VLAN_PROTOCOL,
-                &self.vlan_proto.to_be_bytes(),
-            );
-        }
-
-        Ok(())
-    }
 }
 
 // ============================================================================
@@ -1544,11 +1911,22 @@ pub struct MplsAction {
     bos: Option<u8>,
     proto: Option<u16>,
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl MplsAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     fn with(m_action: i32) -> Self {
         Self {
+            index: 0,
             m_action,
             label: None,
             tc: None,
@@ -1635,6 +2013,12 @@ impl MplsAction {
     /// Strict: unknown tokens, missing values, and unparseable values
     /// all error; `push` requires a `label`.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("mpls", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut op: Option<i32> = None;
         let mut label = None;
         let mut tc = None;
@@ -1736,6 +2120,7 @@ impl MplsAction {
         }
 
         Ok(Self {
+            index: 0,
             m_action,
             label,
             tc,
@@ -1753,6 +2138,35 @@ impl ActionConfig for MplsAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
+        with_index_param(self.own_params()?, self.index)
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        let parms = mpls::TcMpls::new(self.m_action, self.action);
+        builder.append_attr(mpls::TCA_MPLS_PARMS, &indexed(parms.as_bytes(), self.index));
+
+        if let Some(proto) = self.proto {
+            builder.append_attr(mpls::TCA_MPLS_PROTO, &proto.to_be_bytes());
+        }
+        if let Some(label) = self.label {
+            builder.append_attr_u32(mpls::TCA_MPLS_LABEL, label);
+        }
+        if let Some(tc) = self.tc {
+            builder.append_attr(mpls::TCA_MPLS_TC, &[tc]);
+        }
+        if let Some(ttl) = self.ttl {
+            builder.append_attr(mpls::TCA_MPLS_TTL, &[ttl]);
+        }
+        if let Some(bos) = self.bos {
+            builder.append_attr(mpls::TCA_MPLS_BOS, &[bos]);
+        }
+        Ok(())
+    }
+}
+
+impl MplsAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
         let op = match self.m_action {
             mpls::TCA_MPLS_ACT_POP => "pop",
             mpls::TCA_MPLS_ACT_PUSH => "push",
@@ -1792,28 +2206,6 @@ impl ActionConfig for MplsAction {
         push_verdict(&mut out, "mpls", self.action, action::TC_ACT_PIPE)?;
         Ok(out)
     }
-
-    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        let parms = mpls::TcMpls::new(self.m_action, self.action);
-        builder.append_attr(mpls::TCA_MPLS_PARMS, parms.as_bytes());
-
-        if let Some(proto) = self.proto {
-            builder.append_attr(mpls::TCA_MPLS_PROTO, &proto.to_be_bytes());
-        }
-        if let Some(label) = self.label {
-            builder.append_attr_u32(mpls::TCA_MPLS_LABEL, label);
-        }
-        if let Some(tc) = self.tc {
-            builder.append_attr(mpls::TCA_MPLS_TC, &[tc]);
-        }
-        if let Some(ttl) = self.ttl {
-            builder.append_attr(mpls::TCA_MPLS_TTL, &[ttl]);
-        }
-        if let Some(bos) = self.bos {
-            builder.append_attr(mpls::TCA_MPLS_BOS, &[bos]);
-        }
-        Ok(())
-    }
 }
 
 // ============================================================================
@@ -1839,9 +2231,19 @@ pub struct SkbmodAction {
     etype: Option<u16>,
     swap_mac: bool,
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl SkbmodAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new skbmod action.
     pub fn new() -> Self {
         Self {
@@ -1893,6 +2295,12 @@ impl SkbmodAction {
     /// one). At least one operation is required. Strict: unknown tokens,
     /// missing values, and unparseable values all error.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("skbmod", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut a = Self::new();
         let mut any = false;
         let mut i = 0;
@@ -1965,6 +2373,45 @@ impl ActionConfig for SkbmodAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
+        with_index_param(self.own_params()?, self.index)
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        let mut flags = 0u64;
+        if self.dmac.is_some() {
+            flags |= skbmod::SKBMOD_F_DMAC;
+        }
+        if self.smac.is_some() {
+            flags |= skbmod::SKBMOD_F_SMAC;
+        }
+        if self.etype.is_some() {
+            flags |= skbmod::SKBMOD_F_ETYPE;
+        }
+        if self.swap_mac {
+            flags |= skbmod::SKBMOD_F_SWAPMAC;
+        }
+
+        let parms = skbmod::TcSkbmod::new(flags, self.action);
+        builder.append_attr(skbmod::TCA_SKBMOD_PARMS, &indexed(parms.as_bytes(), self.index));
+
+        if let Some(dmac) = self.dmac {
+            builder.append_attr(skbmod::TCA_SKBMOD_DMAC, &dmac);
+        }
+        if let Some(smac) = self.smac {
+            builder.append_attr(skbmod::TCA_SKBMOD_SMAC, &smac);
+        }
+        // Host order: `tcf_skbmod_init()` reads `nla_get_u16()` and
+        // converts it itself (#816).
+        if let Some(etype) = self.etype {
+            builder.append_attr(skbmod::TCA_SKBMOD_ETYPE, &etype.to_ne_bytes());
+        }
+        Ok(())
+    }
+}
+
+impl SkbmodAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
         use crate::util::addr::format_mac;
         let mut out = Vec::new();
         if let Some(mac) = self.dmac {
@@ -1991,38 +2438,6 @@ impl ActionConfig for SkbmodAction {
         }
         push_verdict(&mut out, "skbmod", self.action, action::TC_ACT_PIPE)?;
         Ok(out)
-    }
-
-    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        let mut flags = 0u64;
-        if self.dmac.is_some() {
-            flags |= skbmod::SKBMOD_F_DMAC;
-        }
-        if self.smac.is_some() {
-            flags |= skbmod::SKBMOD_F_SMAC;
-        }
-        if self.etype.is_some() {
-            flags |= skbmod::SKBMOD_F_ETYPE;
-        }
-        if self.swap_mac {
-            flags |= skbmod::SKBMOD_F_SWAPMAC;
-        }
-
-        let parms = skbmod::TcSkbmod::new(flags, self.action);
-        builder.append_attr(skbmod::TCA_SKBMOD_PARMS, parms.as_bytes());
-
-        if let Some(dmac) = self.dmac {
-            builder.append_attr(skbmod::TCA_SKBMOD_DMAC, &dmac);
-        }
-        if let Some(smac) = self.smac {
-            builder.append_attr(skbmod::TCA_SKBMOD_SMAC, &smac);
-        }
-        // Host order: `tcf_skbmod_init()` reads `nla_get_u16()` and
-        // converts it itself (#816).
-        if let Some(etype) = self.etype {
-            builder.append_attr(skbmod::TCA_SKBMOD_ETYPE, &etype.to_ne_bytes());
-        }
-        Ok(())
     }
 }
 
@@ -2061,6 +2476,8 @@ pub struct SkbeditAction {
     inherit_dsfield: bool,
     /// Action result.
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 /// Skbedit action attributes.
@@ -2103,6 +2520,14 @@ fn tc_classid(kind: &str, key: &str, s: &str) -> Result<u32> {
 }
 
 impl SkbeditAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new skbedit action builder.
     pub fn new() -> Self {
         Self {
@@ -2170,6 +2595,12 @@ impl SkbeditAction {
     /// - A verdict (`pass`, `drop`, `pipe`, `reclassify`, `stolen`,
     ///   `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("skbedit", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut act = Self::new();
         let mut mark: Option<u32> = None;
         let mut mask: Option<u32> = None;
@@ -2262,6 +2693,44 @@ impl ActionConfig for SkbeditAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
+        with_index_param(self.own_params()?, self.index)
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        let parms = TcGen::new(self.action);
+        builder.append_attr(skbedit::TCA_SKBEDIT_PARMS, &indexed(parms.as_bytes(), self.index));
+
+        if let Some(queue) = self.queue_mapping {
+            builder.append_attr(skbedit::TCA_SKBEDIT_QUEUE_MAPPING, &queue.to_ne_bytes());
+        }
+
+        if let Some(prio) = self.priority {
+            builder.append_attr(skbedit::TCA_SKBEDIT_PRIORITY, &prio.to_ne_bytes());
+        }
+
+        if let Some(mark) = self.mark {
+            builder.append_attr(skbedit::TCA_SKBEDIT_MARK, &mark.to_ne_bytes());
+        }
+
+        if let Some(mask) = self.mark_mask {
+            builder.append_attr(skbedit::TCA_SKBEDIT_MASK, &mask.to_ne_bytes());
+        }
+
+        if let Some(ptype) = self.ptype {
+            builder.append_attr(skbedit::TCA_SKBEDIT_PTYPE, &ptype.to_ne_bytes());
+        }
+
+        if self.inherit_dsfield {
+            builder.append_attr(skbedit::TCA_SKBEDIT_FLAGS, &skbedit::SKBEDIT_F_INHERITDSFIELD.to_ne_bytes());
+        }
+
+        Ok(())
+    }
+}
+
+impl SkbeditAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
         let mut out = Vec::new();
         // A class id, as `parse_params` reads it (#817).
         if let Some(prio) = self.priority {
@@ -2292,37 +2761,6 @@ impl ActionConfig for SkbeditAction {
         }
         push_verdict(&mut out, "skbedit", self.action, action::TC_ACT_PIPE)?;
         Ok(out)
-    }
-
-    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        let parms = TcGen::new(self.action);
-        builder.append_attr(skbedit::TCA_SKBEDIT_PARMS, parms.as_bytes());
-
-        if let Some(queue) = self.queue_mapping {
-            builder.append_attr(skbedit::TCA_SKBEDIT_QUEUE_MAPPING, &queue.to_ne_bytes());
-        }
-
-        if let Some(prio) = self.priority {
-            builder.append_attr(skbedit::TCA_SKBEDIT_PRIORITY, &prio.to_ne_bytes());
-        }
-
-        if let Some(mark) = self.mark {
-            builder.append_attr(skbedit::TCA_SKBEDIT_MARK, &mark.to_ne_bytes());
-        }
-
-        if let Some(mask) = self.mark_mask {
-            builder.append_attr(skbedit::TCA_SKBEDIT_MASK, &mask.to_ne_bytes());
-        }
-
-        if let Some(ptype) = self.ptype {
-            builder.append_attr(skbedit::TCA_SKBEDIT_PTYPE, &ptype.to_ne_bytes());
-        }
-
-        if self.inherit_dsfield {
-            builder.append_attr(skbedit::TCA_SKBEDIT_FLAGS, &skbedit::SKBEDIT_F_INHERITDSFIELD.to_ne_bytes());
-        }
-
-        Ok(())
     }
 }
 
@@ -2365,14 +2803,25 @@ pub struct NatAction {
     egress: bool,
     /// Action result after NAT.
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl NatAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a source NAT (SNAT) action.
     ///
     /// Source NAT translates the source address of packets on egress.
     pub fn snat(old_addr: Ipv4Addr, new_addr: Ipv4Addr) -> Self {
         Self {
+            index: 0,
             old_addr,
             new_addr,
             prefix_len: 32,
@@ -2386,6 +2835,7 @@ impl NatAction {
     /// Destination NAT translates the destination address of packets on ingress.
     pub fn dnat(old_addr: Ipv4Addr, new_addr: Ipv4Addr) -> Self {
         Self {
+            index: 0,
             old_addr,
             new_addr,
             prefix_len: 32,
@@ -2429,6 +2879,12 @@ impl NatAction {
     /// - An optional verdict (`pass`, `drop`, `pipe`, `reclassify`,
     ///   `stolen`, `continue`); `pass` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("nat", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         if params.len() < 3 {
             return Err(Error::invalid_message(
                 "nat: requires `ingress|egress <oldaddr[/prefix]> <newaddr>`".to_string(),
@@ -2514,14 +2970,7 @@ impl ActionConfig for NatAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
-        let old = match self.prefix_len {
-            32 => self.old_addr.to_string(),
-            prefix => format!("{}/{prefix}", self.old_addr),
-        };
-        let direction = if self.egress { "egress" } else { "ingress" };
-        let mut out = vec![direction.to_string(), old, self.new_addr.to_string()];
-        push_verdict(&mut out, "nat", self.action, action::TC_ACT_OK)?;
-        Ok(out)
+        with_index_param(self.own_params()?, self.index)
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
@@ -2553,8 +3002,22 @@ impl ActionConfig for NatAction {
             self.action,
         );
 
-        builder.append_attr(nat::TCA_NAT_PARMS, parms.as_bytes());
+        builder.append_attr(nat::TCA_NAT_PARMS, &indexed(parms.as_bytes(), self.index));
         Ok(())
+    }
+}
+
+impl NatAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
+        let old = match self.prefix_len {
+            32 => self.old_addr.to_string(),
+            prefix => format!("{}/{prefix}", self.old_addr),
+        };
+        let direction = if self.egress { "egress" } else { "ingress" };
+        let mut out = vec![direction.to_string(), old, self.new_addr.to_string()];
+        push_verdict(&mut out, "nat", self.action, action::TC_ACT_OK)?;
+        Ok(out)
     }
 }
 
@@ -2610,14 +3073,25 @@ pub struct TunnelKeyAction {
     no_frag: bool,
     /// Action result.
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl TunnelKeyAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a tunnel key set action.
     ///
     /// This action sets tunnel metadata on packets for encapsulation.
     pub fn set() -> Self {
         Self {
+            index: 0,
             t_action: tunnel_key::TCA_TUNNEL_KEY_ACT_SET,
             src_ipv4: None,
             dst_ipv4: None,
@@ -2638,6 +3112,7 @@ impl TunnelKeyAction {
     /// This action removes tunnel metadata from packets after decapsulation.
     pub fn release() -> Self {
         Self {
+            index: 0,
             t_action: tunnel_key::TCA_TUNNEL_KEY_ACT_RELEASE,
             src_ipv4: None,
             dst_ipv4: None,
@@ -2746,6 +3221,12 @@ impl TunnelKeyAction {
     /// Either operation takes a verdict (`pass`, `drop`, `pipe`,
     /// `reclassify`, `stolen`, `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("tunnel_key", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         // Determine operation first (set vs release).
         let mut op: Option<&str> = None;
         for &t in params {
@@ -2952,61 +3433,12 @@ impl ActionConfig for TunnelKeyAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
-        let op = match self.t_action {
-            tunnel_key::TCA_TUNNEL_KEY_ACT_SET => "set",
-            tunnel_key::TCA_TUNNEL_KEY_ACT_RELEASE => "release",
-            other => {
-                return Err(Error::not_supported(format!(
-                    "tunnel_key: operation {other} has no token"
-                )));
-            }
-        };
-        let mut fields = Vec::new();
-        if let Some(addr) = self.src_ipv4 {
-            fields.extend(kv("src", addr));
-        }
-        if let Some(addr) = self.src_ipv6 {
-            fields.extend(kv("src6", addr));
-        }
-        if let Some(addr) = self.dst_ipv4 {
-            fields.extend(kv("dst", addr));
-        }
-        if let Some(addr) = self.dst_ipv6 {
-            fields.extend(kv("dst6", addr));
-        }
-        if let Some(id) = self.key_id {
-            fields.extend(kv("id", id));
-        }
-        if let Some(port) = self.dst_port {
-            fields.extend(kv("dst_port", port));
-        }
-        if let Some(tos) = self.tos {
-            fields.extend(kv("tos", tos));
-        }
-        if let Some(ttl) = self.ttl {
-            fields.extend(kv("ttl", ttl));
-        }
-        if self.no_csum {
-            fields.push("no_csum".to_string());
-        }
-        if self.no_frag {
-            fields.push("no_frag".to_string());
-        }
-        // A release sends none of them, and its grammar refuses them.
-        if let (Some(field), "release") = (fields.first(), op) {
-            return Err(Error::invalid_message(format!(
-                "tunnel_key: `{field}` is only valid with `set`"
-            )));
-        }
-        let mut out = vec![op.to_string()];
-        out.extend(fields);
-        push_verdict(&mut out, "tunnel_key", self.action, action::TC_ACT_PIPE)?;
-        Ok(out)
+        with_index_param(self.own_params()?, self.index)
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
         let parms = tunnel_key::TcTunnelKey::new(self.t_action, self.action);
-        builder.append_attr(tunnel_key::TCA_TUNNEL_KEY_PARMS, parms.as_bytes());
+        builder.append_attr(tunnel_key::TCA_TUNNEL_KEY_PARMS, &indexed(parms.as_bytes(), self.index));
 
         // Only add metadata for "set" action
         if self.t_action == tunnel_key::TCA_TUNNEL_KEY_ACT_SET {
@@ -3064,6 +3496,62 @@ impl ActionConfig for TunnelKeyAction {
     }
 }
 
+impl TunnelKeyAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
+        let op = match self.t_action {
+            tunnel_key::TCA_TUNNEL_KEY_ACT_SET => "set",
+            tunnel_key::TCA_TUNNEL_KEY_ACT_RELEASE => "release",
+            other => {
+                return Err(Error::not_supported(format!(
+                    "tunnel_key: operation {other} has no token"
+                )));
+            }
+        };
+        let mut fields = Vec::new();
+        if let Some(addr) = self.src_ipv4 {
+            fields.extend(kv("src", addr));
+        }
+        if let Some(addr) = self.src_ipv6 {
+            fields.extend(kv("src6", addr));
+        }
+        if let Some(addr) = self.dst_ipv4 {
+            fields.extend(kv("dst", addr));
+        }
+        if let Some(addr) = self.dst_ipv6 {
+            fields.extend(kv("dst6", addr));
+        }
+        if let Some(id) = self.key_id {
+            fields.extend(kv("id", id));
+        }
+        if let Some(port) = self.dst_port {
+            fields.extend(kv("dst_port", port));
+        }
+        if let Some(tos) = self.tos {
+            fields.extend(kv("tos", tos));
+        }
+        if let Some(ttl) = self.ttl {
+            fields.extend(kv("ttl", ttl));
+        }
+        if self.no_csum {
+            fields.push("no_csum".to_string());
+        }
+        if self.no_frag {
+            fields.push("no_frag".to_string());
+        }
+        // A release sends none of them, and its grammar refuses them.
+        if let (Some(field), "release") = (fields.first(), op) {
+            return Err(Error::invalid_message(format!(
+                "tunnel_key: `{field}` is only valid with `set`"
+            )));
+        }
+        let mut out = vec![op.to_string()];
+        out.extend(fields);
+        push_verdict(&mut out, "tunnel_key", self.action, action::TC_ACT_PIPE)?;
+        Ok(out)
+    }
+}
+
 // ============================================================================
 // ConnmarkAction
 // ============================================================================
@@ -3090,12 +3578,23 @@ pub struct ConnmarkAction {
     zone: u16,
     /// Action result (TC_ACT_PIPE by default).
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl ConnmarkAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new connmark action for the default zone.
     pub fn new() -> Self {
         Self {
+            index: 0,
             zone: 0,
             action: action::TC_ACT_PIPE,
         }
@@ -3104,6 +3603,7 @@ impl ConnmarkAction {
     /// Create a connmark action for a specific zone.
     pub fn with_zone(zone: u16) -> Self {
         Self {
+            index: 0,
             zone,
             action: action::TC_ACT_PIPE,
         }
@@ -3130,6 +3630,12 @@ impl ConnmarkAction {
     /// - A verdict (`pass`, `drop`, `pipe`, `reclassify`, `stolen`,
     ///   `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("connmark", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut act = Self::new();
         let mut i = 0;
         while i < params.len() {
@@ -3178,18 +3684,25 @@ impl ActionConfig for ConnmarkAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
+        with_index_param(self.own_params()?, self.index)
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        let parms = connmark::TcConnmark::new(self.zone, self.action);
+        builder.append_attr(connmark::TCA_CONNMARK_PARMS, &indexed(parms.as_bytes(), self.index));
+        Ok(())
+    }
+}
+
+impl ConnmarkAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
         let mut out = Vec::new();
         if self.zone != 0 {
             out.extend(kv("zone", self.zone));
         }
         push_verdict(&mut out, "connmark", self.action, action::TC_ACT_PIPE)?;
         Ok(out)
-    }
-
-    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        let parms = connmark::TcConnmark::new(self.zone, self.action);
-        builder.append_attr(connmark::TCA_CONNMARK_PARMS, parms.as_bytes());
-        Ok(())
     }
 }
 
@@ -3223,9 +3736,19 @@ pub struct CtinfoAction {
     cpmark_mask: Option<u32>,
     zone: Option<u16>,
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl CtinfoAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new ctinfo action (default verdict: pipe).
     pub fn new() -> Self {
         Self {
@@ -3281,6 +3804,12 @@ impl CtinfoAction {
     /// Strict: unknown tokens, missing values, and unparseable values
     /// all error. At least one of `dscp`/`cpmark` is required.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("ctinfo", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut a = Self::new();
         let mut any = false;
         let mut i = 0;
@@ -3364,6 +3893,34 @@ impl ActionConfig for CtinfoAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
+        with_index_param(self.own_params()?, self.index)
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        use super::types::tc::action::ctinfo;
+
+        let parms = ctinfo::TcCtinfo::new(self.action);
+        builder.append_attr(ctinfo::TCA_CTINFO_ACT, &indexed(parms.as_bytes(), self.index));
+
+        if let Some(zone) = self.zone {
+            builder.append_attr(ctinfo::TCA_CTINFO_ZONE, &zone.to_ne_bytes());
+        }
+        if let Some(mask) = self.dscp_mask {
+            builder.append_attr_u32(ctinfo::TCA_CTINFO_PARMS_DSCP_MASK, mask);
+        }
+        if let Some(statemask) = self.dscp_statemask {
+            builder.append_attr_u32(ctinfo::TCA_CTINFO_PARMS_DSCP_STATEMASK, statemask);
+        }
+        if let Some(mask) = self.cpmark_mask {
+            builder.append_attr_u32(ctinfo::TCA_CTINFO_PARMS_CPMARK_MASK, mask);
+        }
+        Ok(())
+    }
+}
+
+impl CtinfoAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
         let mut out = Vec::new();
         match (self.dscp_mask, self.dscp_statemask) {
             (Some(mask), Some(statemask)) => {
@@ -3389,27 +3946,6 @@ impl ActionConfig for CtinfoAction {
         }
         push_verdict(&mut out, "ctinfo", self.action, action::TC_ACT_PIPE)?;
         Ok(out)
-    }
-
-    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        use super::types::tc::action::ctinfo;
-
-        let parms = ctinfo::TcCtinfo::new(self.action);
-        builder.append_attr(ctinfo::TCA_CTINFO_ACT, parms.as_bytes());
-
-        if let Some(zone) = self.zone {
-            builder.append_attr(ctinfo::TCA_CTINFO_ZONE, &zone.to_ne_bytes());
-        }
-        if let Some(mask) = self.dscp_mask {
-            builder.append_attr_u32(ctinfo::TCA_CTINFO_PARMS_DSCP_MASK, mask);
-        }
-        if let Some(statemask) = self.dscp_statemask {
-            builder.append_attr_u32(ctinfo::TCA_CTINFO_PARMS_DSCP_STATEMASK, statemask);
-        }
-        if let Some(mask) = self.cpmark_mask {
-            builder.append_attr_u32(ctinfo::TCA_CTINFO_PARMS_CPMARK_MASK, mask);
-        }
-        Ok(())
     }
 }
 
@@ -3473,11 +4009,22 @@ pub struct IfeAction {
     etype: Option<u16>,
     metadata: Vec<IfeMetaEntry>,
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl IfeAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     fn new(encode: bool) -> Self {
         Self {
+            index: 0,
             encode,
             dmac: None,
             smac: None,
@@ -3571,6 +4118,12 @@ impl IfeAction {
     /// Strict: unknown tokens, missing values, and unparseable values
     /// all error.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("ife", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut a = match params.first() {
             Some(&"encode") => Self::encode(),
             Some(&"decode") => Self::decode(),
@@ -3645,36 +4198,7 @@ impl ActionConfig for IfeAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
-        use crate::util::addr::format_mac;
-        let mode = if self.encode { "encode" } else { "decode" };
-        let mut out = vec![mode.to_string()];
-        if let Some(mac) = self.dmac {
-            out.extend(kv("dst", format_mac(&mac)));
-        }
-        if let Some(mac) = self.smac {
-            out.extend(kv("src", format_mac(&mac)));
-        }
-        if let Some(etype) = self.etype {
-            out.extend(kv("type", crate::EthProto::new(etype)));
-        }
-        for entry in &self.metadata {
-            let meta = match entry.kind {
-                IfeMeta::Mark => "mark",
-                IfeMeta::Prio => "prio",
-                IfeMeta::TcIndex => "tcindex",
-            };
-            match entry.value {
-                None => out.extend(kv("allow", meta)),
-                Some(v) if entry.kind == IfeMeta::TcIndex && v > u32::from(u16::MAX) => {
-                    return Err(Error::invalid_message(format!(
-                        "ife: tcindex value `{v}` out of range (0–65535)"
-                    )));
-                }
-                Some(v) => out.extend(["use".to_string(), meta.to_string(), v.to_string()]),
-            }
-        }
-        push_verdict(&mut out, "ife", self.action, action::TC_ACT_PIPE)?;
-        Ok(out)
+        with_index_param(self.own_params()?, self.index)
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
@@ -3682,7 +4206,7 @@ impl ActionConfig for IfeAction {
 
         let flags = if self.encode { ife::IFE_ENCODE } else { 0 };
         let parms = ife::TcIfe::new(flags, self.action);
-        builder.append_attr(ife::TCA_IFE_PARMS, parms.as_bytes());
+        builder.append_attr(ife::TCA_IFE_PARMS, &indexed(parms.as_bytes(), self.index));
 
         if let Some(dmac) = self.dmac {
             builder.append_attr(ife::TCA_IFE_DMAC, &dmac);
@@ -3718,6 +4242,42 @@ impl ActionConfig for IfeAction {
         }
 
         Ok(())
+    }
+}
+
+impl IfeAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
+        use crate::util::addr::format_mac;
+        let mode = if self.encode { "encode" } else { "decode" };
+        let mut out = vec![mode.to_string()];
+        if let Some(mac) = self.dmac {
+            out.extend(kv("dst", format_mac(&mac)));
+        }
+        if let Some(mac) = self.smac {
+            out.extend(kv("src", format_mac(&mac)));
+        }
+        if let Some(etype) = self.etype {
+            out.extend(kv("type", crate::EthProto::new(etype)));
+        }
+        for entry in &self.metadata {
+            let meta = match entry.kind {
+                IfeMeta::Mark => "mark",
+                IfeMeta::Prio => "prio",
+                IfeMeta::TcIndex => "tcindex",
+            };
+            match entry.value {
+                None => out.extend(kv("allow", meta)),
+                Some(v) if entry.kind == IfeMeta::TcIndex && v > u32::from(u16::MAX) => {
+                    return Err(Error::invalid_message(format!(
+                        "ife: tcindex value `{v}` out of range (0–65535)"
+                    )));
+                }
+                Some(v) => out.extend(["use".to_string(), meta.to_string(), v.to_string()]),
+            }
+        }
+        push_verdict(&mut out, "ife", self.action, action::TC_ACT_PIPE)?;
+        Ok(out)
     }
 }
 
@@ -3774,9 +4334,19 @@ pub struct GateAction {
     clockid: Option<i32>,
     entries: Vec<GateEntry>,
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl GateAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new gate action (default verdict: pipe).
     pub fn new() -> Self {
         Self {
@@ -3926,6 +4496,12 @@ impl GateAction {
     /// Strict: unknown tokens, missing values, and unparseable values
     /// all error.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("gate", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut a = Self::new();
         let mut i = 0;
 
@@ -4032,50 +4608,14 @@ impl ActionConfig for GateAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        if let Some(prio) = self.priority {
-            out.extend(kv("priority", prio));
-        }
-        for (key, t) in [
-            ("base-time", self.base_time),
-            ("cycle-time", self.cycle_time),
-            ("cycle-time-ext", self.cycle_time_ext),
-        ] {
-            if let Some(t) = t {
-                out.extend(kv(key, Self::time_token(t)));
-            }
-        }
-        if let Some(id) = self.clockid {
-            out.extend(kv("clockid", Self::clockid_token(id)));
-        }
-        for e in &self.entries {
-            let state = if e.open { "open" } else { "close" };
-            out.extend([
-                "sched-entry".to_string(),
-                state.to_string(),
-                Self::time_token(e.interval_ns),
-            ]);
-            // Positional: a max-octets is the value after an ipv.
-            match (e.ipv, e.max_octets) {
-                (None, None) => {}
-                (Some(ipv), None) => out.push(ipv.to_string()),
-                (Some(ipv), Some(octets)) => out.extend([ipv.to_string(), octets.to_string()]),
-                (None, Some(_)) => {
-                    return Err(Error::not_supported(
-                        "gate: a sched-entry's max-octets without an ipv has no token".to_string(),
-                    ));
-                }
-            }
-        }
-        push_verdict(&mut out, "gate", self.action, action::TC_ACT_PIPE)?;
-        Ok(out)
+        with_index_param(self.own_params()?, self.index)
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
         use super::types::tc::action::gate;
 
         let parms = gate::TcGate::new(self.action);
-        builder.append_attr(gate::TCA_GATE_PARMS, parms.as_bytes());
+        builder.append_attr(gate::TCA_GATE_PARMS, &indexed(parms.as_bytes(), self.index));
 
         if let Some(prio) = self.priority {
             builder.append_attr_u32(gate::TCA_GATE_PRIORITY, prio as u32);
@@ -4125,6 +4665,49 @@ impl ActionConfig for GateAction {
     }
 }
 
+impl GateAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        if let Some(prio) = self.priority {
+            out.extend(kv("priority", prio));
+        }
+        for (key, t) in [
+            ("base-time", self.base_time),
+            ("cycle-time", self.cycle_time),
+            ("cycle-time-ext", self.cycle_time_ext),
+        ] {
+            if let Some(t) = t {
+                out.extend(kv(key, Self::time_token(t)));
+            }
+        }
+        if let Some(id) = self.clockid {
+            out.extend(kv("clockid", Self::clockid_token(id)));
+        }
+        for e in &self.entries {
+            let state = if e.open { "open" } else { "close" };
+            out.extend([
+                "sched-entry".to_string(),
+                state.to_string(),
+                Self::time_token(e.interval_ns),
+            ]);
+            // Positional: a max-octets is the value after an ipv.
+            match (e.ipv, e.max_octets) {
+                (None, None) => {}
+                (Some(ipv), None) => out.push(ipv.to_string()),
+                (Some(ipv), Some(octets)) => out.extend([ipv.to_string(), octets.to_string()]),
+                (None, Some(_)) => {
+                    return Err(Error::not_supported(
+                        "gate: a sched-entry's max-octets without an ipv has no token".to_string(),
+                    ));
+                }
+            }
+        }
+        push_verdict(&mut out, "gate", self.action, action::TC_ACT_PIPE)?;
+        Ok(out)
+    }
+}
+
 // ============================================================================
 // CsumAction
 // ============================================================================
@@ -4157,12 +4740,23 @@ pub struct CsumAction {
     update_flags: u32,
     /// Action result (TC_ACT_OK by default).
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl CsumAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new csum action with no checksums selected.
     pub fn new() -> Self {
         Self {
+            index: 0,
             update_flags: 0,
             action: action::TC_ACT_OK,
         }
@@ -4228,6 +4822,12 @@ impl CsumAction {
     /// `reclassify`, `stolen`, `continue`) may be given; `pass` without
     /// one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("csum", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut act = Self::new();
         for &t in params {
             act = match t {
@@ -4281,6 +4881,19 @@ impl ActionConfig for CsumAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
+        with_index_param(self.own_params()?, self.index)
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        let parms = csum::TcCsum::new(self.update_flags, self.action);
+        builder.append_attr(csum::TCA_CSUM_PARMS, &indexed(parms.as_bytes(), self.index));
+        Ok(())
+    }
+}
+
+impl CsumAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
         let unknown = Self::FLAG_TOKENS
             .iter()
             .fold(self.update_flags, |flags, (flag, _)| flags & !flag);
@@ -4296,12 +4909,6 @@ impl ActionConfig for CsumAction {
             .collect();
         push_verdict(&mut out, "csum", self.action, action::TC_ACT_OK)?;
         Ok(out)
-    }
-
-    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        let parms = csum::TcCsum::new(self.update_flags, self.action);
-        builder.append_attr(csum::TCA_CSUM_PARMS, parms.as_bytes());
-        Ok(())
     }
 }
 
@@ -4336,15 +4943,26 @@ pub struct SampleAction {
     trunc_size: Option<u32>,
     /// Action result (TC_ACT_PIPE by default).
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl SampleAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new sample action.
     ///
     /// - `rate`: Sample 1 in N packets
     /// - `group`: Psample group ID to send samples to
     pub fn new(rate: u32, group: u32) -> Self {
         Self {
+            index: 0,
             rate,
             group,
             trunc_size: None,
@@ -4378,6 +4996,12 @@ impl SampleAction {
     /// - A verdict (`pass`, `drop`, `pipe`, `reclassify`, `stolen`,
     ///   `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("sample", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut rate: Option<u32> = None;
         let mut group: Option<u32> = None;
         let mut trunc: Option<u32> = None;
@@ -4438,19 +5062,12 @@ impl ActionConfig for SampleAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        out.extend(kv("rate", self.rate));
-        out.extend(kv("group", self.group));
-        if let Some(trunc) = self.trunc_size {
-            out.extend(kv("trunc", trunc));
-        }
-        push_verdict(&mut out, "sample", self.action, action::TC_ACT_PIPE)?;
-        Ok(out)
+        with_index_param(self.own_params()?, self.index)
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
         let parms = sample::TcSample::new(self.action);
-        builder.append_attr(sample::TCA_SAMPLE_PARMS, parms.as_bytes());
+        builder.append_attr(sample::TCA_SAMPLE_PARMS, &indexed(parms.as_bytes(), self.index));
         builder.append_attr_u32(sample::TCA_SAMPLE_RATE, self.rate);
         builder.append_attr_u32(sample::TCA_SAMPLE_PSAMPLE_GROUP, self.group);
 
@@ -4459,6 +5076,20 @@ impl ActionConfig for SampleAction {
         }
 
         Ok(())
+    }
+}
+
+impl SampleAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        out.extend(kv("rate", self.rate));
+        out.extend(kv("group", self.group));
+        if let Some(trunc) = self.trunc_size {
+            out.extend(kv("trunc", trunc));
+        }
+        push_verdict(&mut out, "sample", self.action, action::TC_ACT_PIPE)?;
+        Ok(out)
     }
 }
 
@@ -4539,6 +5170,8 @@ pub struct CtAction {
     helper_proto: Option<u8>,
     /// Action result.
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl Default for CtAction {
@@ -4548,9 +5181,18 @@ impl Default for CtAction {
 }
 
 impl CtAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new CT action (restore connection state).
     pub fn new() -> Self {
         Self {
+            index: 0,
             ct_action: 0,
             zone: None,
             mark: None,
@@ -4716,6 +5358,12 @@ impl CtAction {
     /// - A verdict (`pass`, `drop`, `pipe`, `reclassify`, `stolen`,
     ///   `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("ct", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         // First pass: pick the entry-point constructor (commit /
         // clear / restore-default).
         let op = params.iter().copied().find_map(|t| match t {
@@ -4884,6 +5532,80 @@ impl ActionConfig for CtAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
+        with_index_param(self.own_params()?, self.index)
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        let parms = ct::TcCt::new(self.action);
+        builder.append_attr(ct::TCA_CT_PARMS, &indexed(parms.as_bytes(), self.index));
+
+        if self.ct_action != 0 {
+            builder.append_attr(ct::TCA_CT_ACTION, &self.ct_action.to_ne_bytes());
+        }
+
+        if let Some(zone) = self.zone {
+            builder.append_attr(ct::TCA_CT_ZONE, &zone.to_ne_bytes());
+        }
+
+        if let Some(mark) = self.mark {
+            builder.append_attr(ct::TCA_CT_MARK, &mark.to_ne_bytes());
+        }
+
+        if let Some(mask) = self.mark_mask {
+            builder.append_attr(ct::TCA_CT_MARK_MASK, &mask.to_ne_bytes());
+        }
+
+        if let Some(labels) = &self.labels {
+            builder.append_attr(ct::TCA_CT_LABELS, labels);
+        }
+
+        if let Some(mask) = &self.labels_mask {
+            builder.append_attr(ct::TCA_CT_LABELS_MASK, mask);
+        }
+
+        if let Some(addr) = self.nat_ipv4_min {
+            builder.append_attr(ct::TCA_CT_NAT_IPV4_MIN, &addr.octets());
+        }
+
+        if let Some(addr) = self.nat_ipv4_max {
+            builder.append_attr(ct::TCA_CT_NAT_IPV4_MAX, &addr.octets());
+        }
+
+        if let Some(addr) = self.nat_ipv6_min {
+            builder.append_attr(ct::TCA_CT_NAT_IPV6_MIN, &addr.octets());
+        }
+
+        if let Some(addr) = self.nat_ipv6_max {
+            builder.append_attr(ct::TCA_CT_NAT_IPV6_MAX, &addr.octets());
+        }
+
+        if let Some(port) = self.nat_port_min {
+            builder.append_attr(ct::TCA_CT_NAT_PORT_MIN, &port.to_be_bytes());
+        }
+
+        if let Some(port) = self.nat_port_max {
+            builder.append_attr(ct::TCA_CT_NAT_PORT_MAX, &port.to_be_bytes());
+        }
+
+        if let Some(name) = &self.helper_name {
+            builder.append_attr_str(ct::TCA_CT_HELPER_NAME, name);
+        }
+
+        if let Some(family) = self.helper_family {
+            builder.append_attr(ct::TCA_CT_HELPER_FAMILY, &[family]);
+        }
+
+        if let Some(proto) = self.helper_proto {
+            builder.append_attr(ct::TCA_CT_HELPER_PROTO, &[proto]);
+        }
+
+        Ok(())
+    }
+}
+
+impl CtAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
         use ct::{
             TCA_CT_ACT_CLEAR as CLEAR, TCA_CT_ACT_COMMIT as COMMIT, TCA_CT_ACT_FORCE as FORCE,
             TCA_CT_ACT_NAT as NAT, TCA_CT_ACT_NAT_DST as NAT_DST, TCA_CT_ACT_NAT_SRC as NAT_SRC,
@@ -4995,73 +5717,6 @@ impl ActionConfig for CtAction {
         push_verdict(&mut out, "ct", self.action, action::TC_ACT_PIPE)?;
         Ok(out)
     }
-
-    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        let parms = ct::TcCt::new(self.action);
-        builder.append_attr(ct::TCA_CT_PARMS, parms.as_bytes());
-
-        if self.ct_action != 0 {
-            builder.append_attr(ct::TCA_CT_ACTION, &self.ct_action.to_ne_bytes());
-        }
-
-        if let Some(zone) = self.zone {
-            builder.append_attr(ct::TCA_CT_ZONE, &zone.to_ne_bytes());
-        }
-
-        if let Some(mark) = self.mark {
-            builder.append_attr(ct::TCA_CT_MARK, &mark.to_ne_bytes());
-        }
-
-        if let Some(mask) = self.mark_mask {
-            builder.append_attr(ct::TCA_CT_MARK_MASK, &mask.to_ne_bytes());
-        }
-
-        if let Some(labels) = &self.labels {
-            builder.append_attr(ct::TCA_CT_LABELS, labels);
-        }
-
-        if let Some(mask) = &self.labels_mask {
-            builder.append_attr(ct::TCA_CT_LABELS_MASK, mask);
-        }
-
-        if let Some(addr) = self.nat_ipv4_min {
-            builder.append_attr(ct::TCA_CT_NAT_IPV4_MIN, &addr.octets());
-        }
-
-        if let Some(addr) = self.nat_ipv4_max {
-            builder.append_attr(ct::TCA_CT_NAT_IPV4_MAX, &addr.octets());
-        }
-
-        if let Some(addr) = self.nat_ipv6_min {
-            builder.append_attr(ct::TCA_CT_NAT_IPV6_MIN, &addr.octets());
-        }
-
-        if let Some(addr) = self.nat_ipv6_max {
-            builder.append_attr(ct::TCA_CT_NAT_IPV6_MAX, &addr.octets());
-        }
-
-        if let Some(port) = self.nat_port_min {
-            builder.append_attr(ct::TCA_CT_NAT_PORT_MIN, &port.to_be_bytes());
-        }
-
-        if let Some(port) = self.nat_port_max {
-            builder.append_attr(ct::TCA_CT_NAT_PORT_MAX, &port.to_be_bytes());
-        }
-
-        if let Some(name) = &self.helper_name {
-            builder.append_attr_str(ct::TCA_CT_HELPER_NAME, name);
-        }
-
-        if let Some(family) = self.helper_family {
-            builder.append_attr(ct::TCA_CT_HELPER_FAMILY, &[family]);
-        }
-
-        if let Some(proto) = self.helper_proto {
-            builder.append_attr(ct::TCA_CT_HELPER_PROTO, &[proto]);
-        }
-
-        Ok(())
-    }
 }
 
 // ============================================================================
@@ -5114,6 +5769,8 @@ pub struct PeditAction {
     keys: Vec<PeditKey>,
     /// Action result.
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 /// A single packet edit key.
@@ -5139,9 +5796,18 @@ impl Default for PeditAction {
 }
 
 impl PeditAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new pedit action.
     pub fn new() -> Self {
         Self {
+            index: 0,
             keys: Vec::new(),
             action: action::TC_ACT_PIPE,
         }
@@ -5369,6 +6035,12 @@ impl PeditAction {
     /// [`PeditAction::set_raw`] / [`add_raw`](PeditAction::add_raw)
     /// rather than being skipped.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("pedit", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut a = Self::new().action(action::TC_ACT_OK);
         let mut any = false;
         let mut i = 0;
@@ -5387,8 +6059,8 @@ impl PeditAction {
                 }
                 // A bare verdict keyword terminates the spec as the
                 // control action.
-                "pass" | "ok" | "drop" | "shot" | "pipe" | "reclassify" | "stolen" | "continue" => {
-                    a.action = parse_gact_verdict(params[i])?;
+                v if is_verdict(v) => {
+                    a.action = parse_gact_verdict(v)?;
                     i += 1;
                 }
                 other => {
@@ -5642,22 +6314,7 @@ impl ActionConfig for PeditAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
-        if self.keys.is_empty() {
-            return Err(Error::invalid_message(
-                "pedit: requires at least one `munge <field> set <value>` spec".to_string(),
-            ));
-        }
-        let mut out = Vec::new();
-        let mut keys = &self.keys[..];
-        while !keys.is_empty() {
-            let (tokens, used) = Self::munge_tokens(keys)?;
-            out.push("munge".to_string());
-            out.extend(tokens);
-            keys = &keys[used..];
-        }
-        // Against what `parse_params` starts from, tc's `pass` (#817).
-        push_verdict(&mut out, "pedit", self.action, action::TC_ACT_OK)?;
-        Ok(out)
+        with_index_param(self.own_params()?, self.index)
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
@@ -5688,7 +6345,7 @@ impl ActionConfig for PeditAction {
             parms_data.extend_from_slice(k.as_bytes());
         }
 
-        builder.append_attr(pedit::TCA_PEDIT_PARMS_EX, &parms_data);
+        builder.append_attr(pedit::TCA_PEDIT_PARMS_EX, &indexed(&parms_data, self.index));
 
         // Write extended key info (header type and command for each key)
         let keys_ex_token = builder.nest_start(pedit::TCA_PEDIT_KEYS_EX);
@@ -5701,6 +6358,28 @@ impl ActionConfig for PeditAction {
         builder.nest_end(keys_ex_token);
 
         Ok(())
+    }
+}
+
+impl PeditAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
+        if self.keys.is_empty() {
+            return Err(Error::invalid_message(
+                "pedit: requires at least one `munge <field> set <value>` spec".to_string(),
+            ));
+        }
+        let mut out = Vec::new();
+        let mut keys = &self.keys[..];
+        while !keys.is_empty() {
+            let (tokens, used) = Self::munge_tokens(keys)?;
+            out.push("munge".to_string());
+            out.extend(tokens);
+            keys = &keys[used..];
+        }
+        // Against what `parse_params` starts from, tc's `pass` (#817).
+        push_verdict(&mut out, "pedit", self.action, action::TC_ACT_OK)?;
+        Ok(out)
     }
 }
 
@@ -6007,6 +6686,63 @@ impl ActionList {
     pub fn build(self) -> Self {
         self
     }
+
+    /// Parse tc's action list, the words a filter line ends with:
+    /// `action <kind> <params…>`, once per action (#1004).
+    ///
+    /// ```text
+    /// action mirred egress redirect dev ifb0
+    /// action vlan pop action gact drop index 7
+    /// action drop
+    /// ```
+    ///
+    /// Each action's words go to its kind's `parse_params`, so every kind
+    /// with one is read, with its `index`. A verdict where the kind
+    /// belongs (`action drop`, `action goto chain 5`) is a gact, as it is
+    /// to tc. Every filter's `parse_params` that carries actions hands
+    /// the words from its first `action` on to this.
+    ///
+    /// # Errors
+    ///
+    /// `action: …` for a list that does not start with `action` or an
+    /// `action` with no kind; the kind's own error for its words.
+    pub fn parse_params(params: &[&str]) -> Result<Self> {
+        if params.first() != Some(&"action") {
+            return Err(Error::invalid_message(format!(
+                "action: an action list starts with `action`, not `{}`",
+                params.first().unwrap_or(&"")
+            )));
+        }
+        let mut list = Self::new();
+        for words in params.split(|p| *p == "action").skip(1) {
+            let Some((kind, rest)) = words.split_first() else {
+                return Err(Error::invalid_message("action: `action` requires a kind"));
+            };
+            list.actions.push(if is_control(kind) {
+                Box::new(GactAction::parse_params(words)?)
+            } else {
+                action_from_params(kind, rest)?
+            });
+        }
+        Ok(list)
+    }
+}
+
+/// A filter's own words and the action list after them: what
+/// [`ActionList::parse_params`] makes of the words from the first `action`.
+pub(crate) fn split_action_params<'a, 'b>(
+    params: &'a [&'b str],
+) -> Result<(&'a [&'b str], Option<ActionList>)> {
+    match params.iter().position(|p| *p == "action") {
+        Some(at) => Ok((&params[..at], Some(ActionList::parse_params(&params[at..])?))),
+        None => Ok((params, None)),
+    }
+}
+
+/// Whether `tok` starts one of tc's CONTROL words: a verdict, standing
+/// where an action's kind does.
+fn is_control(tok: &str) -> bool {
+    is_verdict(tok) || matches!(tok, "goto" | "goto_chain" | "jump" | "trap")
 }
 
 /// The kinds [`action_from_params`] reads: every action with a
@@ -6035,7 +6771,6 @@ const PARAMS_KINDS: [&str; 19] = [
 
 /// An action read from its kind and [`ActionConfig::to_params`] tokens:
 /// the kinds that have a token form (#645).
-#[cfg_attr(not(feature = "serde"), allow(dead_code))]
 pub(crate) fn action_from_params(kind: &str, params: &[&str]) -> Result<Box<dyn ActionConfigDyn>> {
     fn boxed<A: ActionConfig + Clone + std::fmt::Debug + 'static>(
         action: A,
@@ -6122,9 +6857,19 @@ pub struct BpfAction {
     name: Option<String>,
     /// Verdict for this action (TC_ACT_*).
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl BpfAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new `act_bpf` action wrapping the given file descriptor.
     ///
     /// The descriptor must reference a BPF program of type `BPF_PROG_TYPE_SCHED_ACT`.
@@ -6144,6 +6889,7 @@ impl BpfAction {
 
     fn with_fd(fd: super::bpf_fd::ProgFd) -> Self {
         Self {
+            index: 0,
             fd,
             pinned: None,
             name: None,
@@ -6211,6 +6957,12 @@ impl BpfAction {
     /// - `verdict pass|drop|pipe|reclassify|stolen|continue` —
     ///   override the default `pipe` verdict.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("bpf", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut source: Option<Self> = None;
         let mut name: Option<String> = None;
         let mut verdict: Option<i32> = None;
@@ -6249,6 +7001,14 @@ impl BpfAction {
                     name = Some(s.to_string());
                     i += 2;
                 }
+                // tc's CONTROL, a bare verdict (#1006); `verdict <kw>` is
+                // nlink's older spelling.
+                v if is_verdict(v) => {
+                    verdict = Some(parse_gact_verdict(v).map_err(|e| {
+                        Error::invalid_message(e.to_string().replace("gact:", "bpf:"))
+                    })?);
+                    i += 1;
+                }
                 "verdict" => {
                     let s = action_need_value(params, i, "bpf", key)?;
                     verdict = Some(parse_gact_verdict(s).map_err(|e| {
@@ -6259,7 +7019,7 @@ impl BpfAction {
                 }
                 other => {
                     return Err(Error::invalid_message(format!(
-                        "bpf: unknown token `{other}` (recognised: pinned <path>, fd <n>, name <text>, verdict <kw>)"
+                        "bpf: unknown token `{other}` (recognised: pinned <path>, fd <n>, name <text>, a verdict)"
                     )));
                 }
             }
@@ -6294,6 +7054,25 @@ impl ActionConfig for BpfAction {
     /// given by file descriptor has no token form: a descriptor names
     /// nothing outside the process that holds it.
     fn to_params(&self) -> Result<Vec<String>> {
+        with_index_param(self.own_params()?, self.index)
+    }
+
+    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
+        use super::types::tc::action::bpf_act;
+
+        let parms = bpf_act::TcActBpf::new(self.action);
+        builder.append_attr(bpf_act::TCA_ACT_BPF_PARMS, &indexed(parms.as_bytes(), self.index));
+        builder.append_attr_u32(bpf_act::TCA_ACT_BPF_FD, self.fd.raw()? as u32);
+        if let Some(ref name) = self.name {
+            builder.append_attr_str(bpf_act::TCA_ACT_BPF_NAME, name);
+        }
+        Ok(())
+    }
+}
+
+impl BpfAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
         let Some(path) = &self.pinned else {
             return Err(Error::not_supported(
                 "bpf: a program given by file descriptor has no token (one opened with \
@@ -6311,22 +7090,8 @@ impl ActionConfig for BpfAction {
         if let Some(name) = &self.name {
             out.extend(kv("name", name));
         }
-        if self.action != action::TC_ACT_PIPE {
-            out.extend(kv("verdict", verdict_param("bpf", self.action)?));
-        }
+        push_verdict(&mut out, "bpf", self.action, action::TC_ACT_PIPE)?;
         Ok(out)
-    }
-
-    fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
-        use super::types::tc::action::bpf_act;
-
-        let parms = bpf_act::TcActBpf::new(self.action);
-        builder.append_attr(bpf_act::TCA_ACT_BPF_PARMS, parms.as_bytes());
-        builder.append_attr_u32(bpf_act::TCA_ACT_BPF_FD, self.fd.raw()? as u32);
-        if let Some(ref name) = self.name {
-            builder.append_attr_str(bpf_act::TCA_ACT_BPF_NAME, name);
-        }
-        Ok(())
     }
 }
 
@@ -6369,15 +7134,26 @@ pub struct SimpleAction {
     sdata: String,
     /// Verdict (TC_ACT_*).
     action: i32,
+    /// The index the action asks for; 0 lets the kernel pick one (#1003).
+    index: u32,
 }
 
 impl SimpleAction {
+    /// Ask for this index, so that filters can share the action or
+    /// [`Connection::add_action`] makes it where it can be found again
+    /// (#1003). `tc`'s `index N`. 0, the default, lets the kernel pick.
+    pub fn index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
     /// Create a new simple action with the given tag string.
     ///
     /// Default verdict is `TC_ACT_PIPE` so packet processing continues
     /// after the trace fires.
     pub fn new(sdata: impl Into<String>) -> Self {
         Self {
+            index: 0,
             sdata: sdata.into(),
             action: action::TC_ACT_PIPE,
         }
@@ -6419,6 +7195,12 @@ impl SimpleAction {
     /// Callers needing a multi-word tag should construct via
     /// [`SimpleAction::new`] directly.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let words = ActionWords::new("simple", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+    }
+
+    /// [`parse_params`](Self::parse_params) without the `index` word.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut sdata: Option<&str> = None;
         let mut verdict: Option<i32> = None;
         let mut i = 0;
@@ -6430,6 +7212,14 @@ impl SimpleAction {
                     sdata = Some(s);
                     i += 2;
                 }
+                // tc's CONTROL, a bare verdict (#1006); `verdict <kw>` is
+                // nlink's older spelling.
+                v if is_verdict(v) => {
+                    verdict = Some(parse_gact_verdict(v).map_err(|e| {
+                        Error::invalid_message(e.to_string().replace("gact:", "simple:"))
+                    })?);
+                    i += 1;
+                }
                 "verdict" => {
                     let s = action_need_value(params, i, "simple", key)?;
                     verdict = Some(parse_gact_verdict(s).map_err(|e| {
@@ -6439,7 +7229,7 @@ impl SimpleAction {
                 }
                 other => {
                     return Err(Error::invalid_message(format!(
-                        "simple: unknown token `{other}` (recognised: sdata <text>, verdict <kw>)"
+                        "simple: unknown token `{other}` (recognised: sdata <text>, a verdict)"
                     )));
                 }
             }
@@ -6465,18 +7255,14 @@ impl ActionConfig for SimpleAction {
     }
 
     fn to_params(&self) -> Result<Vec<String>> {
-        let mut out = kv("sdata", &self.sdata).to_vec();
-        if self.action != action::TC_ACT_PIPE {
-            out.extend(kv("verdict", verdict_param("simple", self.action)?));
-        }
-        Ok(out)
+        with_index_param(self.own_params()?, self.index)
     }
 
     fn write_options(&self, builder: &mut MessageBuilder) -> Result<()> {
         use super::types::tc::action::simple_act;
 
         let parms = simple_act::TcDefact::new(self.action);
-        builder.append_attr(simple_act::TCA_DEF_PARMS, parms.as_bytes());
+        builder.append_attr(simple_act::TCA_DEF_PARMS, &indexed(parms.as_bytes(), self.index));
 
         // sdata is a NUL-terminated string in a fixed-size buffer.
         // Append the bytes plus the trailing NUL; kernel truncates if
@@ -6485,6 +7271,15 @@ impl ActionConfig for SimpleAction {
         bytes.push(0);
         builder.append_attr(simple_act::TCA_DEF_DATA, &bytes);
         Ok(())
+    }
+}
+
+impl SimpleAction {
+    /// [`ActionConfig::to_params`] without the `index` word.
+    fn own_params(&self) -> Result<Vec<String>> {
+        let mut out = kv("sdata", &self.sdata).to_vec();
+        push_verdict(&mut out, "simple", self.action, action::TC_ACT_PIPE)?;
+        Ok(out)
     }
 }
 
@@ -6512,23 +7307,25 @@ pub struct ActionMessage {
 
 #[nlink_macros::send_futures]
 impl Connection<Route> {
-    /// Add a standalone shared action.
+    /// Add a standalone shared action, and return its index.
     ///
-    /// The kernel assigns the action's index; this slice doesn't
-    /// capture it (use [`Self::dump_actions`] to enumerate after
-    /// add). A future iteration may add `add_action_returning_index`
-    /// once the response-payload-capture path is wired up — see
-    /// Plan 139 §8.
+    /// The index is the one the action asked for
+    /// ([`GactAction::index`] and its like), or the one the kernel
+    /// picked when it asked for none. A filter binds to the action by
+    /// naming the same kind and index. An index that is taken is
+    /// `EEXIST`.
     ///
-    /// Sends `RTM_NEWACTION` with `NLM_F_CREATE`. Wire shape:
+    /// Sends `RTM_NEWACTION` with `NLM_F_CREATE | NLM_F_ECHO`: the kernel
+    /// answers with the action it made, which is where the index is read
+    /// (#1003). Wire shape:
     /// `tcamsg + TCA_ACT_TAB { [1] { TCA_ACT_KIND + TCA_ACT_OPTIONS { ... } } }`.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "add_action", kind = %action.kind()))]
-    pub async fn add_action<A: ActionConfig>(&self, mut action: A) -> Result<()> {
+    pub async fn add_action<A: ActionConfig>(&self, mut action: A) -> Result<u32> {
         let names = self.ifindexes_of(&action.device_names()).await?;
         action.resolve_devices(&names)?;
         let mut b = MessageBuilder::new(
             NlMsgType::RTM_NEWACTION,
-            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_ECHO,
         );
         b.append(&TcaMsg::default());
 
@@ -6541,7 +7338,16 @@ impl Connection<Route> {
         b.nest_end(act);
         b.nest_end(tab);
 
-        self.send_ack(b).await
+        let echo = self.send_echo(b).await?;
+        echo.as_deref()
+            .map(parse_action_messages)
+            .and_then(|made| made.first().map(|made| made.index))
+            .ok_or_else(|| {
+                Error::invalid_message(format!(
+                    "add_action: the kernel's answer does not carry the {} action it made",
+                    action.kind()
+                ))
+            })
     }
 
     /// Delete a standalone shared action by `(kind, index)`.
@@ -6860,9 +7666,27 @@ fn parse_gact_verdict(s: &str) -> Result<i32> {
         "reclassify" => action::TC_ACT_RECLASSIFY,
         "stolen" => action::TC_ACT_STOLEN,
         "continue" => action::TC_ACT_UNSPEC,
+        "trap" => action::TC_ACT_TRAP,
+        // tc's `goto chain N` and `jump N`, joined by `ActionWords` (#1006).
+        joined if joined.starts_with("goto chain ") => {
+            let n = &joined["goto chain ".len()..];
+            let chain = action_parse_u32("gact", "goto chain", n)?;
+            action::tc_act_goto_chain(chain).ok_or_else(|| goto_chain_past_limit("gact", chain))?
+        }
+        joined if joined.starts_with("jump ") => {
+            let n = action_parse_u32("gact", "jump", &joined["jump ".len()..])?;
+            if n > action::TC_ACT_EXT_VAL_MASK as u32 {
+                return Err(Error::invalid_message(format!(
+                    "gact: jump {n} is out of range (at most {})",
+                    action::TC_ACT_EXT_VAL_MASK
+                )));
+            }
+            action::TC_ACT_JUMP | n as i32
+        }
         other => {
             return Err(Error::invalid_message(format!(
-                "gact: unknown verdict `{other}` (expected pass/drop/pipe/reclassify/stolen/continue)"
+                "gact: unknown verdict `{other}` (expected pass/drop/pipe/reclassify/stolen/continue/trap, \
+                 goto chain <n>, jump <n>)"
             )));
         }
     })
@@ -6910,7 +7734,7 @@ const ACTION_KINDS: &[&str] = &[
 /// `TCA_CT_ACTION` first, act_pedit `TCA_PEDIT_KEYS_EX` when the keys are
 /// extended, act_ctinfo its `TCA_CTINFO_TM` (#967). `None` for a kind
 /// nlink does not know.
-fn parms_attrs(kind: &str) -> Option<&'static [u16]> {
+pub(crate) fn parms_attrs(kind: &str) -> Option<&'static [u16]> {
     use super::types::tc::action::{bpf_act, ctinfo, gate, ife, sample, simple_act};
     Some(match kind {
         "gact" => &[gact::TCA_GACT_PARMS],
@@ -7773,7 +8597,8 @@ mod tests {
         let last = (1u32 << 28) - 1;
         let a = GactAction::parse_params(&["goto_chain", &last.to_string()]).unwrap();
         assert_eq!(write_options_bytes(&a), write_options_bytes(&GactAction::goto_chain(last)));
-        assert_eq!(ActionConfig::to_params(&a).unwrap(), ["goto_chain", &last.to_string()]);
+        // Written in tc's words, which tc reads (#1006).
+        assert_eq!(ActionConfig::to_params(&a).unwrap(), ["goto", "chain", &last.to_string()]);
 
         for past in [1u32 << 28, (1 << 28) + 5, u32::MAX] {
             let err = GactAction::parse_params(&["goto_chain", &past.to_string()]).unwrap_err();
@@ -8465,6 +9290,35 @@ mod tests {
         assert_eq!(write_options_bytes(&a), write_options_bytes(&b));
     }
 
+    /// #1006 review: a CONTROL word in a value slot is a value. tc reads
+    /// `sdata jump 5` as the string `jump` and stops at `5`; joining the
+    /// two made the string `jump 5`.
+    #[test]
+    fn simple_sdata_is_never_joined_with_a_control_word() {
+        assert!(SimpleAction::parse_params(&["sdata", "jump", "5"]).is_err());
+        let goto = SimpleAction::parse_params(&["sdata", "goto"]).unwrap();
+        assert_eq!(write_options_bytes(&goto), write_options_bytes(&SimpleAction::new("goto")));
+    }
+
+    /// #1006 review: m_police reads `index` anywhere in its line.
+    #[test]
+    fn police_takes_index_anywhere() {
+        let middle = PoliceAction::parse_params(&["rate", "1mbit", "burst", "10k", "index", "5", "drop"]).unwrap();
+        let last = PoliceAction::parse_params(&["rate", "1mbit", "burst", "10k", "drop", "index", "5"]).unwrap();
+        assert_eq!(write_options_bytes(&middle), write_options_bytes(&last));
+    }
+
+    /// #1006 review: the builder refuses what `parse_params` refuses, a
+    /// zero packet rate or burst, and a burst over 32 bits.
+    #[test]
+    fn police_builder_refuses_a_zero_packet_rate() {
+        for (rate, burst) in [(0, 10), (10, 0), (10, u64::from(u32::MAX) + 1)] {
+            let mut b = MessageBuilder::new(0, 0);
+            let act = PoliceAction::new().packet_rate(rate, burst);
+            assert!(ActionConfig::write_options(&act, &mut b).is_err(), "{rate} {burst}");
+        }
+    }
+
     #[test]
     fn simple_parse_params_with_verdict() {
         let a = SimpleAction::parse_params(&["sdata", "trace", "verdict", "drop"]).unwrap();
@@ -8580,6 +9434,56 @@ mod tests {
     /// #959: a police `rate` needs a `burst`, as tc has it ("When the TB
     /// policer is used, burst is required"). Without one the action
     /// installed `burst 0b`, a bucket every packet exceeds.
+    /// #1006: a packet rate and the framing words, as tc reads and refuses
+    /// them, and what goes on the wire for each.
+    #[test]
+    fn police_reads_a_packet_rate_and_framing() {
+        use super::super::types::tc::action::police::{
+            TCA_POLICE_PKTBURST64, TCA_POLICE_PKTRATE64, TCA_POLICE_TBF,
+        };
+        use crate::netlink::test_support::action_attrs;
+        let pps = PoliceAction::parse_params(&["pkts_rate", "1000", "pkts_burst", "100", "drop"]).unwrap();
+        assert_eq!(
+            ActionConfig::to_params(&pps).unwrap(),
+            ["pkts_rate", "1000", "pkts_burst", "100", "exceed", "drop"]
+        );
+        let attrs = action_attrs(&pps);
+        let u64_at = |id| u64::from_ne_bytes(attrs[&id][..8].try_into().unwrap());
+        assert_eq!(u64_at(TCA_POLICE_PKTRATE64), 1000);
+        // 100 packets at 1000 a second: 100 ms, in 64 ns ticks.
+        assert_eq!(u64_at(TCA_POLICE_PKTBURST64), 1_562_500);
+        assert!(!attrs.contains_key(&police::TCA_POLICE_RATE), "no rate table");
+
+        let framed = PoliceAction::parse_params(&[
+            "rate", "1mbit", "burst", "32k", "overhead", "14", "mpu", "64", "linklayer", "adsl",
+        ])
+        .unwrap();
+        assert_eq!(
+            ActionConfig::to_params(&framed).unwrap(),
+            ["rate", "1mbit", "burst", "32kib", "overhead", "14", "mpu", "64", "linklayer", "atm"]
+        );
+        // struct tc_police's rate spec at 20: cell_log, linklayer,
+        // overhead, cell_align, mpu.
+        let tbf = &action_attrs(&framed)[&TCA_POLICE_TBF];
+        assert_eq!(tbf[21], 2, "TC_LINKLAYER_ATM");
+        assert_eq!(u16::from_ne_bytes([tbf[22], tbf[23]]), 14);
+        assert_eq!(u16::from_ne_bytes([tbf[26], tbf[27]]), 64);
+
+        for (line, says) in [
+            (&["pkts_rate", "10"][..], "go together"),
+            (&["pkts_burst", "10"][..], "go together"),
+            (&["pkts_rate", "10", "pkts_burst", "1", "rate", "1mbit", "burst", "1k"][..], "cannot be used with"),
+            (&["pkts_rate", "0", "pkts_burst", "1"][..], "must not be 0"),
+            (&["pkts_rate", "x", "pkts_burst", "1"][..], "invalid pkts_rate"),
+            (&["pkts_rate", "10", "pkts_burst", "1", "mpu", "64"][..], "`mpu` requires `rate`"),
+            (&["rate", "1mbit", "burst", "1k", "overhead", "70000"][..], "invalid overhead"),
+            (&["rate", "1mbit", "burst", "1k", "linklayer", "token"][..], "invalid linklayer"),
+        ] {
+            let err = PoliceAction::parse_params(line).unwrap_err().to_string();
+            assert!(err.starts_with("invalid message: police:") && err.contains(says), "{line:?}: {err}");
+        }
+    }
+
     #[test]
     fn police_parse_params_rate_without_burst_is_refused() {
         let err = PoliceAction::parse_params(&["rate", "1mbit"]).unwrap_err();
@@ -9012,7 +9916,16 @@ mod params_tests {
         // A value over tc's limit has no token.
         let odd = GactAction::pass().random_drop_one_in(10001);
         assert!(ActionConfig::to_params(&odd).is_err());
-        assert!(ActionConfig::to_params(&GactAction::new(action::TC_ACT_TRAP)).is_err());
+        // tc's CONTROL (#1006): `trap`, `jump N` and `goto chain N`.
+        assert_eq!(round_trips(GactAction::new(action::TC_ACT_TRAP)), ["trap"]);
+        assert_eq!(round_trips(GactAction::new(action::TC_ACT_JUMP | 2)), ["jump", "2"]);
+        assert_eq!(round_trips(GactAction::goto_chain(7)), ["goto", "chain", "7"]);
+        assert_eq!(
+            round_trips(GactAction::pass().deterministic(10, action::tc_act_goto_chain(3).unwrap())),
+            ["pass", "random", "determ", "goto", "chain", "3", "10"]
+        );
+        // `queued` and `repeat` have no word in tc.
+        assert!(ActionConfig::to_params(&GactAction::new(action::TC_ACT_QUEUED)).is_err());
     }
 
     /// A goto is its opcode, not one bit of it: `continue` (-1) has every
@@ -9114,8 +10027,9 @@ mod params_tests {
         // What `parse_params` refuses, the writer does too.
         assert!(ActionConfig::to_params(&VlanAction::push(5000)).is_err());
         assert!(ActionConfig::to_params(&VlanAction::pop().priority(8)).is_err());
+        // A goto is tc's CONTROL, as for every kind (#1006).
         let goto = VlanAction::pop().action(action::tc_act_goto_chain(2).unwrap());
-        assert!(ActionConfig::to_params(&goto).is_err());
+        assert_eq!(round_trips(goto), ["pop", "goto", "chain", "2"]);
     }
 
     #[test]
@@ -9502,10 +10416,10 @@ mod params_tests {
         ] {
             round_trips(a);
         }
-        assert_eq!(
-            round_trips(SimpleAction::new("y").drop()),
-            ["sdata", "y", "verdict", "drop"]
-        );
+        // A bare verdict, as tc writes it (#1006); `verdict drop` still reads.
+        assert_eq!(round_trips(SimpleAction::new("y").drop()), ["sdata", "y", "drop"]);
+        let older = SimpleAction::parse_params(&["sdata", "y", "verdict", "drop"]).unwrap();
+        assert_eq!(bytes(&older), bytes(&SimpleAction::new("y").drop()));
     }
 
     /// A program opened from its pin is written as the path; one given by
@@ -9517,7 +10431,7 @@ mod params_tests {
         let tokens = ActionConfig::to_params(&a).unwrap();
         assert_eq!(
             tokens,
-            ["pinned", "/sys/fs/bpf/nlink-test-absent", "name", "trace", "verdict", "drop"]
+            ["pinned", "/sys/fs/bpf/nlink-test-absent", "name", "trace", "drop"]
         );
         // Read back, the pin is opened again, and this one does not exist.
         let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();

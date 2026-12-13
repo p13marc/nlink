@@ -3121,17 +3121,23 @@ async fn a_declared_bpf_action_is_compared_by_its_program() -> Result<()> {
     Ok(())
 }
 
-const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
-const BPF_PROG_TYPE_SCHED_ACT: u32 = 4;
+pub(crate) const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
+pub(crate) const BPF_PROG_TYPE_SCHED_ACT: u32 = 4;
 
 /// A program that returns 0, of a given type, pinned in bpffs and unpinned
 /// on drop.
-struct BpfPin {
-    path: std::path::PathBuf,
+pub(crate) struct BpfPin {
+    pub(crate) path: std::path::PathBuf,
 }
 
 impl BpfPin {
-    fn load(tag: &str, prog_type: u32) -> Result<Self> {
+    pub(crate) fn load(tag: &str, prog_type: u32) -> Result<Self> {
+        Self::load_returning(tag, prog_type, 0)
+    }
+
+    /// A program that returns `r0`: for a classifier 0 is no match and -1
+    /// is a match with the filter's class.
+    pub(crate) fn load_returning(tag: &str, prog_type: u32, r0: i32) -> Result<Self> {
         use std::os::fd::{FromRawFd, OwnedFd};
         // `union bpf_attr`'s BPF_PROG_LOAD and BPF_OBJ_* members, as far
         // as they are used.
@@ -3163,8 +3169,11 @@ impl BpfPin {
             };
             if ret < 0 { Err(std::io::Error::last_os_error()) } else { Ok(ret) }
         }
-        // r0 = 0; exit. Byte 0 is the opcode on either byte order.
-        let insns: [[u8; 8]; 2] = [[0xb7, 0, 0, 0, 0, 0, 0, 0], [0x95, 0, 0, 0, 0, 0, 0, 0]];
+        // r0 = imm; exit. Byte 0 is the opcode on either byte order; the
+        // registers byte is 0 either way, and the imm is in host order.
+        let imm = r0.to_ne_bytes();
+        let insns: [[u8; 8]; 2] =
+            [[0xb7, 0, 0, 0, imm[0], imm[1], imm[2], imm[3]], [0x95, 0, 0, 0, 0, 0, 0, 0]];
         let license = c"GPL";
         let load = ProgLoad {
             prog_type,
@@ -4381,7 +4390,7 @@ async fn every_action_kinds_lines_install_as_tcs() -> Result<()> {
     nlink::require_modules!(
         "dummy", "sch_ingress", "cls_matchall", "act_gact", "act_mirred", "act_vlan", "act_mpls", "act_skbmod",
         "act_skbedit", "act_connmark", "act_csum", "act_nat", "act_tunnel_key", "act_ct", "act_pedit",
-        "act_simple", "act_sample", "act_gate", "act_ctinfo", "act_ife"
+        "act_simple", "act_sample", "act_gate", "act_ctinfo", "act_ife", "act_police"
     );
 
     fn list(kind: &str, w: &[&str]) -> Result<ActionList> {
@@ -4402,6 +4411,7 @@ async fn every_action_kinds_lines_install_as_tcs() -> Result<()> {
             "gate" => ActionList::new().with(GateAction::parse_params(w)?),
             "ctinfo" => ActionList::new().with(CtinfoAction::parse_params(w)?),
             "ife" => ActionList::new().with(IfeAction::parse_params(w)?),
+            "police" => ActionList::new().with(PoliceAction::parse_params(w)?),
             other => panic!("no parser for {other}"),
         })
     }
@@ -4456,6 +4466,19 @@ async fn every_action_kinds_lines_install_as_tcs() -> Result<()> {
         ("ctinfo", "dscp 0xfc 0x01 zone 5"),
         ("ife", "encode allow mark"),
         ("ife", "encode type 0xed3e use mark 5"),
+        // tc's CONTROL in every kind that takes a verdict (#1006).
+        ("gact", "trap"),
+        ("gact", "jump 1"),
+        ("gact", "goto chain 5"),
+        ("vlan", "pop goto chain 4"),
+        ("skbedit", "mark 5 trap"),
+        ("csum", "iph jump 1"),
+        ("simple", "sdata hello drop"),
+        ("simple", "sdata hello goto chain 2"),
+        // A packet rate, which has no rate table (#1006).
+        ("police", "pkts_rate 1000 pkts_burst 100"),
+        ("police", "pkts_rate 1000 pkts_burst 100 conform-exceed drop/pass"),
+        ("police", "pkts_rate 5 pkts_burst 1 drop"),
     ];
 
     let (ns, conn, d0) = clsact_d0("tc-act-sweep").await?;
@@ -4536,6 +4559,11 @@ async fn police_conform_exceed_reads_as_tc_reads_it() -> Result<()> {
         "rate 1mbit burst 32k",
         "rate 1mbit burst 32k conform-exceed pipe",
         "rate 1mbit burst 32k mtu 9000",
+        // How a packet is charged, and a bare exceed verdict (#1006).
+        "rate 1mbit burst 32k overhead 14 linklayer atm",
+        "rate 1mbit burst 32k mpu 64",
+        "rate 10mbit burst 64k peakrate 20mbit mtu 2k overhead 4 linklayer adsl",
+        "rate 1mbit burst 32k drop",
     ] {
         same_as_tc(&ns, "police", line, async |a| matchall_at_prio_2(&conn, d0, a).await, |w| {
             Ok(ActionList::new().with(PoliceAction::parse_params(w)?))

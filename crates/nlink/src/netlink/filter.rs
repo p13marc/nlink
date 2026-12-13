@@ -272,6 +272,8 @@ pub struct U32Filter {
     /// `offset …`: where the next header starts, for the keys of the
     /// table this filter links to (#492).
     offset: U32Offset,
+    /// Actions to run on a match (#1004).
+    actions: Option<ActionList>,
 }
 
 /// The selector's `offset` fields (`tc … u32 offset [plus N] [at N]
@@ -287,6 +289,20 @@ struct U32Offset {
 }
 
 impl U32Filter {
+    /// Run these actions on a match (#1004): tc's `u32 … action …`.
+    /// The usual redirect to an IFB is one, `u32 match … action mirred
+    /// egress redirect dev ifb0`.
+    pub fn actions(mut self, actions: ActionList) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
+    /// Its actions, if any.
+    #[cfg_attr(not(feature = "serde"), allow(dead_code))]
+    pub(crate) fn action_list(&self) -> Option<&ActionList> {
+        self.actions.as_ref()
+    }
+
     /// A u32 handle: hash table `htid`, bucket and node, which `tc(8)`
     /// writes `htid:bucket:node` in hex — `htid << 20 | bucket << 12 |
     /// node`. `U32Filter::handle(2, 0, 0)` is `2:`, the form [`ht`],
@@ -587,6 +603,16 @@ impl U32Filter {
     /// - `match icmp type|code` and IPv6 named-matches need new
     ///   setters; defer until requested.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut f = Self::new();
         let mut i = 0;
         while i < params.len() {
@@ -894,6 +920,8 @@ impl U32Filter {
 }
 
 impl FilterConfig for U32Filter {
+    from_actions!();
+
     fn kind(&self) -> &'static str {
         "u32"
     }
@@ -977,6 +1005,12 @@ impl FilterConfig for U32Filter {
         // Add classifier flags (skip_hw / skip_sw) if any are set.
         if self.flags != 0 {
             builder.append_attr_u32(u32_mod::TCA_U32_FLAGS, self.flags);
+        }
+
+        if let Some(actions) = &self.actions {
+            let nest = builder.nest_start(u32_mod::TCA_U32_ACT);
+            actions.write_to(builder)?;
+            builder.nest_end(nest);
         }
 
         Ok(())
@@ -1453,6 +1487,11 @@ pub struct FlowerFilter {
     src_port: Option<u16>,
     /// Destination port.
     dst_port: Option<u16>,
+    /// The bits of `src_port` that must match; `None` is all of them
+    /// (#1007).
+    src_port_mask: Option<u16>,
+    /// The bits of `dst_port` that must match; `None` is all of them.
+    dst_port_mask: Option<u16>,
     /// Source port range, inclusive (min, max).
     src_port_range: Option<(u16, u16)>,
     /// Destination port range, inclusive (min, max).
@@ -1509,6 +1548,7 @@ pub struct FlowerFilter {
     enc_key_id: Option<u32>,
     enc_src_ip: Option<(IpAddr, u8)>,
     enc_dst_ip: Option<(IpAddr, u8)>,
+    enc_src_port: Option<u16>,
     enc_dst_port: Option<u16>,
     enc_tos: Option<(u8, u8)>,
     enc_ttl: Option<(u8, u8)>,
@@ -1667,6 +1707,7 @@ impl FlowerFilter {
     /// would make of it.
     pub fn src_port(mut self, port: u16) -> Self {
         self.src_port = Some(port);
+        self.src_port_mask = None;
         self.src_port_range = None;
         self
     }
@@ -1676,6 +1717,7 @@ impl FlowerFilter {
     /// [`src_port`](Self::src_port) apply.
     pub fn dst_port(mut self, port: u16) -> Self {
         self.dst_port = Some(port);
+        self.dst_port_mask = None;
         self.dst_port_range = None;
         self
     }
@@ -1694,6 +1736,7 @@ impl FlowerFilter {
     pub fn src_port_range(mut self, min: u16, max: u16) -> Self {
         self.src_port_range = Some((min, max));
         self.src_port = None;
+        self.src_port_mask = None;
         self
     }
 
@@ -1724,6 +1767,47 @@ impl FlowerFilter {
     pub fn dst_port_range(mut self, min: u16, max: u16) -> Self {
         self.dst_port_range = Some((min, max));
         self.dst_port = None;
+        self.dst_port_mask = None;
+        self
+    }
+
+    /// Match the bits of the source port that `mask` sets (#1007): tc's
+    /// `src_port 1024/0xfc00`, ports 1024 to 2047. Replaces a
+    /// [`src_port`](Self::src_port) or a range, under the same rules. A
+    /// mask of `0xffff` is [`src_port`](Self::src_port); one of 0 matches
+    /// every port, and the kernel keeps no port for it, so none is sent.
+    pub fn src_port_masked(mut self, port: u16, mask: u16) -> Self {
+        self = self.src_port(port);
+        self.src_port_mask = (mask != 0xffff).then_some(mask);
+        self
+    }
+
+    /// Match the bits of the destination port that `mask` sets (#1007):
+    /// tc's `dst_port 80/0xfff0`, ports 80 to 95. As
+    /// [`src_port_masked`](Self::src_port_masked).
+    ///
+    /// ```no_run
+    /// # use nlink::{EthProto, FilterPriority};
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let conn = nlink::Connection::<nlink::Route>::new()?;
+    /// use nlink::netlink::filter::FlowerFilter;
+    /// use nlink::TcHandle;
+    ///
+    /// // TCP to ports 8000-8015 into class 1:2.
+    /// let filter = FlowerFilter::new()
+    ///     .classid(TcHandle::new(1, 2))
+    ///     .ipv4()
+    ///     .ip_proto_tcp()
+    ///     .dst_port_masked(8000, 0xfff0)
+    ///     .build();
+    /// conn.add_filter_full("eth0", TcHandle::major_only(1), None, EthProto::IP, FilterPriority::new(1), filter)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn dst_port_masked(mut self, port: u16, mask: u16) -> Self {
+        self = self.dst_port(port);
+        self.dst_port_mask = (mask != 0xffff).then_some(mask);
         self
     }
 
@@ -1942,6 +2026,15 @@ impl FlowerFilter {
         self
     }
 
+    /// Match a tunnel's outer UDP source port (#1007):
+    /// `TCA_FLOWER_KEY_ENC_UDP_SRC_PORT`. iproute2 has no word for it (6.15
+    /// refuses `enc_src_port`); `parse_params` reads one, so that
+    /// [`to_params`](Self::to_params) can write it.
+    pub fn enc_src_port(mut self, port: u16) -> Self {
+        self.enc_src_port = Some(port);
+        self
+    }
+
     /// Match a tunnel's outer TOS under a mask.
     pub fn enc_tos(mut self, tos: u8, mask: u8) -> Self {
         self.enc_tos = Some((tos, mask));
@@ -2058,9 +2151,10 @@ impl FlowerFilter {
     /// - `src_ip <addr[/prefix]>` / `dst_ip <addr[/prefix]>` — IPv4 or
     ///   IPv6 (auto-detected via `:` presence). Bare address means
     ///   `/32` (v4) or `/128` (v6). Sets `eth_type` if not already set.
-    /// - `src_port <port|min-max>` / `dst_port <port|min-max>` — a range
+    /// - `src_port <port|min-max|port/mask>` / `dst_port …` — a range
     ///   (`8000-8100`, inclusive, `min` below `max`) is a port-range key,
-    ///   as in tc(8). Either needs `ip_proto` `tcp`, `udp` or `sctp`, in any
+    ///   as in tc(8); `80/0xfff0` matches the bits the mask sets (#1007),
+    ///   both numbers read as C reads them, as tc does. Either needs `ip_proto` `tcp`, `udp` or `sctp`, in any
     ///   order; installing one without is an error
     /// - `src_mac <mac>` / `dst_mac <mac>` — `xx:xx:xx:xx:xx:xx`
     /// - `eth_type <name|hex>` — `ip` / `ipv4` / `ipv6` / `arp` / `vlan`
@@ -2098,6 +2192,16 @@ impl FlowerFilter {
     /// # }
     /// ```
     pub fn parse_params(params: &[&str]) -> crate::Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> crate::Result<Self> {
         use crate::Error;
         let mut f = Self::new();
         let mut i = 0;
@@ -2126,6 +2230,7 @@ impl FlowerFilter {
                 "src_port" => {
                     f = match parse_flower_port(key, need_value()?)? {
                         FlowerPort::One(port) => f.src_port(port),
+                        FlowerPort::Masked(port, mask) => f.src_port_masked(port, mask),
                         FlowerPort::Range(min, max) => f.src_port_range(min, max),
                     };
                     i += 2;
@@ -2133,6 +2238,7 @@ impl FlowerFilter {
                 "dst_port" => {
                     f = match parse_flower_port(key, need_value()?)? {
                         FlowerPort::One(port) => f.dst_port(port),
+                        FlowerPort::Masked(port, mask) => f.dst_port_masked(port, mask),
                         FlowerPort::Range(min, max) => f.dst_port_range(min, max),
                     };
                     i += 2;
@@ -2356,24 +2462,18 @@ impl FlowerFilter {
                     f = if key == "enc_src_ip" { f.enc_src_ip(addr, plen) } else { f.enc_dst_ip(addr, plen) };
                     i += 2;
                 }
-                "enc_dst_port" => {
+                "enc_dst_port" | "enc_src_port" => {
                     let s = need_value()?;
                     let port = s.parse::<u16>().map_err(|_| {
-                        Error::invalid_message(format!("flower: invalid enc_dst_port `{s}`"))
+                        Error::invalid_message(format!("flower: invalid {key} `{s}`"))
                     })?;
-                    f = f.enc_dst_port(port);
+                    f = if key == "enc_dst_port" { f.enc_dst_port(port) } else { f.enc_src_port(port) };
                     i += 2;
                 }
                 "enc_tos" | "enc_ttl" => {
                     let (v, m) = parse_value_mask_u8(need_value()?, key)?;
                     f = if key == "enc_tos" { f.enc_tos(v, m) } else { f.enc_ttl(v, m) };
                     i += 2;
-                }
-                "action" | "actions" => {
-                    return Err(Error::invalid_message(format!(
-                        "flower: `{key}` is not modelled by FlowerFilter::parse_params — build the \
-                         filter and attach them with FlowerFilter::actions(ActionList)"
-                    )));
                 }
                 other => {
                     return Err(Error::invalid_message(format!(
@@ -2422,12 +2522,15 @@ impl FlowerFilter {
                 put(key, format!("{a}/{l}"));
             }
         }
-        for (key, one, range) in [
-            ("src_port", self.src_port, self.src_port_range),
-            ("dst_port", self.dst_port, self.dst_port_range),
+        for (key, one, mask, range) in [
+            ("src_port", self.src_port, self.src_port_mask, self.src_port_range),
+            ("dst_port", self.dst_port, self.dst_port_mask, self.dst_port_range),
         ] {
-            if let Some(p) = one {
-                put(key, p.to_string());
+            match (one, mask) {
+                // A mask of 0 is no port, as on the wire.
+                (Some(_), Some(0)) | (None, _) => {}
+                (Some(p), Some(m)) => put(key, format!("{p}/0x{m:x}")),
+                (Some(p), None) => put(key, p.to_string()),
             }
             if let Some((lo, hi)) = range {
                 put(key, format!("{lo}-{hi}"));
@@ -2564,6 +2667,9 @@ impl FlowerFilter {
         if let Some(p) = self.enc_dst_port {
             put("enc_dst_port", p.to_string());
         }
+        if let Some(p) = self.enc_src_port {
+            put("enc_src_port", p.to_string());
+        }
         if let Some((v, m)) = self.enc_tos {
             put("enc_tos", format!("{v}/0x{m:x}"));
         }
@@ -2590,6 +2696,8 @@ impl FlowerFilter {
 /// A flower `src_port` / `dst_port` value: a port, or tc(8)'s `min-max`.
 enum FlowerPort {
     One(u16),
+    /// `port/mask` (#1007).
+    Masked(u16, u16),
     Range(u16, u16),
 }
 
@@ -2602,6 +2710,25 @@ fn parse_flower_port(key: &str, s: &str) -> crate::Result<FlowerPort> {
             ))
         })
     };
+    // tc reads a masked port's two numbers with `get_u16(.., 0)`, as C
+    // reads them (`0x50/0xfff0` is port 80), and a bare port as decimal.
+    if let Some((value, mask)) = s.split_once('/') {
+        let c_u16 = |t: &str| {
+            let n = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u16::from_str_radix(hex, 16)
+            } else if t.len() > 1 && t.starts_with('0') {
+                u16::from_str_radix(&t[1..], 8)
+            } else {
+                t.parse::<u16>()
+            };
+            n.map_err(|_| {
+                Error::invalid_message(format!(
+                    "flower: invalid {key} `{s}` (expected port/mask, each 0-65535)"
+                ))
+            })
+        };
+        return Ok(FlowerPort::Masked(c_u16(value)?, c_u16(mask)?));
+    }
     let Some((min, max)) = s.split_once('-') else {
         return Ok(FlowerPort::One(port(s)?));
     };
@@ -3228,30 +3355,40 @@ impl FilterConfig for FlowerFilter {
             builder.append_attr(flower::TCA_FLOWER_KEY_IPV6_DST_MASK, &mask.octets());
         }
 
-        // Exact ports: the protocol's own keys, network order. No mask —
-        // `fl_set_key_val` fills an absent one with all-ones. The checks
-        // above leave no port on any other protocol.
+        // Ports: the protocol's own keys, network order, each with its
+        // mask (#1007). An exact port's is all-ones, which is what
+        // `fl_set_key_val` fills an absent one with and what a dump
+        // reports, so a declaration compares the mask either way: one
+        // that drops a mask sees the live filter's. A mask of 0 is no
+        // port, as the kernel keeps it. The checks above leave no port on
+        // any other protocol.
         let port_keys = match self.ip_proto {
-            Some(flower::IPPROTO_TCP) => Some((
-                flower::TCA_FLOWER_KEY_TCP_SRC,
-                flower::TCA_FLOWER_KEY_TCP_DST,
-            )),
-            Some(flower::IPPROTO_UDP) => Some((
-                flower::TCA_FLOWER_KEY_UDP_SRC,
-                flower::TCA_FLOWER_KEY_UDP_DST,
-            )),
-            Some(flower::IPPROTO_SCTP) => Some((
-                flower::TCA_FLOWER_KEY_SCTP_SRC,
-                flower::TCA_FLOWER_KEY_SCTP_DST,
-            )),
+            Some(flower::IPPROTO_TCP) => Some([
+                (flower::TCA_FLOWER_KEY_TCP_SRC, flower::TCA_FLOWER_KEY_TCP_SRC_MASK),
+                (flower::TCA_FLOWER_KEY_TCP_DST, flower::TCA_FLOWER_KEY_TCP_DST_MASK),
+            ]),
+            Some(flower::IPPROTO_UDP) => Some([
+                (flower::TCA_FLOWER_KEY_UDP_SRC, flower::TCA_FLOWER_KEY_UDP_SRC_MASK),
+                (flower::TCA_FLOWER_KEY_UDP_DST, flower::TCA_FLOWER_KEY_UDP_DST_MASK),
+            ]),
+            Some(flower::IPPROTO_SCTP) => Some([
+                (flower::TCA_FLOWER_KEY_SCTP_SRC, flower::TCA_FLOWER_KEY_SCTP_SRC_MASK),
+                (flower::TCA_FLOWER_KEY_SCTP_DST, flower::TCA_FLOWER_KEY_SCTP_DST_MASK),
+            ]),
             _ => None,
         };
-        if let Some((src_key, dst_key)) = port_keys {
-            if let Some(port) = self.src_port {
-                builder.append_attr(src_key, &port.to_be_bytes());
-            }
-            if let Some(port) = self.dst_port {
-                builder.append_attr(dst_key, &port.to_be_bytes());
+        if let Some([src_keys, dst_keys]) = port_keys {
+            for ((key, mask_key), port, mask) in [
+                (src_keys, self.src_port, self.src_port_mask),
+                (dst_keys, self.dst_port, self.dst_port_mask),
+            ] {
+                let mask = mask.unwrap_or(0xffff);
+                if let Some(port) = port
+                    && mask != 0
+                {
+                    builder.append_attr(key, &port.to_be_bytes());
+                    builder.append_attr(mask_key, &mask.to_be_bytes());
+                }
             }
         }
 
@@ -3414,8 +3551,23 @@ impl FilterConfig for FlowerFilter {
                 None => {}
             }
         }
-        if let Some(port) = self.enc_dst_port {
-            builder.append_attr(flower::TCA_FLOWER_KEY_ENC_UDP_DST_PORT, &port.to_be_bytes());
+        // A tunnel's ports with their all-ones masks, which a dump reports.
+        for (port, key, mask_key) in [
+            (
+                self.enc_src_port,
+                flower::TCA_FLOWER_KEY_ENC_UDP_SRC_PORT,
+                flower::TCA_FLOWER_KEY_ENC_UDP_SRC_PORT_MASK,
+            ),
+            (
+                self.enc_dst_port,
+                flower::TCA_FLOWER_KEY_ENC_UDP_DST_PORT,
+                flower::TCA_FLOWER_KEY_ENC_UDP_DST_PORT_MASK,
+            ),
+        ] {
+            if let Some(port) = port {
+                builder.append_attr(key, &port.to_be_bytes());
+                builder.append_attr(mask_key, &0xffffu16.to_be_bytes());
+            }
         }
         if let Some((v, m)) = self.enc_tos {
             builder.append_attr(flower::TCA_FLOWER_KEY_ENC_IP_TOS, &[v]);
@@ -3610,6 +3762,16 @@ impl MatchallFilter {
     /// unknown tokens, missing values, and unparseable handles
     /// return `Error::invalid_message`.
     pub fn parse_params(params: &[&str]) -> crate::Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> crate::Result<Self> {
         use crate::Error;
         let mut f = Self::new();
         let mut i = 0;
@@ -3797,9 +3959,25 @@ pub struct FwFilter {
     /// Match only packets that arrived on this device (tc(8)'s `indev`,
     /// #829); the kernel resolves the name in the filter's namespace.
     indev: Option<String>,
+    /// Actions to run on a match (#1004).
+    actions: Option<ActionList>,
 }
 
 impl FwFilter {
+    /// Run these actions on a match (#1004): tc's `fw … action …`.
+    /// A mark set by an earlier filter or by nftables (`meta mark set`) chooses
+    /// the actions, as it chooses a class.
+    pub fn actions(mut self, actions: ActionList) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
+    /// Its actions, if any.
+    #[cfg_attr(not(feature = "serde"), allow(dead_code))]
+    pub(crate) fn action_list(&self) -> Option<&ActionList> {
+        self.actions.as_ref()
+    }
+
     /// Create a new fw filter builder.
     ///
     /// An fw filter's handle is the firewall mark it matches. Give it with
@@ -3811,6 +3989,7 @@ impl FwFilter {
             classid: None,
             chain: None,
             indev: None,
+            actions: None,
         }
     }
 
@@ -3882,6 +4061,16 @@ impl FwFilter {
     /// Stricter than the legacy parser: unknown tokens, missing
     /// values, and unparseable values return `Error::invalid_message`.
     pub fn parse_params(params: &[&str]) -> crate::Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> crate::Result<Self> {
         use crate::Error;
         let mut f = Self::new();
         let mut i = 0;
@@ -3985,6 +4174,8 @@ impl Default for FwFilter {
 }
 
 impl FilterConfig for FwFilter {
+    from_actions!();
+
     fn kind(&self) -> &'static str {
         "fw"
     }
@@ -4017,6 +4208,12 @@ impl FilterConfig for FwFilter {
 
         if let Some(dev) = &self.indev {
             builder.append_attr_str(fw::TCA_FW_INDEV, dev);
+        }
+
+        if let Some(actions) = &self.actions {
+            let nest = builder.nest_start(fw::TCA_FW_ACT);
+            actions.write_to(builder)?;
+            builder.nest_end(nest);
         }
 
         Ok(())
@@ -4266,9 +4463,20 @@ pub struct BpfFilter {
     protocol: u16,
     /// Chain index for this filter.
     chain: Option<u32>,
+    /// Actions to run on a match (#1004).
+    actions: Option<ActionList>,
 }
 
 impl BpfFilter {
+    /// Run these actions on a match (#1004): tc's `bpf … action …`.
+    /// The program decides the match: 0 is none, -1 the filter's class.
+    /// In direct-action mode its return code is the verdict, and the
+    /// kernel does not run the list (`cls_bpf_classify`).
+    pub fn actions(mut self, actions: ActionList) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
     /// Create a new BPF filter with the given program file descriptor.
     ///
     /// The fd is duplicated, so the caller's can be closed; the duplicate
@@ -4287,6 +4495,7 @@ impl BpfFilter {
             fd,
             name: None,
             direct_action: false,
+            actions: None,
             classid: None,
             priority: 0,
             protocol: 0x0003, // ETH_P_ALL
@@ -4386,6 +4595,16 @@ impl BpfFilter {
     /// field. File an issue if you need hardware-offload control
     /// on a BPF filter.
     pub fn parse_params(params: &[&str]) -> crate::Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> crate::Result<Self> {
         use super::bpf_fd::ProgFd;
         use crate::Error;
 
@@ -4498,6 +4717,8 @@ impl BpfFilter {
 }
 
 impl FilterConfig for BpfFilter {
+    from_actions!();
+
     fn kind(&self) -> &'static str {
         "bpf"
     }
@@ -4547,6 +4768,12 @@ impl FilterConfig for BpfFilter {
         // Add classid if not using direct action
         if let Some(classid) = self.classid {
             builder.append_attr_u32(bpf::TCA_BPF_CLASSID, classid);
+        }
+
+        if let Some(actions) = &self.actions {
+            let nest = builder.nest_start(bpf::TCA_BPF_ACT);
+            actions.write_to(builder)?;
+            builder.nest_end(nest);
         }
 
         Ok(())
@@ -4710,9 +4937,19 @@ pub struct BasicFilter {
     protocol: u16,
     /// Chain index for this filter.
     chain: Option<u32>,
+    /// Actions to run on a match (#1004).
+    actions: Option<ActionList>,
 }
 
 impl BasicFilter {
+    /// Run these actions on a match (#1004): tc's `basic … action …`.
+    /// An ematch decides the match, as in `basic match 'cmp(…)' action
+    /// drop`.
+    pub fn actions(mut self, actions: ActionList) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
     /// Create a new basic filter builder.
     pub fn new() -> Self {
         Self {
@@ -4807,6 +5044,16 @@ impl BasicFilter {
     ///   the other modules are not modelled; build those with
     ///   [`BasicFilter::ematch`].
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut f = Self::new();
         let mut i = 0;
         while i < params.len() {
@@ -4859,6 +5106,8 @@ impl BasicFilter {
 }
 
 impl FilterConfig for BasicFilter {
+    from_actions!();
+
     fn kind(&self) -> &'static str {
         "basic"
     }
@@ -4894,6 +5143,12 @@ impl FilterConfig for BasicFilter {
         if !self.matches.is_empty() {
             write_ematch_tree(builder, &self.matches);
         }
+        if let Some(actions) = &self.actions {
+            let nest = builder.nest_start(basic::TCA_BASIC_ACT);
+            actions.write_to(builder)?;
+            builder.nest_end(nest);
+        }
+
         Ok(())
     }
 }
@@ -6205,9 +6460,19 @@ impl FlowFilter {
     /// **Net new CLI capability**: the legacy filter dispatcher's
     /// `_ => i += 1` arm silently swallowed `flow`.
     ///
-    /// Action attachment isn't parsed here; build the filter typed
-    /// and use `actions()` if you need that.
+    /// - `action <kind> …` — the actions to attach, as tc(8) writes them
+    ///   ([`ActionList::parse_params`](super::action::ActionList::parse_params)).
     pub fn parse_params(params: &[&str]) -> crate::Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> crate::Result<Self> {
         use crate::Error;
         let mut f = Self::new();
         let mut bitop = (u32::MAX, 0u32);
@@ -6406,6 +6671,52 @@ fn filter_info(config: &impl FilterConfig) -> (EthProto, FilterPriority) {
     )
 }
 
+/// A filter's options, as `TCA_OPTIONS`. An fw with nothing in them is sent
+/// without the attribute, as tc sends `fw` with no words: the kernel takes
+/// an fw with neither options nor a handle as the old classifier, which
+/// classifies a packet by its mark alone, and refuses one with an empty
+/// `TCA_OPTIONS` (`fw_change`). nlink sent the empty nest, so no such
+/// filter could be installed (#1019).
+fn write_filter_options<C: FilterConfig + ?Sized>(builder: &mut MessageBuilder, config: &C) -> Result<()> {
+    if config.kind() == "fw" {
+        let mut scratch = MessageBuilder::new(0, 0);
+        let start = scratch.len();
+        config.write_options(&mut scratch)?;
+        if scratch.len() == start {
+            return Ok(());
+        }
+    }
+    let options = builder.nest_start(TcaAttr::Options as u16);
+    config.write_options(builder)?;
+    builder.nest_end(options);
+    Ok(())
+}
+
+/// Refuse a request that would name more than one filter (#1005): handle
+/// 0 is every filter at the priority, and priority 0 a flush of the chain.
+fn names_one_filter(method: &str, priority: FilterPriority, handle: TcHandle) -> Result<()> {
+    if handle.as_raw() == 0 {
+        return Err(Error::invalid_message(format!(
+            "{method}: handle 0 names every filter at the priority; `del_filter` deletes them all"
+        )));
+    }
+    if priority.as_u16() == 0 {
+        return Err(Error::invalid_message(format!(
+            "{method}: priority 0 is the kernel's flush of the chain; `flush_filter_chain` is that"
+        )));
+    }
+    Ok(())
+}
+
+/// The `tcmsg` of a request for one filter.
+fn one_filter(ifindex: u32, parent: TcHandle, protocol: EthProto, priority: FilterPriority, handle: TcHandle) -> TcMsg {
+    TcMsg::new()
+        .with_ifindex(ifindex as i32)
+        .with_parent(parent.as_raw())
+        .with_handle(handle.as_raw())
+        .with_filter_info(protocol.as_u16(), priority.as_u16())
+}
+
 #[nlink_macros::send_futures]
 impl Connection<Route> {
     /// Add a filter to an interface.
@@ -6534,9 +6845,7 @@ impl Connection<Route> {
         }
         write_estimator(&mut builder, &config);
 
-        let options_token = builder.nest_start(TcaAttr::Options as u16);
-        config.write_options(&mut builder)?;
-        builder.nest_end(options_token);
+        write_filter_options(&mut builder, &config)?;
 
         self.send_ack(builder)
             .await
@@ -6743,9 +7052,7 @@ impl Connection<Route> {
         }
         write_estimator(&mut builder, &config);
 
-        let options_token = builder.nest_start(TcaAttr::Options as u16);
-        config.write_options(&mut builder)?;
-        builder.nest_end(options_token);
+        write_filter_options(&mut builder, &config)?;
 
         self.send_ack(builder)
             .await
@@ -6866,9 +7173,7 @@ impl Connection<Route> {
         }
         write_estimator(&mut builder, &config);
 
-        let options_token = builder.nest_start(TcaAttr::Options as u16);
-        config.write_options(&mut builder)?;
-        builder.nest_end(options_token);
+        write_filter_options(&mut builder, &config)?;
 
         self.send_ack(builder)
             .await
@@ -6996,6 +7301,129 @@ impl Connection<Route> {
             .map_err(|e| e.with_context("del_filter"))
     }
 
+    /// Delete one filter, named by its handle (#1005): of the filters at a
+    /// priority, the one with `handle`, and no other.
+    ///
+    /// [`del_filter`](Self::del_filter) names a priority and no handle,
+    /// which the kernel reads as every filter there: several flowers or
+    /// u32 nodes at one priority all go. Here the others stay. `chain` is
+    /// tc(8)'s `chain N`, 0 for none.
+    ///
+    /// # Errors
+    ///
+    /// A `handle` of 0 or a `priority` of 0 is refused before anything is
+    /// sent: to the kernel the first is every filter at the priority and
+    /// the second a flush of the chain. A filter that is not there is
+    /// [`is_not_found`](crate::Error::is_not_found).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use nlink::{EthProto, FilterPriority, TcHandle};
+    /// # async fn example() -> nlink::Result<()> {
+    /// # let conn = nlink::Connection::<nlink::Route>::new()?;
+    /// // tc filter del dev eth0 ingress chain 0 protocol ip pref 5 handle 0x2 flower
+    /// conn.del_filter_by_handle(
+    ///     "eth0",
+    ///     TcHandle::CLSACT_INGRESS,
+    ///     0,
+    ///     EthProto::IP,
+    ///     FilterPriority::new(5),
+    ///     TcHandle::from_raw(2),
+    /// )
+    /// .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "del_filter_by_handle"))]
+    pub async fn del_filter_by_handle(
+        &self,
+        dev: impl Into<InterfaceRef>,
+        parent: TcHandle,
+        chain: u32,
+        protocol: EthProto,
+        priority: FilterPriority,
+        handle: TcHandle,
+    ) -> Result<()> {
+        names_one_filter("del_filter_by_handle", priority, handle)?;
+        let ifindex = self.resolve_interface(&dev.into()).await?;
+        let mut builder = create_request(NlMsgType::RTM_DELTFILTER);
+        builder.append(&one_filter(ifindex, parent, protocol, priority, handle));
+        builder.append_attr_u32(TcaAttr::Chain as u16, chain);
+        self.send_ack(builder)
+            .await
+            .map_err(|e| e.with_context("del_filter_by_handle"))
+    }
+
+    /// Get one filter, named by its handle (#1005): what `tc filter get`
+    /// prints. `None` when no filter at that priority has the handle.
+    /// Arguments as in [`del_filter_by_handle`](Self::del_filter_by_handle),
+    /// and refused the same way.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_filter_by_handle"))]
+    pub async fn get_filter_by_handle(
+        &self,
+        dev: impl Into<InterfaceRef>,
+        parent: TcHandle,
+        chain: u32,
+        protocol: EthProto,
+        priority: FilterPriority,
+        handle: TcHandle,
+    ) -> Result<Option<super::messages::TcMessage>> {
+        use super::parse::FromNetlink;
+        names_one_filter("get_filter_by_handle", priority, handle)?;
+        let ifindex = self.resolve_interface(&dev.into()).await?;
+        let mut builder = MessageBuilder::new(NlMsgType::RTM_GETTFILTER, NLM_F_REQUEST);
+        builder.append(&one_filter(ifindex, parent, protocol, priority, handle));
+        builder.append_attr_u32(TcaAttr::Chain as u16, chain);
+        match self.send_request(builder).await {
+            Ok(data) if data.len() > super::message::NLMSG_HDRLEN => Ok(Some(
+                super::messages::TcMessage::from_bytes(&data[super::message::NLMSG_HDRLEN..])
+                    .map_err(|e| e.with_context("get_filter_by_handle"))?,
+            )),
+            Ok(_) => Ok(None),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e.with_context("get_filter_by_handle")),
+        }
+    }
+
+    /// Delete every filter in one chain of a parent, by the kernel's own
+    /// flush (#1005): a delete that names the chain and no priority,
+    /// protocol, kind or handle. The parent's other chains stay, and so
+    /// does the chain itself when it was made with
+    /// [`add_tc_chain`](Self::add_tc_chain). A chain with no filters, or a
+    /// parent with no qdisc, is `Ok`. [`TcHandle::ROOT`] is the root
+    /// qdisc, whatever its handle.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "flush_filter_chain"))]
+    pub async fn flush_filter_chain(
+        &self,
+        dev: impl Into<InterfaceRef>,
+        parent: TcHandle,
+        chain: u32,
+    ) -> Result<()> {
+        let ifindex = self.resolve_interface(&dev.into()).await?;
+        match self.flush_chain_at(ifindex, parent, chain).await {
+            Err(e) if (e.is_invalid_argument() || e.is_not_found()) && !self.qdisc_exists_at(ifindex, parent).await? => {
+                Ok(())
+            }
+            done => done,
+        }
+    }
+
+    /// The kernel's flush of one chain at `parent` (`tc_del_tfilter` with
+    /// `tcm_info` 0).
+    async fn flush_chain_at(&self, ifindex: u32, parent: TcHandle, chain: u32) -> Result<()> {
+        // The kernel finds the qdisc by the parent's major, and `ROOT`'s
+        // is the ingress qdisc's; parent 0 is its word for the root qdisc.
+        let at = if parent.is_root() { 0 } else { parent.as_raw() };
+        let tcmsg = TcMsg::new().with_ifindex(ifindex as i32).with_parent(at);
+        let mut builder = create_request(NlMsgType::RTM_DELTFILTER);
+        builder.append(&tcmsg);
+        builder.append_attr_u32(TcaAttr::Chain as u16, chain);
+        self.send_ack(builder)
+            .await
+            .map_err(|e| e.with_context(format!("flush_filters(chain {chain})")))
+    }
+
     /// Delete every filter at a parent: a qdisc, a class or a hook, in
     /// every chain. Nothing there, or no such parent, is `Ok`.
     /// [`TcHandle::ROOT`] is the root qdisc, whatever its handle.
@@ -7033,19 +7461,9 @@ impl Connection<Route> {
         chains.sort_unstable();
         chains.dedup();
 
-        // The kernel finds the qdisc by the parent's major, and `ROOT`'s
-        // is the ingress qdisc's; parent 0 is its word for the root qdisc.
-        let at = if parent.is_root() { 0 } else { parent.as_raw() };
         for chain in chains {
-            // `tcm_info` 0, and no kind or handle: "flush this chain"
-            // (`tc_del_tfilter`). A chain made with `add_tc_chain` stays.
-            let tcmsg = TcMsg::new().with_ifindex(ifindex as i32).with_parent(at);
-            let mut builder = create_request(NlMsgType::RTM_DELTFILTER);
-            builder.append(&tcmsg);
-            builder.append_attr_u32(TcaAttr::Chain as u16, chain);
-            self.send_ack(builder)
-                .await
-                .map_err(|e| e.with_context(format!("flush_filters(chain {chain})")))?;
+            // A chain made with `add_tc_chain` stays.
+            self.flush_chain_at(ifindex, parent, chain).await?;
         }
         Ok(())
     }
@@ -9135,6 +9553,42 @@ fn flower_option_attrs(f: &FlowerFilter) -> crate::Result<Vec<(u16, Vec<u8>)>> {
         .collect())
 }
 
+/// #1007: a masked port is read as tc reads it, written back as tc's
+/// line, and sent with its mask; an exact port with an all-ones mask, as a
+/// dump reports it; a mask of 0 as nothing. And a tunnel's source port.
+#[test]
+fn flower_masked_ports_and_the_tunnel_source_port() {
+    let words = ["eth_type", "ipv4", "ip_proto", "tcp", "dst_port", "0x50/0xfff0", "src_port", "1024/64512", "enc_src_port", "4000"];
+    let f = FlowerFilter::parse_params(&words).unwrap();
+    assert_eq!(
+        f.to_params().unwrap(),
+        ["eth_type", "ip", "ip_proto", "tcp", "src_port", "1024/0xfc00", "dst_port", "80/0xfff0", "enc_src_port", "4000"]
+    );
+    let attrs = flower_option_attrs(&f).expect("accepted");
+    let at = |id| attrs.iter().find(|(t, _)| *t == id).map(|(_, v)| v.clone());
+    let be = |n: u16| Some(n.to_be_bytes().to_vec());
+    assert_eq!(at(flower::TCA_FLOWER_KEY_TCP_DST), be(80));
+    assert_eq!(at(flower::TCA_FLOWER_KEY_TCP_DST_MASK), be(0xfff0));
+    assert_eq!(at(flower::TCA_FLOWER_KEY_TCP_SRC_MASK), be(0xfc00));
+    assert_eq!(at(flower::TCA_FLOWER_KEY_ENC_UDP_SRC_PORT), be(4000));
+    assert_eq!(at(flower::TCA_FLOWER_KEY_ENC_UDP_SRC_PORT_MASK), be(0xffff));
+
+    let exact = flower_option_attrs(&FlowerFilter::new().ipv4().ip_proto_udp().dst_port(53)).expect("accepted");
+    assert!(exact.contains(&(flower::TCA_FLOWER_KEY_UDP_DST_MASK, 0xffffu16.to_be_bytes().to_vec())));
+    // 0xffff is exact, and 0 is no port at all.
+    let ffff = FlowerFilter::parse_params(&["ip_proto", "udp", "dst_port", "53/0xffff"]).unwrap();
+    assert_eq!(ffff.to_params().unwrap(), ["ip_proto", "udp", "dst_port", "53"]);
+    let none = FlowerFilter::new().ipv4().ip_proto_udp().dst_port_masked(53, 0);
+    assert!(!flower_option_attrs(&none).expect("accepted").iter().any(|(t, _)| *t == flower::TCA_FLOWER_KEY_UDP_DST));
+    // A range and a mask replace each other.
+    let f = FlowerFilter::new().ipv4().ip_proto_tcp().dst_port_range(1, 9).dst_port_masked(80, 0xfff0);
+    assert_eq!(f.to_params().unwrap(), ["eth_type", "ip", "ip_proto", "tcp", "dst_port", "80/0xfff0"]);
+    for bad in ["80/0x1ffff", "80/", "x/0xff", "0x50"] {
+        let err = FlowerFilter::parse_params(&["ip_proto", "tcp", "dst_port", bad]).unwrap_err().to_string();
+        assert!(err.contains("flower: invalid dst_port"), "{bad}: {err}");
+    }
+}
+
 /// `fl_set_key` reads an exact port from the key of the filter's own
 /// `ip_proto`: `TCA_FLOWER_KEY_SCTP_{SRC,DST}` for SCTP. A TCP or UDP key
 /// would be ignored there, and so would no key at all.
@@ -9464,18 +9918,43 @@ fn flower_actions_and_goto_chain_share_one_act_nest() {
     assert!((1..=3).all(|i| inner.contains_key(&i)));
 }
 
-/// tc(8) spells actions after the keys (`flower dst_port 80 action drop`).
-/// `parse_params` does not model them; it says so and names the builder
-/// method instead of calling `action` an unknown token.
+/// tc(8) spells actions after the keys (`flower dst_port 80 action drop`),
+/// and every filter's `parse_params` reads them (#1004).
 #[test]
-fn flower_parse_params_points_action_at_the_builder() {
-    let err = FlowerFilter::parse_params(&["ip_proto", "tcp", "action", "drop"])
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("flower: `action` is not modelled") && err.contains("FlowerFilter::actions"),
-        "{err}"
-    );
+fn every_filter_kind_reads_the_action_list_after_its_keys() {
+    let list = &["action", "skbedit", "mark", "9", "pipe", "action", "drop"];
+    let actions = |words: &[&str]| -> Vec<String> {
+        let mut all = words.to_vec();
+        all.extend_from_slice(list);
+        let got = match words.first().copied() {
+            Some("ip_proto") => FlowerFilter::parse_params(&all).unwrap().actions,
+            Some("match") => U32Filter::parse_params(&all).unwrap().actions,
+            Some("classid") => BasicFilter::parse_params(&all).unwrap().actions,
+            Some("mask") => FwFilter::parse_params(&all).unwrap().actions,
+            Some("keys") => FlowFilter::parse_params(&all).unwrap().actions,
+            _ => MatchallFilter::parse_params(&all).unwrap().actions,
+        };
+        got.expect("an action list").to_params().unwrap().into_iter().map(|(kind, words)| format!("{kind} {}", words.join(" "))).collect()
+    };
+    for words in [
+        &["ip_proto", "tcp"][..],
+        &["match", "ip", "dport", "80", "0xffff"],
+        &["classid", "1:10"],
+        &["mask", "0xff"],
+        &["keys", "src", "divisor", "8", "baseclass", "1:1"],
+        &[],
+    ] {
+        // `pipe` is skbedit's default control, so it is not written back.
+        assert_eq!(actions(words), ["skbedit mark 9", "gact drop"], "{words:?}");
+    }
+    // A list is the kind's error, and a filter's own words stay its own.
+    let err = FlowerFilter::parse_params(&["ip_proto", "tcp", "action"]).unwrap_err().to_string();
+    assert!(err.contains("action: `action` requires a kind"), "{err}");
+    let err = U32Filter::parse_params(&["action", "frob"]).unwrap_err().to_string();
+    assert!(err.contains("frob"), "{err}");
+    let err = FwFilter::parse_params(&["frob", "action", "drop"]).unwrap_err().to_string();
+    assert!(err.contains("fw: "), "{err}");
+    assert!(FlowerFilter::parse_params(&["ip_proto", "tcp"]).unwrap().actions.is_none());
 }
 }
 

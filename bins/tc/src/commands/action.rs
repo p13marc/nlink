@@ -163,7 +163,8 @@ async fn add_typed_action(conn: &Connection<Route>, kind: &str, params: &[String
     macro_rules! dispatch {
         ($Cfg:ident) => {{
             let cfg = <$Cfg as ParseParams>::parse_params(&refs)?;
-            conn.add_action(cfg).await
+            // tc prints nothing for an add; the index is in `tc actions ls`.
+            conn.add_action(cfg).await.map(drop)
         }};
     }
 
