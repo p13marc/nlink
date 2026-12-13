@@ -470,7 +470,7 @@ impl FromNetlink for RouteMessage {
         }
 
         let header_bytes: &[u8] = take(RtMsg::SIZE).parse_next(input)?;
-        let header = *RtMsg::from_bytes(header_bytes)
+        let header = RtMsg::from_bytes(header_bytes)
             .map_err(|_| winnow::error::ErrMode::Cut(winnow::error::ContextError::new()))?;
 
         let mut msg = RouteMessage {

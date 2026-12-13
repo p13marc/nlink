@@ -78,8 +78,8 @@ impl MplsLabelEntry {
     }
 
     /// Parse from bytes.
-    pub fn from_bytes(data: &[u8]) -> Option<&Self> {
-        Self::ref_from_prefix(data).map(|(r, _)| r).ok()
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        Self::read_from_prefix(data).map(|(r, _)| r).ok()
     }
 }
 
@@ -224,7 +224,7 @@ mod tests {
     }
 
     // Parser-robustness rule 1 (accept-larger-than-expected on fixed
-    // structs). These pin `from_bytes` to `ref_from_prefix`; they fail
+    // structs). These pin `from_bytes` to `read_from_prefix`; they fail
     // if it regresses to an exact-size (`len() == SIZE`) guard.
     #[test]
     fn mpls_label_entry_from_bytes_accepts_trailing_bytes() {

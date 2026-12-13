@@ -636,7 +636,7 @@ impl FromNetlink for LinkMessage {
         }
 
         let header_bytes: &[u8] = take(IfInfoMsg::SIZE).parse_next(input)?;
-        let header = *IfInfoMsg::from_bytes(header_bytes)
+        let header = IfInfoMsg::from_bytes(header_bytes)
             .map_err(|_| winnow::error::ErrMode::Cut(winnow::error::ContextError::new()))?;
 
         let mut msg = LinkMessage {

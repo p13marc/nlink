@@ -792,7 +792,7 @@ impl FromNetlink for TcMessage {
         }
 
         let header_bytes: &[u8] = take(TcMsg::SIZE).parse_next(input)?;
-        let header = *TcMsg::from_bytes(header_bytes)
+        let header = TcMsg::from_bytes(header_bytes)
             .map_err(|_| winnow::error::ErrMode::Cut(winnow::error::ContextError::new()))?;
 
         let mut msg = TcMessage {

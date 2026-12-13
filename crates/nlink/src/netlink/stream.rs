@@ -1035,13 +1035,13 @@ fn parse_selinux_event(data: &[u8]) -> Option<SELinuxEvent> {
 
     match nlmsg_type {
         SELNL_MSG_SETENFORCE => {
-            let (msg, _) = SelnlMsgSetenforce::ref_from_prefix(payload).ok()?;
+            let (msg, _) = SelnlMsgSetenforce::read_from_prefix(payload).ok()?;
             Some(SELinuxEvent::SetEnforce {
                 enforcing: msg.val != 0,
             })
         }
         SELNL_MSG_POLICYLOAD => {
-            let (msg, _) = SelnlMsgPolicyload::ref_from_prefix(payload).ok()?;
+            let (msg, _) = SelnlMsgPolicyload::read_from_prefix(payload).ok()?;
             Some(SELinuxEvent::PolicyLoad { seqno: msg.seqno })
         }
         _ => None,

@@ -35,8 +35,8 @@ fn parse(input: &mut &[u8]) -> PResult<CnMsg> {
 }
 
 // CORRECT: Using zerocopy for fixed-size struct
-fn from_bytes(data: &[u8]) -> Option<&CnMsg> {
-    CnMsg::ref_from_prefix(data).map(|(r, _)| r).ok()
+fn from_bytes(data: &[u8]) -> Option<CnMsg> {
+    CnMsg::read_from_prefix(data).map(|(r, _)| r).ok()
 }
 ```
 
@@ -109,8 +109,8 @@ impl NhMsg {
         <Self as IntoBytes>::as_bytes(self)
     }
     
-    pub fn from_bytes(data: &[u8]) -> Option<&Self> {
-        Self::ref_from_prefix(data).map(|(r, _)| r).ok()
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        Self::read_from_prefix(data).map(|(r, _)| r).ok()
     }
 }
 ```
@@ -174,7 +174,7 @@ impl FromNetlink for NexthopMessage {
 ```
 
 **Key points:**
-- Fixed headers: use `zerocopy::ref_from_prefix()` via the struct's `from_bytes()` method
+- Fixed headers: use `zerocopy::read_from_prefix()` via the struct's `from_bytes()` method. It copies, so it reads at any address; `ref_from_prefix()` fails on a misaligned slice (#1049)
 - TLV iteration: use winnow's `take()` and `le_u16` for length/type parsing
 - Attribute payloads: use zerocopy or simple `from_ne_bytes()` depending on complexity
 

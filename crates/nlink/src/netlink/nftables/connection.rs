@@ -1430,7 +1430,7 @@ impl<'a> BatchReplies<'a> {
     }
 
     /// Read one reply frame.
-    pub(crate) fn on_frame(&mut self, header: &NlMsgHdr, payload: &[u8]) -> Result<BatchStep> {
+    pub(crate) fn on_frame(&mut self, header: NlMsgHdr, payload: &[u8]) -> Result<BatchStep> {
         let seq = header.nlmsg_seq;
 
         // (1) Seq filter — an exact window, per CLAUDE.md's

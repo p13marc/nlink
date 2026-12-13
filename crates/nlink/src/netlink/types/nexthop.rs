@@ -59,8 +59,8 @@ impl NhMsg {
     }
 
     /// Parse from bytes.
-    pub fn from_bytes(data: &[u8]) -> Result<&Self> {
-        Self::ref_from_prefix(data)
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        Self::read_from_prefix(data)
             .map(|(r, _)| r)
             .map_err(|_| Error::from(crate::netlink::ErrorDetail::Truncated {
                 expected: Self::SIZE,
@@ -122,8 +122,8 @@ impl NexthopGrp {
     }
 
     /// Parse from bytes.
-    pub fn from_bytes(data: &[u8]) -> Option<&Self> {
-        Self::ref_from_prefix(data).map(|(r, _)| r).ok()
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        Self::read_from_prefix(data).map(|(r, _)| r).ok()
     }
 }
 
@@ -249,7 +249,7 @@ mod tests {
     }
 
     // Parser-robustness rule 1 (accept-larger-than-expected on fixed
-    // structs). Pin both `from_bytes` paths to `ref_from_prefix`.
+    // structs). Pin both `from_bytes` paths to `read_from_prefix`.
     #[test]
     fn nhmsg_from_bytes_accepts_trailing_bytes() {
         let msg = NhMsg::new()

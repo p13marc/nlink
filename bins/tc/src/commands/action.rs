@@ -239,9 +239,9 @@ fn action_options_json(kind: &str, opts_data: &[u8]) -> serde_json::Map<String, 
     match kind {
         "gact" => {
             for (attr_type, attr_data) in AttrIter::new(opts_data) {
-                // Plan 209 H11 — alignment-safe zerocopy parse.
+                // Plan 209 H11, #1049 — a copy, which needs no alignment.
                 if attr_type == TCA_GACT_PARMS
-                    && let Ok((gact, _rest)) = <TcGact as zerocopy::FromBytes>::ref_from_prefix(attr_data)
+                    && let Ok((gact, _rest)) = <TcGact as zerocopy::FromBytes>::read_from_prefix(attr_data)
                 {
                     obj.insert(
                         "action".into(),
@@ -255,7 +255,7 @@ fn action_options_json(kind: &str, opts_data: &[u8]) -> serde_json::Map<String, 
         "mirred" => {
             for (attr_type, attr_data) in AttrIter::new(opts_data) {
                 if attr_type == TCA_MIRRED_PARMS
-                    && let Ok((m, _rest)) = <TcMirred as zerocopy::FromBytes>::ref_from_prefix(attr_data)
+                    && let Ok((m, _rest)) = <TcMirred as zerocopy::FromBytes>::read_from_prefix(attr_data)
                 {
                     obj.insert(
                         "mirred_action".into(),
@@ -274,7 +274,7 @@ fn action_options_json(kind: &str, opts_data: &[u8]) -> serde_json::Map<String, 
         "police" => {
             for (attr_type, attr_data) in AttrIter::new(opts_data) {
                 if attr_type == TCA_POLICE_TBF
-                    && let Ok((p, _rest)) = <TcPolice as zerocopy::FromBytes>::ref_from_prefix(attr_data)
+                    && let Ok((p, _rest)) = <TcPolice as zerocopy::FromBytes>::read_from_prefix(attr_data)
                 {
                     obj.insert("rate".into(), Value::from(p.rate.rate));
                     obj.insert("burst".into(), Value::from(p.burst));
@@ -298,13 +298,13 @@ fn print_action_options_text(w: &mut impl Write, kind: &str, opts_data: &[u8]) -
     match kind {
         "gact" => {
             for (attr_type, attr_data) in AttrIter::new(opts_data) {
-                // Plan 209 H11 — use zerocopy alignment-checked
-                // ref_from_prefix instead of raw-pointer cast. The
-                // old `*const TcGact` cast was UB on strict-
-                // alignment targets (ARM/MIPS) — Vec<u8>'s data
-                // pointer has no alignment guarantee.
+                // A copy, not a borrow: `Vec<u8>`'s data pointer has no
+                // alignment guarantee. A `*const TcGact` cast was UB on
+                // strict-alignment targets (Plan 209 H11), and a checked
+                // `ref_from_prefix` read a misaligned slice as nothing
+                // (#1049).
                 if attr_type == TCA_GACT_PARMS
-                    && let Ok((gact, _rest)) = <TcGact as zerocopy::FromBytes>::ref_from_prefix(attr_data)
+                    && let Ok((gact, _rest)) = <TcGact as zerocopy::FromBytes>::read_from_prefix(attr_data)
                 {
                     write!(w, "{}", action::format_action_result(gact.action))?;
                     writeln!(w)?;
@@ -316,7 +316,7 @@ fn print_action_options_text(w: &mut impl Write, kind: &str, opts_data: &[u8]) -
             for (attr_type, attr_data) in AttrIter::new(opts_data) {
                 // Plan 209 H11 — zerocopy alignment-safe parse.
                 if attr_type == TCA_MIRRED_PARMS
-                    && let Ok((m, _rest)) = <TcMirred as zerocopy::FromBytes>::ref_from_prefix(attr_data)
+                    && let Ok((m, _rest)) = <TcMirred as zerocopy::FromBytes>::read_from_prefix(attr_data)
                 {
                     write!(
                         w,
@@ -334,7 +334,7 @@ fn print_action_options_text(w: &mut impl Write, kind: &str, opts_data: &[u8]) -
             for (attr_type, attr_data) in AttrIter::new(opts_data) {
                 // Plan 209 H11 — zerocopy alignment-safe parse.
                 if attr_type == TCA_POLICE_TBF
-                    && let Ok((p, _rest)) = <TcPolice as zerocopy::FromBytes>::ref_from_prefix(attr_data)
+                    && let Ok((p, _rest)) = <TcPolice as zerocopy::FromBytes>::read_from_prefix(attr_data)
                 {
                     write!(
                         w,

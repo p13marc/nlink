@@ -59,8 +59,8 @@ impl IfAddrMsg {
     }
 
     /// Parse from bytes.
-    pub fn from_bytes(data: &[u8]) -> Result<&Self> {
-        Self::ref_from_prefix(data)
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        Self::read_from_prefix(data)
             .map(|(r, _)| r)
             .map_err(|_| Error::from(crate::netlink::ErrorDetail::Truncated {
                 expected: Self::SIZE,
@@ -187,7 +187,7 @@ pub struct IfaCacheinfo {
 
 impl IfaCacheinfo {
     /// Parse from bytes.
-    pub fn from_bytes(data: &[u8]) -> Option<&Self> {
-        Self::ref_from_prefix(data).map(|(r, _)| r).ok()
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        Self::read_from_prefix(data).map(|(r, _)| r).ok()
     }
 }

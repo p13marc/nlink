@@ -363,8 +363,8 @@ impl CnMsg {
 
     /// Parse a cn_msg from bytes using zerocopy.
     /// Returns the parsed struct and the remaining bytes.
-    fn from_bytes(data: &[u8]) -> Option<(&Self, &[u8])> {
-        Self::ref_from_prefix(data).ok()
+    fn from_bytes(data: &[u8]) -> Option<(Self, &[u8])> {
+        Self::read_from_prefix(data).ok()
     }
 }
 

@@ -427,7 +427,7 @@ impl Connection<FibLookup> {
                     ));
                 }
 
-                let (result, _) = FibResultNl::ref_from_prefix(&data[NLMSG_HDRLEN..])
+                let (result, _) = FibResultNl::read_from_prefix(&data[NLMSG_HDRLEN..])
                     .map_err(|_| Error::invalid_message("failed to parse FIB result"))?;
 
                 return Ok(FibLookupResult {

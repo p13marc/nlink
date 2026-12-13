@@ -118,8 +118,11 @@ impl NlMsgHdr {
     }
 
     /// Parse header from bytes.
-    pub fn from_bytes(data: &[u8]) -> Result<&Self> {
-        Self::ref_from_prefix(data)
+    ///
+    /// The header is copied out, so `data` may start at any address
+    /// (#1049). Bytes past the header are ignored.
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        Self::read_from_prefix(data)
             .map(|(r, _)| r)
             .map_err(|_| Error::from(crate::netlink::ErrorDetail::Truncated {
                 expected: std::mem::size_of::<Self>(),
@@ -259,6 +262,9 @@ pub const NLM_F_CAPPED: u16 = 0x100;
 pub const NLM_F_ACK_TLVS: u16 = 0x200;
 
 /// Iterator over netlink messages in a buffer.
+///
+/// Yields each message's header by value and its payload as a slice of
+/// the buffer. The buffer may start at any address (#1049).
 pub struct MessageIter<'a> {
     data: &'a [u8],
 }
@@ -271,7 +277,7 @@ impl<'a> MessageIter<'a> {
 }
 
 impl<'a> Iterator for MessageIter<'a> {
-    type Item = Result<(&'a NlMsgHdr, &'a [u8])>;
+    type Item = Result<(NlMsgHdr, &'a [u8])>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.data.len() < NLMSG_HDRLEN {
@@ -472,8 +478,8 @@ fn describe_policy(nest: &[u8]) -> Option<String> {
 
 impl NlMsgError {
     /// Parse error message from payload.
-    pub fn from_bytes(data: &[u8]) -> Result<&Self> {
-        Self::ref_from_prefix(data)
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        Self::read_from_prefix(data)
             .map(|(r, _)| r)
             .map_err(|_| Error::from(crate::netlink::ErrorDetail::Truncated {
                 expected: std::mem::size_of::<Self>(),
