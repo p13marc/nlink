@@ -1399,11 +1399,7 @@ impl Snapshot {
         tree_links.sort_unstable();
         tree_links.dedup();
         snapshot.read_tc(conn, tree_links).await?;
-        if config
-            .links
-            .iter()
-            .any(|l| l.port.as_ref().is_some_and(|p| p.vlans.is_some()))
-        {
+        if config.links.iter().any(|l| l.declared_vlans().is_some()) {
             snapshot.bridge_vlans = conn.get_bridge_vlans_dump().await?;
         }
         if !config.neighbours.is_empty()
@@ -2288,9 +2284,9 @@ fn diff_rules(config: &NetworkConfig, snapshot: &Snapshot, opts: &PlanOptions, d
     }
 }
 
-/// A declared port's VLANs against the port's (#516): the change lines,
-/// and the declared set the apply makes the port's. A link the apply
-/// creates gets them at create.
+/// A declared port's VLANs against the port's (#516), or a bridge's own
+/// against the bridge's (#992): the change lines, and the declared set the
+/// apply makes the device's. A link the apply creates gets them at create.
 fn diff_port_vlans(
     config: &NetworkConfig,
     link_by_name: &HashMap<&str, &LinkMessage>,
@@ -2298,7 +2294,7 @@ fn diff_port_vlans(
     diff: &mut ConfigDiff,
 ) {
     for declared in &config.links {
-        let Some(want) = declared.port.as_ref().and_then(|p| p.vlans.as_ref()) else {
+        let Some(want) = declared.declared_vlans() else {
             continue;
         };
         let Some(link) = link_by_name.get(declared.name.as_str()) else {
@@ -2706,7 +2702,7 @@ fn new_peer_changes(declared: &DeclaredLink, bonds: &HashSet<&str>) -> LinkChang
             .as_ref()
             .map(|p| p.to_config())
             .filter(|c| !c.is_empty()),
-        port_vlans: declared.port.as_ref().and_then(|p| p.vlans.clone()),
+        port_vlans: declared.declared_vlans().cloned(),
         ..LinkChanges::declaring(&declared.attrs)
     }
 }

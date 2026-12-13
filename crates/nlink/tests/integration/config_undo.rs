@@ -237,8 +237,8 @@ async fn the_undo_puts_a_recreated_link_back() -> Result<()> {
     .await
 }
 
-/// A removed bridge comes back as it was (#745): its options, MTU and
-/// address; the VLAN on it the kernel deleted with it, and that VLAN's
+/// A removed bridge comes back as it was (#745): its options, MTU,
+/// address and own VLANs; the VLAN on it the kernel deleted with it, and that VLAN's
 /// route; its ports, back in it with their port options and VLANs; and
 /// the static FDB entry in its database.
 #[tokio::test]
@@ -254,7 +254,11 @@ async fn the_undo_puts_a_removed_bridge_back() -> Result<()> {
             ports(NetworkConfig::new())
                 .link("br1", |l| {
                     l.bridge()
-                        .bridge_options(|b| b.vlan_filtering(true).stp(false).priority(4096))
+                        // Its own VLANs too (#992): the undo used to refuse
+                        // a bridge that had any but its default PVID.
+                        .bridge_options(|b| {
+                            b.vlan_filtering(true).stp(false).priority(4096).pvid(1).vlan(10).untagged(30)
+                        })
                         .mtu(1450)
                         .up()
                 })

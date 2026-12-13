@@ -443,6 +443,9 @@ pub mod brport {
     pub const IFLA_BRPORT_MCAST_FLOOD: u16 = 27;
     /// Multicast-to-unicast (u8 bool).
     pub const IFLA_BRPORT_MCAST_TO_UCAST: u16 = 28;
+    /// VLAN tunnel mapping on the port (u8 bool): what
+    /// `IFLA_BRIDGE_VLAN_TUNNEL_INFO` needs first.
+    pub const IFLA_BRPORT_VLAN_TUNNEL: u16 = 29;
     /// Broadcast flooding (u8 bool).
     pub const IFLA_BRPORT_BCAST_FLOOD: u16 = 30;
     /// Neighbour suppression (u8 bool).

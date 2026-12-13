@@ -828,7 +828,7 @@ async fn restore_links(conn: &Connection<Route>, r: &super::LinkRestore) -> Resu
         if follows_ports(link) {
             changes.set_address = None;
         }
-        changes.port_vlans = link.port.as_ref().and_then(|p| p.vlans.clone());
+        changes.port_vlans = link.declared_vlans().cloned();
         if !changes.is_empty() {
             modify_link(conn, &link.name, &changes, false).await?;
         }
@@ -1928,6 +1928,11 @@ async fn create_link(
             set_port_vlans(conn, &link.name, vlans).await?;
         }
     }
+    // A bridge's own VLANs (#992): the request reaches the bridge itself,
+    // which a bridge device's name tells the connection.
+    if let Some(vlans) = link.bridge.as_ref().and_then(|b| b.vlans.as_ref()) {
+        set_port_vlans(conn, &link.name, vlans).await?;
+    }
 
     match link.state {
         super::types::LinkState::Up => conn.set_link_up(&link.name).await?,
@@ -2010,7 +2015,8 @@ async fn modify_link(
     Ok(())
 }
 
-/// Make a bridge port's VLANs exactly `want` (#516), against a fresh read:
+/// Make a bridge port's VLANs, or a bridge's own, exactly `want` (#516,
+/// #992), against a fresh read:
 /// a port gets the bridge's default PVID when it joins, which no diff made
 /// before the join can know of. Adds go first, which also moves the PVID,
 /// then what is not declared goes.

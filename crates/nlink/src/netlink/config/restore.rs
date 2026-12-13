@@ -237,25 +237,6 @@ pub(super) fn capture(
 
     for l in closure {
         restore.tc.extend(tc_from_live(l.ifindex(), name_of(l.ifindex()), live, &mut why));
-        // The VLANs of a bridge itself, as against its ports'.
-        if l.kind() == Some("bridge") {
-            let default_pvid = InfoData::of(l).u16_ne(BRIDGE_VLAN_DEFAULT_PVID).unwrap_or(1);
-            let own: Vec<_> = live
-                .extras
-                .bridge_vlans
-                .iter()
-                .filter(|v| v.ifindex() == l.ifindex())
-                .filter(|v| !(v.vid() == default_pvid && v.is_pvid() && v.is_untagged()))
-                .map(|v| v.vid().to_string())
-                .collect();
-            if !own.is_empty() {
-                why.push(format!(
-                    "the VLANs of bridge {} itself ({}), which no declaration has",
-                    name_of(l.ifindex()),
-                    own.join(", ")
-                ));
-            }
-        }
     }
 
     // What is on the deleted links goes in every family; the flushed ports
@@ -330,7 +311,18 @@ fn link_from_live(
     let mut link = DeclaredLink {
         name: name.to_string(),
         link_type,
-        bridge: (l.kind() == Some("bridge")).then(|| bridge_from_live(l)),
+        bridge: (l.kind() == Some("bridge")).then(|| BridgeOptions {
+            // Its own VLANs, as against its ports' (#992).
+            vlans: Some(
+                live.extras
+                    .bridge_vlans
+                    .iter()
+                    .filter(|v| v.ifindex() == l.ifindex())
+                    .map(|v| PortVlan::new(v.vid(), v.is_pvid(), v.is_untagged()))
+                    .collect(),
+            ),
+            ..bridge_from_live(l)
+        }),
         ..existing_link_from_live(l, live, earlier, why)
     };
     if link.unaddressable_mac().is_some() || random_bridge_mac(l) {
@@ -467,6 +459,8 @@ fn bridge_from_live(l: &LinkMessage) -> BridgeOptions {
         forward_delay: time(FORWARD_DELAY),
         hello_time: time(HELLO_TIME),
         max_age: time(MAX_AGE),
+        // The caller's: they come from another dump.
+        vlans: None,
     }
 }
 
@@ -497,6 +491,7 @@ fn port_from_live(l: &LinkMessage, live: &Dumps<'_>) -> Option<PortOptions> {
         proxy_arp: flag(IFLA_BRPORT_PROXYARP),
         bpdu_guard: flag(IFLA_BRPORT_GUARD),
         root_block: flag(IFLA_BRPORT_PROTECT),
+        vlan_tunnel: flag(IFLA_BRPORT_VLAN_TUNNEL),
         cost: data.u32(IFLA_BRPORT_COST),
         priority: data.u16_ne(IFLA_BRPORT_PRIORITY),
         vlans: Some(vlans),

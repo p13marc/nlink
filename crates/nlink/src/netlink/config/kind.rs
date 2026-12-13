@@ -3262,6 +3262,7 @@ pub(crate) fn port_changes(
     flag("proxy_arp", IFLA_BRPORT_PROXYARP, declared.proxy_arp, &mut want.proxy_arp);
     flag("bpdu_guard", IFLA_BRPORT_GUARD, declared.bpdu_guard, &mut want.bpdu_guard);
     flag("root_block", IFLA_BRPORT_PROTECT, declared.root_block, &mut want.root_block);
+    flag("vlan_tunnel", IFLA_BRPORT_VLAN_TUNNEL, declared.vlan_tunnel, &mut want.vlan_tunnel);
     if let Some(cost) = declared.cost
         && (!is_bridge_port || data.u32(IFLA_BRPORT_COST) != Some(cost))
     {

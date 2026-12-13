@@ -452,18 +452,22 @@ impl NetworkConfig {
                     _ => {}
                 }
             }
-            if let Some(vlans) = l.port.as_ref().and_then(|p| p.vlans.as_ref()) {
+            for (whose, vlans) in [
+                ("port", l.port.as_ref().and_then(|p| p.vlans.as_ref())),
+                ("bridge", l.bridge.as_ref().and_then(|b| b.vlans.as_ref())),
+            ] {
+                let Some(vlans) = vlans else { continue };
                 let mut seen = std::collections::HashSet::new();
                 for v in vlans {
                     if !(1..=4094).contains(&v.vid) || !seen.insert(v.vid) {
                         errors.push(ValidationErrorInfo::new(
                             at(),
-                            format!("port vlan {}: 1 to 4094, once each", v.vid),
+                            format!("{whose} vlan {}: 1 to 4094, once each", v.vid),
                         ));
                     }
                 }
                 if vlans.iter().filter(|v| v.pvid).count() > 1 {
-                    errors.push(ValidationErrorInfo::new(at(), "a port has one PVID"));
+                    errors.push(ValidationErrorInfo::new(at(), format!("a {whose} has one PVID")));
                 }
             }
             // The kernel gives every namespace a fallback device per tunnel
@@ -1498,9 +1502,41 @@ pub struct BridgeOptions {
     )]
     #[cfg_attr(feature = "schemars", schemars(with = "Option<String>"))]
     pub(crate) max_age: Option<std::time::Duration>,
+    /// The bridge's own VLANs, as against its ports': exactly these, when
+    /// declared (#992). One the bridge has and this does not name is
+    /// removed, the default PVID a bridge is created with included.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) vlans: Option<Vec<PortVlan>>,
 }
 
 impl BridgeOptions {
+    /// A VLAN the bridge itself is a tagged member of (`bridge vlan add dev
+    /// br0 vid V self`): what its own traffic, and a VLAN device on top of
+    /// it, need on a VLAN-filtering bridge.
+    ///
+    /// Declaring one VLAN declares the set: the bridge's VLANs become
+    /// exactly the declared ones, so name the PVID too
+    /// ([`pvid`](Self::pvid)) if the bridge is to keep one.
+    pub fn vlan(self, vid: u16) -> Self {
+        self.vlan_with(PortVlan::new(vid, false, false))
+    }
+
+    /// A VLAN that leaves the bridge untagged.
+    pub fn untagged(self, vid: u16) -> Self {
+        self.vlan_with(PortVlan::new(vid, false, true))
+    }
+
+    /// The bridge's own PVID, leaving untagged.
+    pub fn pvid(self, vid: u16) -> Self {
+        self.vlan_with(PortVlan::new(vid, true, true))
+    }
+
+    /// A VLAN of the bridge with the flags given.
+    pub fn vlan_with(mut self, vlan: PortVlan) -> Self {
+        self.vlans.get_or_insert_with(Vec::new).push(vlan);
+        self
+    }
+
     /// VLAN filtering on or off.
     pub fn vlan_filtering(mut self, on: bool) -> Self {
         self.vlan_filtering = Some(on);
@@ -1573,6 +1609,8 @@ pub struct PortOptions {
     pub(crate) bpdu_guard: Option<bool>,
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub(crate) root_block: Option<bool>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) vlan_tunnel: Option<bool>,
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub(crate) cost: Option<u32>,
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
@@ -1653,7 +1691,10 @@ impl PortOptions {
         /// BPDU guard.
         bpdu_guard,
         /// Root block.
-        root_block
+        root_block,
+        /// VLAN-to-tunnel mapping: what a VXLAN port needs before a VLAN
+        /// can be mapped to a VNI (#992).
+        vlan_tunnel
     );
 
     /// The STP path cost.
@@ -1702,6 +1743,7 @@ impl PortOptions {
             proxy_arp: self.proxy_arp,
             bpdu_guard: self.bpdu_guard,
             root_block: self.root_block,
+            vlan_tunnel: self.vlan_tunnel,
             cost: self.cost,
             priority: self.priority,
             ..Default::default()
@@ -1774,6 +1816,15 @@ impl LinkAttrs {
 }
 
 impl DeclaredLink {
+    /// The VLAN set declared for the link: a bridge port's, or a bridge's
+    /// own (#992). A link is one or the other, never both.
+    pub(crate) fn declared_vlans(&self) -> Option<&Vec<PortVlan>> {
+        self.port
+            .as_ref()
+            .and_then(|p| p.vlans.as_ref())
+            .or_else(|| self.bridge.as_ref().and_then(|b| b.vlans.as_ref()))
+    }
+
     /// Why the declared MAC address cannot go on this kind of link: an
     /// ovpn link, or a netkit link in L3 mode, has no hardware address.
     pub(crate) fn unaddressable_mac(&self) -> Option<&'static str> {

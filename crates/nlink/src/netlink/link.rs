@@ -190,6 +190,10 @@ pub struct BridgePortConfig {
     pub neigh_suppress: Option<bool>,
     /// Port isolation.
     pub isolated: Option<bool>,
+    /// VLAN-to-tunnel mapping (`bridge link set dev <port> vlan_tunnel
+    /// on`). The kernel refuses a VLAN tunnel on a port that does not
+    /// have it, so [`Connection::add_vlan_tunnel`] needs it first.
+    pub vlan_tunnel: Option<bool>,
 }
 
 impl BridgePortConfig {
@@ -288,6 +292,15 @@ impl BridgePortConfig {
         self
     }
 
+    /// Enable or disable VLAN-to-tunnel mapping on the port
+    /// (`IFLA_BRPORT_VLAN_TUNNEL`). A VXLAN port in `external` mode needs
+    /// it before [`Connection::add_vlan_tunnel`] maps a VLAN to a VNI
+    /// (#992).
+    pub fn vlan_tunnel(mut self, on: bool) -> Self {
+        self.vlan_tunnel = Some(on);
+        self
+    }
+
     /// Terminal no-op for builder symmetry.
     pub fn build(self) -> Self {
         self
@@ -310,6 +323,7 @@ impl BridgePortConfig {
             && self.bcast_flood.is_none()
             && self.neigh_suppress.is_none()
             && self.isolated.is_none()
+            && self.vlan_tunnel.is_none()
     }
 
     /// Write the set attributes into the `IFLA_PROTINFO` nest.
@@ -342,6 +356,7 @@ impl BridgePortConfig {
         put_bool(IFLA_BRPORT_BCAST_FLOOD, self.bcast_flood);
         put_bool(IFLA_BRPORT_NEIGH_SUPPRESS, self.neigh_suppress);
         put_bool(IFLA_BRPORT_ISOLATED, self.isolated);
+        put_bool(IFLA_BRPORT_VLAN_TUNNEL, self.vlan_tunnel);
         builder.nest_end(token);
     }
 }

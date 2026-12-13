@@ -1529,25 +1529,137 @@ async fn port_vlans_change_in_place() -> nlink::Result<()> {
     ];
     let ns = TestNamespace::new("tr-portvlan")?;
     crate::common::converge::assert_transition(&ns, &steps, false, async |i, _conn| {
-        let out = ns
-            .exec("bridge", &["-j", "vlan", "show", "dev", "d0"])
-            .map_err(|e| e.to_string())?;
-        let shown: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-        let have: Vec<(u64, bool, bool)> = shown[0]["vlans"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|v| {
-                let flags: Vec<&str> = v["flags"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
-                (
-                    v["vlan"].as_u64().unwrap_or(0),
-                    flags.contains(&"PVID"),
-                    flags.contains(&"Egress Untagged"),
-                )
-            })
-            .collect();
+        let have = vlans_of(&ns, "d0")?;
         if have != want[i] {
-            return Err(format!("step {}: want {:?}, have {have:?}: {out}", i + 1, want[i]));
+            return Err(format!("step {}: want {:?}, have {have:?}", i + 1, want[i]));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// `(vid, pvid, untagged)` of every VLAN `bridge -j vlan show dev` lists.
+fn vlans_of(ns: &TestNamespace, dev: &str) -> Result<Vec<(u64, bool, bool)>, String> {
+    let out = ns.exec("bridge", &["-j", "vlan", "show", "dev", dev]).map_err(|e| e.to_string())?;
+    let shown: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    Ok(shown[0]["vlans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| {
+            let flags: Vec<&str> = v["flags"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
+            (v["vlan"].as_u64().unwrap_or(0), flags.contains(&"PVID"), flags.contains(&"Egress Untagged"))
+        })
+        .collect())
+}
+
+/// #992: a bridge's own VLANs are declared, as against its ports', and
+/// changed A→B→C→D: a tagged one comes, one becomes untagged, the PVID
+/// moves, and at the end the bridge has no PVID at all. The declared set
+/// is the bridge's: the default PVID it was created with goes when it is
+/// not named. The port keeps its own set throughout, and the last step,
+/// which declares none, leaves the bridge's alone. `bridge -j vlan` shows
+/// each step.
+#[tokio::test]
+async fn a_bridges_own_vlans_change_in_place() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "bridge");
+
+    type B = nlink::netlink::config::BridgeOptions;
+    let step = |vlans: fn(B) -> B| {
+        NetworkConfig::new()
+            .link("br0", move |l| l.bridge().up().bridge_options(|b| vlans(b.vlan_filtering(true))))
+            .link("d0", |l| l.dummy().master("br0").up().port_options(|p| p.pvid(10).vlan(20)))
+    };
+    let steps = [
+        step(|b| b.pvid(1).vlan(10).vlan(20)),
+        step(|b| b.pvid(1).untagged(20).vlan(40)),
+        step(|b| b.pvid(40).vlan(10)),
+        step(|b| b.vlan(10)),
+        step(|b| b),
+    ];
+    let want: [&[(u64, bool, bool)]; 5] = [
+        &[(1, true, true), (10, false, false), (20, false, false)],
+        &[(1, true, true), (20, false, true), (40, false, false)],
+        &[(10, false, false), (40, true, true)],
+        &[(10, false, false)],
+        &[(10, false, false)],
+    ];
+    let ns = TestNamespace::new("tr-brvlan")?;
+    crate::common::converge::assert_transition(&ns, &steps, false, async |i, _conn| {
+        let (bridge, port) = (vlans_of(&ns, "br0")?, vlans_of(&ns, "d0")?);
+        if bridge != want[i] {
+            return Err(format!("step {}: the bridge has {bridge:?}, not {:?}", i + 1, want[i]));
+        }
+        if port != [(10, true, true), (20, false, false)] {
+            return Err(format!("step {}: the port's VLANs changed: {port:?}", i + 1));
+        }
+        Ok(())
+    })
+    .await?;
+
+    // Through JSON, and what validation refuses.
+    let text = steps[1].to_json_string().expect("to JSON");
+    assert!(text.contains(r#""vlans":[{"vid":1,"pvid":true,"untagged":true},{"vid":20,"untagged":true},{"vid":40}]"#), "{text}");
+    assert_eq!(NetworkConfig::from_json_str(&text).expect("from JSON").links(), steps[1].links());
+    for (bad, why) in [
+        (step(|b| b.vlan(4095)), "bridge vlan 4095"),
+        (step(|b| b.pvid(1).pvid(2)), "a bridge has one PVID"),
+    ] {
+        let error = bad.validate().expect_err(why).to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    Ok(())
+}
+
+/// #992: `vlan_tunnel` on a bridge port. The kernel refuses a VLAN-to-VNI
+/// mapping on a port without it, so `add_vlan_tunnel` needed `bridge link
+/// set … vlan_tunnel on` first. Set through `set_bridge_port`, then
+/// declared and changed off→on→off; `bridge -d -j link` and `bridge -j
+/// vlan tunnelshow` show it.
+#[tokio::test]
+async fn a_ports_vlan_tunnel_flag_is_set_and_declared() -> nlink::Result<()> {
+    use nlink::netlink::bridge_vlan::{BridgeVlanBuilder, BridgeVlanTunnelBuilder};
+    use nlink::netlink::link::BridgePortConfig;
+    require_root!();
+    nlink::require_modules!("dummy", "bridge", "vxlan");
+
+    let flag = |ns: &TestNamespace, dev: &str| -> Result<serde_json::Value, String> {
+        let out = ns.exec("bridge", &["-d", "-j", "link", "show", "dev", dev]).map_err(|e| e.to_string())?;
+        let shown: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+        Ok(shown[0]["vlan_tunnel"].clone())
+    };
+
+    let ns = TestNamespace::new("tr-vtun")?;
+    ns.exec("ip", &["link", "add", "br0", "type", "bridge", "vlan_filtering", "1"])?;
+    ns.exec("ip", &["link", "add", "vx0", "type", "vxlan", "external", "dstport", "4789", "nolearning"])?;
+    ns.exec("ip", &["link", "set", "vx0", "master", "br0"])?;
+    let conn = ns.connection()?;
+    conn.add_bridge_vlan(BridgeVlanBuilder::new(10).dev("vx0")).await?;
+    let map = || BridgeVlanTunnelBuilder::new(10, 1000).dev("vx0");
+    let refused = conn.add_vlan_tunnel(map()).await;
+    assert!(refused.is_err(), "the kernel refuses a mapping on a port without vlan_tunnel");
+    conn.set_bridge_port("vx0", BridgePortConfig::new().vlan_tunnel(true)).await?;
+    assert_eq!(flag(&ns, "vx0").map_err(nlink::Error::invalid_message)?, true);
+    conn.add_vlan_tunnel(map()).await?;
+    let shown = ns.exec("bridge", &["-j", "vlan", "tunnelshow", "dev", "vx0"])?;
+    let shown: serde_json::Value = serde_json::from_str(&shown).expect("JSON");
+    assert_eq!(shown[0]["tunnels"], serde_json::json!([{"vlan": 10, "tunid": 1000}]), "{shown}");
+
+    // Declared, on another port: off, on, off.
+    let step = |on: bool| {
+        NetworkConfig::new()
+            .link("d0", move |l| l.dummy().master("br0").up().port_options(|p| p.vlan_tunnel(on)))
+    };
+    let steps = [step(false), step(true), step(false)];
+    crate::common::converge::assert_transition(&ns, &steps, false, async |i, _conn| {
+        let (have, want) = (flag(&ns, "d0")?, i == 1);
+        if have != want {
+            return Err(format!("step {}: vlan_tunnel is {have}, not {want}", i + 1));
+        }
+        // The port set by hand keeps its own.
+        if flag(&ns, "vx0")? != true {
+            return Err(format!("step {}: vx0 lost its flag", i + 1));
         }
         Ok(())
     })
