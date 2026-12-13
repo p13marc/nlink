@@ -131,7 +131,10 @@ pub struct NflogGroupConfig {
     queue_threshold: Option<u32>,
     timeout: Option<Duration>,
     buffer_size: Option<u32>,
-    flags: u16,
+    /// `None` until a flag setter is called: the kernel replaces the whole
+    /// flag word when `NFULA_CFG_FLAGS` is sent, so it is sent once any
+    /// setter was, turning flags off too.
+    flags: Option<u16>,
 }
 
 impl Default for NflogGroupConfig {
@@ -148,7 +151,7 @@ impl NflogGroupConfig {
             queue_threshold: None,
             timeout: None,
             buffer_size: None,
-            flags: 0,
+            flags: None,
         }
     }
 
@@ -203,7 +206,8 @@ impl NflogGroupConfig {
     }
 
     fn flag(mut self, flag: u16, on: bool) -> Self {
-        self.flags = if on { self.flags | flag } else { self.flags & !flag };
+        let flags = self.flags.unwrap_or(0);
+        self.flags = Some(if on { flags | flag } else { flags & !flag });
         self
     }
 
@@ -224,8 +228,8 @@ impl NflogGroupConfig {
         if let Some(bytes) = self.buffer_size {
             builder.append_attr(NFULA_CFG_NLBUFSIZ, &bytes.to_be_bytes());
         }
-        if self.flags != 0 {
-            builder.append_attr(NFULA_CFG_FLAGS, &self.flags.to_be_bytes());
+        if let Some(flags) = self.flags {
+            builder.append_attr(NFULA_CFG_FLAGS, &flags.to_be_bytes());
         }
     }
 }
@@ -375,15 +379,26 @@ impl Connection<Nflog> {
     ///
     /// A group that is bound already, by this connection too, is `EBUSY`:
     /// [`configure_group`](Connection::configure_group) changes one.
+    ///
+    /// When the kernel refuses the configuration (`conntrack(true)`
+    /// without `nf_conntrack_netlink` is `EOPNOTSUPP`), the group is
+    /// unbound again before the error is returned, so a retry can bind it.
     pub async fn bind_group_with(&self, group: u16, config: &NflogGroupConfig) -> Result<()> {
         self.send_ack(self::config(group, NFULNL_CFG_CMD_BIND)).await?;
-        self.configure_group(group, config).await
+        if let Err(e) = self.configure_group(group, config).await {
+            if let Err(unbind) = self.unbind_group(group).await {
+                tracing::warn!(group, error = %unbind, "nflog: could not unbind a group whose configuration was refused");
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Change how a group this connection has bound delivers its packets
     /// (#1010). What `config` leaves unset keeps its value, except the
-    /// copy range, which is always sent, and the flags, which are sent
-    /// when any is on. `ENODEV` for a group that is not bound, `EPERM`
+    /// copy range, which is always sent. The flags are sent, all of them,
+    /// once any flag setter was called: `sequence(false)` turns numbering
+    /// off. `ENODEV` for a group that is not bound, `EPERM`
     /// for one another socket holds.
     pub async fn configure_group(&self, group: u16, config: &NflogGroupConfig) -> Result<()> {
         let mut builder = config_message(group);
@@ -451,6 +466,10 @@ mod tests {
             6, 0, 6, 0, 0, 5, 0, 0,               // NFULA_CFG_FLAGS: SEQ | CONNTRACK
         ];
         assert_eq!(attrs(&tuned), want);
+        // Flags turned off are sent as a zero word: the kernel replaces
+        // the whole word, and nothing sent would leave them on.
+        let off = attrs(&NflogGroupConfig::new().sequence(true).sequence(false));
+        assert_eq!(off[12..], [6, 0, 6, 0, 0, 0, 0, 0]);
         // A timeout under a hundredth is one, not none.
         let short = attrs(&NflogGroupConfig::new().timeout(Duration::from_millis(1)));
         assert_eq!(short[12..], [8, 0, 4, 0, 0, 0, 0, 1]);

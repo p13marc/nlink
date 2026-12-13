@@ -1263,7 +1263,9 @@ impl XfrmSaBuilder {
     /// Set the SA's flags (`ip xfrm state … flag nopmtudisc af-unspec`).
     /// They replace any set before; [`esn`](Self::esn) adds its own.
     pub fn flags(mut self, flags: XfrmSaFlags) -> Self {
-        self.flags = flags.bits() | (self.flags & XFRM_STATE_ESN);
+        // ESN only through `esn()`, which also sends the replay state the
+        // kernel requires with it (EINVAL without).
+        self.flags = (flags.bits() & !XFRM_STATE_ESN) | (self.flags & XFRM_STATE_ESN);
         self
     }
 
@@ -3223,8 +3225,6 @@ mod tests {
 
     use super::{Connection, Xfrm};
 
-    /// Build an `add_sa` request via XfrmSaBuilder + MessageBuilder
-    /// and return the full netlink frame (header + body + attrs).
     /// #1009: an ESN SA carries the flag, a zero window byte and a fresh
     /// `xfrm_replay_state_esn` whose bitmap has a word per 32 packets of
     /// window; the limits go into `xfrm_lifetime_cfg`, which was all
@@ -3240,6 +3240,9 @@ mod tests {
             .add_expires(Duration::from_secs(30), Duration::from_millis(60_900));
         let info = sa.build_usersa_info();
         assert_eq!(info.flags, XFRM_STATE_AF_UNSPEC | XFRM_STATE_ESN, "esn survives a later flags()");
+        let no_state = XfrmSaBuilder::new(v4(10, 0, 0, 1), v4(10, 0, 0, 2), 0x100, IpsecProtocol::Esp)
+            .flags(XfrmSaFlags::ESN | XfrmSaFlags::NOECN);
+        assert_eq!(no_state.build_usersa_info().flags, XFRM_STATE_NOECN, "ESN only through esn()");
         assert_eq!(info.replay_window, 0);
         let lft = info.lft;
         assert_eq!((lft.soft_byte_limit, lft.hard_byte_limit, lft.soft_packet_limit), (1000, 2000, u64::MAX));
@@ -3263,6 +3266,8 @@ mod tests {
         assert_eq!(lft.as_bytes(), XfrmLifetimeCfg::infinite().as_bytes());
     }
 
+    /// Build an `add_sa` request via XfrmSaBuilder + MessageBuilder
+    /// and return the full netlink frame (header + body + attrs).
     fn build_add_sa_frame(sa: XfrmSaBuilder) -> Vec<u8> {
         let mut b = MessageBuilder::new(
             XFRM_MSG_NEWSA,

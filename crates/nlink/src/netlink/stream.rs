@@ -1728,10 +1728,6 @@ mod tests {
         assert_unpin::<OwnedEventStream<SELinux>>();
     }
 
-    /// #976: each ethtool notification id is the kernel→user one
-    /// (`ETHTOOL_MSG_*_NTF` in `ethtool_netlink.h`: 3, 5, 13, 17, 19, 21,
-    /// 23), and its body is read as the matching GET reply. The frames are
-    /// written by hand, ids and attribute numbers by value.
     /// #1012: roam, station and channel-switch notifications, on frames
     /// written by hand from `nl80211.h` (attribute ids as numbers): there is
     /// no wireless device on the test host.
@@ -1789,6 +1785,10 @@ mod tests {
         assert_eq!((next.frequency, next.count), (Some(5180), Some(10)));
     }
 
+    /// #976: each ethtool notification id is the kernel→user one
+    /// (`ETHTOOL_MSG_*_NTF` in `ethtool_netlink.h`: 3, 5, 13, 17, 19, 21,
+    /// 23), and its body is read as the matching GET reply. The frames are
+    /// written by hand, ids and attribute numbers by value.
     #[test]
     fn ethtool_notifications_are_matched_on_the_ntf_ids() {
         use super::super::genl::ethtool::EthtoolEvent as E;

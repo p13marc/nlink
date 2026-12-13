@@ -1827,10 +1827,6 @@ impl Connection<Netfilter> {
     }
 }
 
-/// Parse a conntrack message body — everything after the 16-byte
-/// nlmsghdr. Used by both the dump path (where we strip the header
-/// ourselves) and the multicast event path (where `MessageIter` has
-/// already stripped it).
 /// `CTA_TIMESTAMP`: nanoseconds since the epoch, big-endian. A start of
 /// 0 is an entry the kernel has not stamped yet.
 fn parse_timestamp(mut data: &[u8]) -> Option<ConntrackTimestamp> {
@@ -1862,6 +1858,10 @@ fn parse_helper(mut data: &[u8]) -> Option<String> {
     None
 }
 
+/// Parse a conntrack message body — everything after the 16-byte
+/// nlmsghdr. Used by both the dump path (where we strip the header
+/// ourselves) and the multicast event path (where `MessageIter` has
+/// already stripped it).
 pub(crate) fn parse_conntrack_body(body: &[u8]) -> Option<ConntrackEntry> {
     if body.len() < 4 {
         return None;

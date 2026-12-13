@@ -1316,6 +1316,20 @@ async fn an_nflog_groups_tuning_is_what_the_listener_gets() -> nlink::Result<()>
     assert_eq!((tracked.orig.dst_port, tracked.orig.dst_ip), (Some(7992), Some(pair.b_addr.into())));
     assert_eq!(got[0].ct_info, Some(2), "IP_CT_NEW: the flow's first packet");
     assert!(got.iter().all(|p| p.seq_global.is_none()), "not asked for");
+    // Numbering and conntrack turned off again: the kernel replaces the
+    // whole flag word, so `sequence(false)` has to send it (a zero word),
+    // where nothing was sent and both stayed on. Only the socket that bound
+    // the group may change it, and not while its event stream is open.
+    drop(packets);
+    each.configure_group(7, &NflogGroupConfig::new().copy_range(28).queue_threshold(1).sequence(false).conntrack(false))
+        .await?;
+    let mut packets = each.events().await;
+    assert_eq!(send(7992, 1), 1);
+    let plain = expect_event(&mut packets, Duration::from_secs(5), "a datagram after the flags went off", |p: &NflogPacket| {
+        p.group == 7
+    })
+    .await?;
+    assert_eq!((plain.seq, plain.conntrack.is_some()), (None, false), "{plain:?}");
 
     // Group 8: three packets make a batch, and the timeout is a minute.
     // Two wait; the third sends all three.
