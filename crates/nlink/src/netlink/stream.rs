@@ -1239,6 +1239,10 @@ fn parse_nl80211_events(data: &[u8]) -> Vec<super::genl::nl80211::Nl80211Event> 
             NL80211_ATTR_STATUS_CODE, NL80211_CMD_CONNECT, NL80211_CMD_DEL_INTERFACE,
             NL80211_CMD_DISCONNECT, NL80211_CMD_NEW_INTERFACE, NL80211_CMD_NEW_SCAN_RESULTS,
             NL80211_CMD_REG_CHANGE, NL80211_CMD_SCAN_ABORTED, Nl80211Event,
+            ChannelSwitch, ChannelWidth, NL80211_ATTR_CENTER_FREQ1, NL80211_ATTR_CENTER_FREQ2,
+            NL80211_ATTR_CHANNEL_WIDTH, NL80211_ATTR_CH_SWITCH_COUNT, NL80211_ATTR_WIPHY_FREQ,
+            NL80211_CMD_CH_SWITCH_NOTIFY, NL80211_CMD_CH_SWITCH_STARTED_NOTIFY,
+            NL80211_CMD_DEL_STATION, NL80211_CMD_NEW_STATION, NL80211_CMD_ROAM,
         },
     };
 
@@ -1272,9 +1276,18 @@ fn parse_nl80211_events(data: &[u8]) -> Vec<super::genl::nl80211::Nl80211Event> 
         let mut reason_code = 0u16;
         let mut status_code = 0u16;
         let mut country: Option<String> = None;
+        let mut switch = ChannelSwitch::default();
+        let u32_of = |p: &[u8]| p.get(..4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()));
 
         for (attr_type, attr_payload) in super::attr::AttrIter::new(attrs_data) {
             match attr_type {
+                NL80211_ATTR_WIPHY_FREQ => switch.frequency = u32_of(attr_payload),
+                NL80211_ATTR_CHANNEL_WIDTH => {
+                    switch.width = u32_of(attr_payload).and_then(|w| ChannelWidth::try_from(w).ok());
+                }
+                NL80211_ATTR_CENTER_FREQ1 => switch.center_freq1 = u32_of(attr_payload),
+                NL80211_ATTR_CENTER_FREQ2 => switch.center_freq2 = u32_of(attr_payload),
+                NL80211_ATTR_CH_SWITCH_COUNT => switch.count = u32_of(attr_payload),
                 NL80211_ATTR_IFINDEX if attr_payload.len() >= 4 => {
                     ifindex = u32::from_ne_bytes(attr_payload[..4].try_into().unwrap());
                 }
@@ -1329,6 +1342,21 @@ fn parse_nl80211_events(data: &[u8]) -> Vec<super::genl::nl80211::Nl80211Event> 
             },
             NL80211_CMD_DEL_INTERFACE => Nl80211Event::DelInterface { ifindex },
             NL80211_CMD_REG_CHANGE => Nl80211Event::RegChange { country },
+            // A roam names the new BSS, a station event the station: one
+            // without the address is not one of them.
+            NL80211_CMD_ROAM => match mac {
+                Some(bssid) => Nl80211Event::Roam { ifindex, bssid },
+                None => continue,
+            },
+            NL80211_CMD_NEW_STATION | NL80211_CMD_DEL_STATION => match mac {
+                Some(mac) if cmd == NL80211_CMD_NEW_STATION => Nl80211Event::NewStation { ifindex, mac },
+                Some(mac) => Nl80211Event::DelStation { ifindex, mac },
+                None => continue,
+            },
+            NL80211_CMD_CH_SWITCH_NOTIFY => Nl80211Event::ChannelSwitch(ChannelSwitch { ifindex, ..switch }),
+            NL80211_CMD_CH_SWITCH_STARTED_NOTIFY => {
+                Nl80211Event::ChannelSwitchStarted(ChannelSwitch { ifindex, ..switch })
+            }
             _ => continue,
         };
 
@@ -1704,6 +1732,63 @@ mod tests {
     /// (`ETHTOOL_MSG_*_NTF` in `ethtool_netlink.h`: 3, 5, 13, 17, 19, 21,
     /// 23), and its body is read as the matching GET reply. The frames are
     /// written by hand, ids and attribute numbers by value.
+    /// #1012: roam, station and channel-switch notifications, on frames
+    /// written by hand from `nl80211.h` (attribute ids as numbers): there is
+    /// no wireless device on the test host.
+    #[test]
+    fn nl80211_roam_station_and_channel_switch_events() {
+        use super::super::genl::nl80211::{ChannelWidth, Nl80211Event as E};
+
+        fn nla(ty: u16, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+            out.extend_from_slice(&ty.to_ne_bytes());
+            out.extend_from_slice(payload);
+            out.resize(out.len().next_multiple_of(4), 0);
+            out
+        }
+        let u32_attr = |ty: u16, v: u32| nla(ty, &v.to_ne_bytes());
+        let mac = [0x02, 0, 0, 0, 0, 0x42];
+        // IFINDEX (3), MAC (6).
+        let frame = |cmd: u8, attrs: &[Vec<u8>]| {
+            let mut payload = vec![cmd, 1, 0, 0];
+            payload.extend(u32_attr(3, 5));
+            for a in attrs {
+                payload.extend_from_slice(a);
+            }
+            build_nl_frame(0x1c, &payload)
+        };
+        let one = |cmd: u8, attrs: &[Vec<u8>]| {
+            let mut events = Nl80211::parse_events(&frame(cmd, attrs));
+            assert_eq!(events.len(), 1, "one event for command {cmd}: {events:?}");
+            events.remove(0)
+        };
+
+        // ROAM (47).
+        assert!(matches!(one(47, &[nla(6, &mac)]), E::Roam { ifindex: 5, bssid } if bssid == mac));
+        // NEW_STATION (19), DEL_STATION (20), with STA_INFO (21) and
+        // GENERATION (46) beside.
+        let station = [nla(6, &mac), u32_attr(46, 9), nla(21 | 0x8000, &[])];
+        assert!(matches!(one(19, &station), E::NewStation { ifindex: 5, mac: m } if m == mac));
+        assert!(matches!(one(20, &station), E::DelStation { ifindex: 5, mac: m } if m == mac));
+        // Without the address, neither is an event.
+        assert!(Nl80211::parse_events(&frame(20, &[])).is_empty());
+        // CH_SWITCH_NOTIFY (88): WIPHY_FREQ (38), CHANNEL_WIDTH (159) = 3
+        // (80 MHz), CENTER_FREQ1 (160); STARTED (110) adds
+        // CH_SWITCH_COUNT (183).
+        let channel = [u32_attr(38, 5180), u32_attr(159, 3), u32_attr(160, 5210)];
+        let E::ChannelSwitch(done) = one(88, &channel) else {
+            panic!("command 88 is a channel switch");
+        };
+        assert_eq!((done.ifindex, done.frequency, done.width), (5, Some(5180), Some(ChannelWidth::Width80)));
+        assert_eq!((done.center_freq1, done.center_freq2, done.count), (Some(5210), None, None));
+        let started = [channel.as_slice(), &[u32_attr(183, 10)]].concat();
+        let E::ChannelSwitchStarted(next) = one(110, &started) else {
+            panic!("command 110 is an announced channel switch");
+        };
+        assert_eq!((next.frequency, next.count), (Some(5180), Some(10)));
+    }
+
     #[test]
     fn ethtool_notifications_are_matched_on_the_ntf_ids() {
         use super::super::genl::ethtool::EthtoolEvent as E;
