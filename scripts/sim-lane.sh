@@ -135,8 +135,18 @@ podman run --rm "${kvm[@]}" \
     -fsdev local,id=root,path=/,security_model=none,multidevs=remap \
     -device virtio-9p-pci,fsdev=root,mount_tag=/dev/root \
     -append "root=/dev/root rootfstype=9p rootflags=trans=virtio,version=9p2000.L,msize=262144 rw console=ttyS0 panic=-1 quiet init=$lane/init mac80211_hwsim.radios=0" \
-    | sed -n 's/.*\(sim-lane: kernel\)/\1/; /^sim-lane: kernel/,$p'
+    | tee "$lane/console.log" \
+    | sed -n 's/.*\(sim-lane: kernel\)/\1/; /^sim-lane: kernel/,$p' \
+    || true
 
-status=$(cat "$lane/status" 2>/dev/null || echo "none")
+if [ ! -f "$lane/status" ]; then
+    # No status: the VM never reached the tests, or they never ended. The
+    # console says why: a panic, a root that did not mount, a test binary
+    # the container's glibc cannot load.
+    say "no test status; the end of the console ($lane/console.log):"
+    tail -n 30 "$lane/console.log" >&2
+    exit 1
+fi
+status=$(cat "$lane/status")
 say "test status: $status"
 [ "$status" = 0 ]
