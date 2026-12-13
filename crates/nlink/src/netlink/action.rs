@@ -122,6 +122,47 @@ fn split_index_param<'a, 'b>(kind: &str, params: &'a [&'b str]) -> Result<(&'a [
     }
 }
 
+/// An action's own words, as its kind's parser reads them: without a
+/// closing `index N` ([`split_index_param`]), and with tc's CONTROLs that
+/// take more than one word, `goto chain N` and `jump N`, joined into one
+/// token, which [`is_verdict`] and [`parse_gact_verdict`] read as a
+/// verdict (#1006). So every kind that takes a bare verdict takes those.
+struct ActionWords<'b> {
+    words: Vec<std::borrow::Cow<'b, str>>,
+    index: u32,
+}
+
+impl<'b> ActionWords<'b> {
+    fn new(kind: &str, params: &[&'b str]) -> Result<Self> {
+        let (params, index) = split_index_param(kind, params)?;
+        let mut words = Vec::with_capacity(params.len());
+        let mut i = 0;
+        while i < params.len() {
+            // Only the exact shapes are joined: anything else is left for
+            // the kind to read, `simple sdata goto` included.
+            match params[i..] {
+                ["goto", "chain", n, ..] if n.parse::<u32>().is_ok() => {
+                    words.push(format!("goto chain {n}").into());
+                    i += 3;
+                }
+                ["jump", n, ..] if n.parse::<u32>().is_ok() => {
+                    words.push(format!("jump {n}").into());
+                    i += 2;
+                }
+                _ => {
+                    words.push(params[i].into());
+                    i += 1;
+                }
+            }
+        }
+        Ok(Self { words, index })
+    }
+
+    fn tokens(&self) -> Vec<&str> {
+        self.words.iter().map(|w| w.as_ref()).collect()
+    }
+}
+
 /// An action's tokens with `index N` after them, when it asks for one.
 fn with_index_param(mut params: Vec<String>, index: u32) -> Result<Vec<String>> {
     if index != 0 {
@@ -141,8 +182,22 @@ pub(crate) fn verdict_token(action: i32) -> Option<&'static str> {
         action::TC_ACT_RECLASSIFY => "reclassify",
         action::TC_ACT_STOLEN => "stolen",
         action::TC_ACT_UNSPEC => "continue",
+        action::TC_ACT_TRAP => "trap",
         _ => return None,
     })
+}
+
+/// The words a verdict is written as, tc's CONTROL: one of
+/// [`verdict_token`]'s, `goto chain N` or `jump N` (#1006).
+fn verdict_params(kind: &str, verdict: i32) -> Result<Vec<String>> {
+    use super::types::tc::action::{TC_ACT_EXT_VAL_MASK, TC_ACT_JUMP, is_goto_chain, tc_act_chain};
+    if is_goto_chain(verdict) {
+        return Ok(vec!["goto".to_string(), "chain".to_string(), tc_act_chain(verdict).to_string()]);
+    }
+    if verdict & !TC_ACT_EXT_VAL_MASK == TC_ACT_JUMP {
+        return Ok(vec!["jump".to_string(), (verdict & TC_ACT_EXT_VAL_MASK).to_string()]);
+    }
+    Ok(vec![verdict_param(kind, verdict)?])
 }
 
 /// The error for a goto to a chain past the 28 bits a verdict carries
@@ -174,15 +229,16 @@ fn verdict_param(kind: &str, action: i32) -> Result<String> {
 fn is_verdict(tok: &str) -> bool {
     matches!(
         tok,
-        "pass" | "ok" | "drop" | "shot" | "pipe" | "reclassify" | "stolen" | "continue"
-    )
+        "pass" | "ok" | "drop" | "shot" | "pipe" | "reclassify" | "stolen" | "continue" | "trap"
+    ) || tok.starts_with("goto chain ")
+        || tok.starts_with("jump ")
 }
 
 /// Push `action`'s bare verdict token onto `out`, unless it is the
 /// `default` the grammar gives without one.
 fn push_verdict(out: &mut Vec<String>, kind: &str, action: i32, default: i32) -> Result<()> {
     if action != default {
-        out.push(verdict_param(kind, action)?);
+        out.extend(verdict_params(kind, action)?);
     }
     Ok(())
 }
@@ -386,8 +442,8 @@ impl GactAction {
     /// tokens, missing values, and unparseable verdicts return
     /// `Error::invalid_message("gact: ...")`.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("gact", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("gact", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -398,30 +454,13 @@ impl GactAction {
         while i < params.len() {
             let key = params[i];
             match key {
-                "pass" | "ok" => {
-                    act = Self::new(action::TC_ACT_OK);
+                // tc's CONTROL, `goto chain N`, `jump N` and `trap`
+                // included (#1006).
+                v if is_verdict(v) => {
+                    act = Self::new(parse_gact_verdict(v)?);
                     i += 1;
                 }
-                "drop" | "shot" => {
-                    act = Self::new(action::TC_ACT_SHOT);
-                    i += 1;
-                }
-                "pipe" => {
-                    act = Self::new(action::TC_ACT_PIPE);
-                    i += 1;
-                }
-                "reclassify" => {
-                    act = Self::new(action::TC_ACT_RECLASSIFY);
-                    i += 1;
-                }
-                "stolen" => {
-                    act = Self::new(action::TC_ACT_STOLEN);
-                    i += 1;
-                }
-                "continue" => {
-                    act = Self::new(action::TC_ACT_UNSPEC);
-                    i += 1;
-                }
+                // nlink's older spelling of `goto chain N`.
                 "goto_chain" => {
                     let s = action_need_value(params, i, "gact", key)?;
                     let chain = action_parse_u32("gact", "goto_chain", s)?;
@@ -466,7 +505,7 @@ impl GactAction {
                 }
                 other => {
                     return Err(Error::invalid_message(format!(
-                        "gact: unknown token `{other}` (recognised: pass/drop/pipe/reclassify/stolen/continue, goto_chain <n>, random determ|netrand <verdict> <val>)"
+                        "gact: unknown token `{other}` (recognised: pass/drop/pipe/reclassify/stolen/continue/trap, goto chain <n>, jump <n>, random determ|netrand <verdict> <val>)"
                     )));
                 }
             }
@@ -507,13 +546,10 @@ impl ActionConfig for GactAction {
 impl GactAction {
     /// [`ActionConfig::to_params`] without the `index` word.
     fn own_params(&self) -> Result<Vec<String>> {
-        use super::types::tc::action::{is_goto_chain, tc_act_chain};
         self.check_chain()?;
-        let mut out = if is_goto_chain(self.action) {
-            vec!["goto_chain".to_string(), tc_act_chain(self.action).to_string()]
-        } else {
-            vec![verdict_param("gact", self.action)?]
-        };
+        // tc's words, `goto chain N` for a goto (#1006): tc refuses
+        // `goto_chain`, which `parse_params` still reads.
+        let mut out = verdict_params("gact", self.action)?;
         let kind = match self.prob_type {
             gact::PGACT_NONE => return Ok(out),
             gact::PGACT_DETERM => "determ",
@@ -531,12 +567,9 @@ impl GactAction {
                 self.prob_val
             )));
         }
-        out.extend([
-            "random".to_string(),
-            kind.to_string(),
-            verdict_param("gact", self.prob_action)?,
-            self.prob_val.to_string(),
-        ]);
+        out.extend(["random".to_string(), kind.to_string()]);
+        out.extend(verdict_params("gact", self.prob_action)?);
+        out.push(self.prob_val.to_string());
         Ok(out)
     }
 }
@@ -741,8 +774,8 @@ impl MirredAction {
     /// `dev` and `ifindex` are mutually exclusive; the parser
     /// rejects both being set.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("mirred", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("mirred", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -891,7 +924,7 @@ impl MirredAction {
         }
         // The verdict when it is not the one the constructor gives.
         if self.action != Self::new_with_ifindex(self.eaction, 0).action {
-            out.push(verdict_param("mirred", self.action)?);
+            out.extend(verdict_params("mirred", self.action)?);
         }
         Ok(out)
     }
@@ -942,6 +975,15 @@ pub struct PoliceAction {
     exceed_action: i32,
     /// Average rate for exceed action.
     avrate: Option<u32>,
+    /// A packet rate and its burst, in packets (#1006): tc's `pkts_rate`
+    /// and `pkts_burst`, instead of a byte rate.
+    pkt_rate: Option<(u64, u64)>,
+    /// Bytes each packet is charged on top of its size (#1006).
+    overhead: u16,
+    /// The least size a packet is charged as (#1006).
+    mpu: u16,
+    /// The link layer the rate table is for (#1006).
+    linklayer: crate::netlink::psched::LinkLayer,
     /// The index the action asks for; 0 lets the kernel pick one (#1003).
     index: u32,
 }
@@ -972,7 +1014,42 @@ impl PoliceAction {
             conform_action: action::TC_ACT_OK,
             exceed_action: action::TC_ACT_SHOT,
             avrate: None,
+            pkt_rate: None,
+            overhead: 0,
+            mpu: 0,
+            linklayer: crate::netlink::psched::LinkLayer::Ethernet,
         }
+    }
+
+    /// Police a packet rate instead of a byte rate (#1006): `per_sec`
+    /// packets a second, with a bucket of `burst` packets. tc's `pkts_rate`
+    /// and `pkts_burst`. The kernel takes both or neither, and refuses them
+    /// beside a byte [`rate`](Self::rate) or [`peakrate`](Self::peakrate).
+    pub fn packet_rate(mut self, per_sec: u64, burst: u64) -> Self {
+        self.pkt_rate = Some((per_sec, burst));
+        self
+    }
+
+    /// Charge each packet `bytes` more than its size, for the framing a
+    /// link adds (#1006). tc's `overhead`. With a byte rate only.
+    pub fn overhead(mut self, bytes: u16) -> Self {
+        self.overhead = bytes;
+        self
+    }
+
+    /// Charge a packet smaller than `bytes` as `bytes` (#1006). tc's `mpu`.
+    /// With a byte rate only.
+    pub fn mpu(mut self, bytes: u16) -> Self {
+        self.mpu = bytes;
+        self
+    }
+
+    /// The link layer the rate table is for (#1006): ATM charges whole
+    /// 53-byte cells. tc's `linklayer`. Ethernet, the default, charges a
+    /// packet's size.
+    pub fn linklayer(mut self, linklayer: crate::netlink::psched::LinkLayer) -> Self {
+        self.linklayer = linklayer;
+        self
     }
 
     /// Set the rate. A typed [`Rate`](crate::Rate) since 0.32: this took
@@ -1068,6 +1145,12 @@ impl PoliceAction {
     ///   kernel takes that as `255 << cell_log` with a rate and as no limit
     ///   without one (#800).
     /// - `avrate <tc-rate>` — optional stateful average rate.
+    /// - `pkts_rate <n> pkts_burst <n>` — a packet rate and its burst in
+    ///   packets, both or neither, and not with `rate` or `peakrate`
+    ///   (#1006).
+    /// - `overhead <bytes>`, `mpu <size>`, `linklayer ethernet|atm|adsl` —
+    ///   how a packet is charged, with `rate` (#1006).
+    /// - a bare verdict, tc's CONTROL: the exceed verdict.
     /// - `conform-exceed <exceed>[/<conform>]` — as tc-police(8) reads
     ///   it, the exceed action first (`drop/pipe` drops what exceeds and
     ///   pipes what conforms; it was read the other way round until
@@ -1076,13 +1159,15 @@ impl PoliceAction {
     ///   Without them, what exceeds is reclassified, as tc(8) does, not
     ///   dropped as [`new`](Self::new)'s default is (#800).
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("police", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("police", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
     fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut act = Self::tc_defaults();
+        let mut pkt_words: Vec<&str> = Vec::new();
+        let mut framing: Vec<&str> = Vec::new();
         let mut i = 0;
         while i < params.len() {
             let key = params[i];
@@ -1153,6 +1238,67 @@ impl PoliceAction {
                     act = act.avrate(r);
                     i += 2;
                 }
+                "pkts_rate" | "pkts_burst" => {
+                    let s = action_need_value(params, i, "police", key)?;
+                    let n = s.parse::<u64>().map_err(|_| {
+                        Error::invalid_message(format!(
+                            "police: invalid {key} `{s}` (expected a count of packets)"
+                        ))
+                    })?;
+                    let (mut rate, mut burst) = act.pkt_rate.unwrap_or((0, 0));
+                    if key == "pkts_rate" {
+                        rate = n;
+                    } else {
+                        burst = n;
+                    }
+                    act.pkt_rate = Some((rate, burst));
+                    pkt_words.push(key);
+                    i += 2;
+                }
+                "overhead" => {
+                    let s = action_need_value(params, i, "police", key)?;
+                    act.overhead = s.parse::<u16>().map_err(|_| {
+                        Error::invalid_message(format!(
+                            "police: invalid overhead `{s}` (expected bytes, at most 65535)"
+                        ))
+                    })?;
+                    framing.push(key);
+                    i += 2;
+                }
+                "mpu" => {
+                    let s = action_need_value(params, i, "police", key)?;
+                    act.mpu = crate::util::parse::get_size(s)
+                        .ok()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .ok_or_else(|| {
+                            Error::invalid_message(format!(
+                                "police: invalid mpu `{s}` (expected a size, at most 65535 bytes)"
+                            ))
+                        })?;
+                    framing.push(key);
+                    i += 2;
+                }
+                "linklayer" => {
+                    let s = action_need_value(params, i, "police", key)?;
+                    act.linklayer = match s {
+                        "ethernet" => crate::netlink::psched::LinkLayer::Ethernet,
+                        "atm" | "adsl" => crate::netlink::psched::LinkLayer::Atm,
+                        _ => {
+                            return Err(Error::invalid_message(format!(
+                                "police: invalid linklayer `{s}` (expected ethernet, atm or adsl)"
+                            )));
+                        }
+                    };
+                    framing.push(key);
+                    i += 2;
+                }
+                // tc's CONTROL after the police words: the exceed verdict.
+                v if is_verdict(v) => {
+                    act = act.exceed(parse_gact_verdict(v).map_err(|e| {
+                        Error::invalid_message(e.to_string().replace("gact:", "police:"))
+                    })?);
+                    i += 1;
+                }
                 "conform-exceed" => {
                     // tc-police(8): `conform-exceed EXCEEDACT[/NOTEXCEEDACT]`,
                     // the exceed action first. It was read conform-first,
@@ -1191,10 +1337,37 @@ impl PoliceAction {
                 }
                 other => {
                     return Err(Error::invalid_message(format!(
-                        "police: unknown token `{other}` (recognised: rate, burst/buffer/maxburst, peakrate, mtu, avrate, conform-exceed <exceed>[/<conform>], conform, exceed)"
+                        "police: unknown token `{other}` (recognised: rate, burst/buffer/maxburst, peakrate, mtu, avrate, pkts_rate, pkts_burst, overhead, mpu, linklayer, a verdict, conform-exceed <exceed>[/<conform>], conform, exceed)"
                     )));
                 }
             }
+        }
+        // m_police.c's rules for a packet rate, and nlink's for the
+        // framing words, which only a byte rate's table uses: tc drops
+        // them without one, which is a silent skip.
+        if let Some((rate, burst)) = act.pkt_rate {
+            if !(pkt_words.contains(&"pkts_rate") && pkt_words.contains(&"pkts_burst")) {
+                return Err(Error::invalid_message(
+                    "police: `pkts_rate` and `pkts_burst` go together".to_string(),
+                ));
+            }
+            if act.rate != 0 || act.peakrate.is_some() {
+                return Err(Error::invalid_message(
+                    "police: `pkts_rate` cannot be used with `rate` or `peakrate`".to_string(),
+                ));
+            }
+            if rate == 0 || burst == 0 {
+                return Err(Error::invalid_message(
+                    "police: `pkts_rate` and `pkts_burst` must not be 0".to_string(),
+                ));
+            }
+        }
+        if let Some(word) = framing.first()
+            && act.rate == 0
+        {
+            return Err(Error::invalid_message(format!(
+                "police: `{word}` requires `rate` (it shapes the byte rate's table)"
+            )));
         }
         // m_police.c: "When the TB policer is used, burst is required".
         // Without one the action installed `burst 0b`, a bucket every
@@ -1248,17 +1421,27 @@ impl ActionConfig for PoliceAction {
         //    rate and fails the action when it returns NULL — which it does
         //    both when the attribute is absent *and* when the ratespec's
         //    cell_log is 0. tc_calc_rtable() fixes both by construction.
-        let linklayer = psched::LinkLayer::default();
+        let linklayer = self.linklayer;
 
-        let mut rate = TcRateSpec {
-            rate: self.rate.min(u32::MAX as u64) as u32,
+        // The framing goes in each rate's spec, as tc puts it (#1006): the
+        // table charges the mpu and the link layer, the kernel the
+        // overhead. Without a byte rate there is no table, and tc sends
+        // none of it, so nothing is.
+        let framed = |rate: u64| TcRateSpec {
+            rate: rate.min(u32::MAX as u64) as u32,
+            overhead: self.overhead,
+            mpu: self.mpu,
             ..Default::default()
         };
+        let mut rate = if self.rate > 0 { framed(self.rate) } else { TcRateSpec::default() };
         let rtab = psched::tc_calc_rtable(&mut rate, self.rate, self.mtu, linklayer);
+        if self.rate == 0 {
+            rate = TcRateSpec::default();
+        }
 
         let mut peakrate = TcRateSpec::default();
         let ptab = self.peakrate.map(|pr| {
-            peakrate.rate = pr.min(u32::MAX as u64) as u32;
+            peakrate = framed(pr);
             psched::tc_calc_rtable(&mut peakrate, pr, self.mtu, linklayer)
         });
 
@@ -1300,6 +1483,15 @@ impl ActionConfig for PoliceAction {
             builder.append_attr_u32(police::TCA_POLICE_AVRATE, avrate);
         }
 
+        // A packet rate (#1006): the burst in psched ticks, the time the
+        // bucket takes to fill at the rate, as for the byte burst
+        // (`tcf_police_init`: `PSCHED_TICKS2NS(ppsburst)`).
+        if let Some((per_sec, burst)) = self.pkt_rate {
+            let ticks = psched::tc_calc_xmittime(per_sec, u32::try_from(burst).unwrap_or(u32::MAX));
+            builder.append_attr_u64(police::TCA_POLICE_PKTRATE64, per_sec);
+            builder.append_attr_u64(police::TCA_POLICE_PKTBURST64, u64::from(ticks));
+        }
+
         Ok(())
     }
 }
@@ -1309,8 +1501,27 @@ impl PoliceAction {
     fn own_params(&self) -> Result<Vec<String>> {
         let default = Self::tc_defaults();
         let mut out = Vec::new();
-        out.extend(kv("rate", rate_param("police", "rate", self.rate)?));
-        out.extend(kv("burst", size_param("police", "burst", self.burst.into())?));
+        if let Some((per_sec, burst)) = self.pkt_rate {
+            out.extend(kv("pkts_rate", per_sec));
+            out.extend(kv("pkts_burst", burst));
+        }
+        if self.rate != 0 || self.pkt_rate.is_none() {
+            out.extend(kv("rate", rate_param("police", "rate", self.rate)?));
+            out.extend(kv("burst", size_param("police", "burst", self.burst.into())?));
+        }
+        if self.overhead != 0 {
+            out.extend(kv("overhead", self.overhead));
+        }
+        if self.mpu != 0 {
+            out.extend(kv("mpu", self.mpu));
+        }
+        match self.linklayer {
+            crate::netlink::psched::LinkLayer::Ethernet => {}
+            crate::netlink::psched::LinkLayer::Atm => out.extend(kv("linklayer", "atm")),
+            other => {
+                return Err(Error::not_supported(format!("police: linklayer {other:?} has no token")));
+            }
+        }
         if let Some(rate) = self.peakrate {
             out.extend(kv("peakrate", rate_param("police", "peakrate", rate)?));
         }
@@ -1451,8 +1662,8 @@ impl VlanAction {
     /// - A verdict (`pass`, `drop`, `pipe`, `reclassify`, `stolen`,
     ///   `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("vlan", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("vlan", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -1780,8 +1991,8 @@ impl MplsAction {
     /// Strict: unknown tokens, missing values, and unparseable values
     /// all error; `push` requires a `label`.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("mpls", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("mpls", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -2062,8 +2273,8 @@ impl SkbmodAction {
     /// one). At least one operation is required. Strict: unknown tokens,
     /// missing values, and unparseable values all error.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("skbmod", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("skbmod", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -2362,8 +2573,8 @@ impl SkbeditAction {
     /// - A verdict (`pass`, `drop`, `pipe`, `reclassify`, `stolen`,
     ///   `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("skbedit", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("skbedit", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -2646,8 +2857,8 @@ impl NatAction {
     /// - An optional verdict (`pass`, `drop`, `pipe`, `reclassify`,
     ///   `stolen`, `continue`); `pass` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("nat", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("nat", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -2988,8 +3199,8 @@ impl TunnelKeyAction {
     /// Either operation takes a verdict (`pass`, `drop`, `pipe`,
     /// `reclassify`, `stolen`, `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("tunnel_key", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("tunnel_key", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -3397,8 +3608,8 @@ impl ConnmarkAction {
     /// - A verdict (`pass`, `drop`, `pipe`, `reclassify`, `stolen`,
     ///   `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("connmark", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("connmark", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -3571,8 +3782,8 @@ impl CtinfoAction {
     /// Strict: unknown tokens, missing values, and unparseable values
     /// all error. At least one of `dscp`/`cpmark` is required.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("ctinfo", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("ctinfo", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -3885,8 +4096,8 @@ impl IfeAction {
     /// Strict: unknown tokens, missing values, and unparseable values
     /// all error.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("ife", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("ife", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -4263,8 +4474,8 @@ impl GateAction {
     /// Strict: unknown tokens, missing values, and unparseable values
     /// all error.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("gate", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("gate", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -4589,8 +4800,8 @@ impl CsumAction {
     /// `reclassify`, `stolen`, `continue`) may be given; `pass` without
     /// one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("csum", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("csum", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -4763,8 +4974,8 @@ impl SampleAction {
     /// - A verdict (`pass`, `drop`, `pipe`, `reclassify`, `stolen`,
     ///   `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("sample", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("sample", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -5125,8 +5336,8 @@ impl CtAction {
     /// - A verdict (`pass`, `drop`, `pipe`, `reclassify`, `stolen`,
     ///   `continue`); `pipe` without one.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("ct", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("ct", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -5802,8 +6013,8 @@ impl PeditAction {
     /// [`PeditAction::set_raw`] / [`add_raw`](PeditAction::add_raw)
     /// rather than being skipped.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("pedit", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("pedit", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -5826,8 +6037,8 @@ impl PeditAction {
                 }
                 // A bare verdict keyword terminates the spec as the
                 // control action.
-                "pass" | "ok" | "drop" | "shot" | "pipe" | "reclassify" | "stolen" | "continue" => {
-                    a.action = parse_gact_verdict(params[i])?;
+                v if is_verdict(v) => {
+                    a.action = parse_gact_verdict(v)?;
                     i += 1;
                 }
                 other => {
@@ -6724,8 +6935,8 @@ impl BpfAction {
     /// - `verdict pass|drop|pipe|reclassify|stolen|continue` —
     ///   override the default `pipe` verdict.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("bpf", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("bpf", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -6768,6 +6979,14 @@ impl BpfAction {
                     name = Some(s.to_string());
                     i += 2;
                 }
+                // tc's CONTROL, a bare verdict (#1006); `verdict <kw>` is
+                // nlink's older spelling.
+                v if is_verdict(v) => {
+                    verdict = Some(parse_gact_verdict(v).map_err(|e| {
+                        Error::invalid_message(e.to_string().replace("gact:", "bpf:"))
+                    })?);
+                    i += 1;
+                }
                 "verdict" => {
                     let s = action_need_value(params, i, "bpf", key)?;
                     verdict = Some(parse_gact_verdict(s).map_err(|e| {
@@ -6778,7 +6997,7 @@ impl BpfAction {
                 }
                 other => {
                     return Err(Error::invalid_message(format!(
-                        "bpf: unknown token `{other}` (recognised: pinned <path>, fd <n>, name <text>, verdict <kw>)"
+                        "bpf: unknown token `{other}` (recognised: pinned <path>, fd <n>, name <text>, a verdict)"
                     )));
                 }
             }
@@ -6849,9 +7068,7 @@ impl BpfAction {
         if let Some(name) = &self.name {
             out.extend(kv("name", name));
         }
-        if self.action != action::TC_ACT_PIPE {
-            out.extend(kv("verdict", verdict_param("bpf", self.action)?));
-        }
+        push_verdict(&mut out, "bpf", self.action, action::TC_ACT_PIPE)?;
         Ok(out)
     }
 }
@@ -6956,8 +7173,8 @@ impl SimpleAction {
     /// Callers needing a multi-word tag should construct via
     /// [`SimpleAction::new`] directly.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
-        let (params, index) = split_index_param("simple", params)?;
-        Ok(Self::parse_own_params(params)?.index(index))
+        let words = ActionWords::new("simple", params)?;
+        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -6973,6 +7190,14 @@ impl SimpleAction {
                     sdata = Some(s);
                     i += 2;
                 }
+                // tc's CONTROL, a bare verdict (#1006); `verdict <kw>` is
+                // nlink's older spelling.
+                v if is_verdict(v) => {
+                    verdict = Some(parse_gact_verdict(v).map_err(|e| {
+                        Error::invalid_message(e.to_string().replace("gact:", "simple:"))
+                    })?);
+                    i += 1;
+                }
                 "verdict" => {
                     let s = action_need_value(params, i, "simple", key)?;
                     verdict = Some(parse_gact_verdict(s).map_err(|e| {
@@ -6982,7 +7207,7 @@ impl SimpleAction {
                 }
                 other => {
                     return Err(Error::invalid_message(format!(
-                        "simple: unknown token `{other}` (recognised: sdata <text>, verdict <kw>)"
+                        "simple: unknown token `{other}` (recognised: sdata <text>, a verdict)"
                     )));
                 }
             }
@@ -7031,9 +7256,7 @@ impl SimpleAction {
     /// [`ActionConfig::to_params`] without the `index` word.
     fn own_params(&self) -> Result<Vec<String>> {
         let mut out = kv("sdata", &self.sdata).to_vec();
-        if self.action != action::TC_ACT_PIPE {
-            out.extend(kv("verdict", verdict_param("simple", self.action)?));
-        }
+        push_verdict(&mut out, "simple", self.action, action::TC_ACT_PIPE)?;
         Ok(out)
     }
 }
@@ -7421,9 +7644,27 @@ fn parse_gact_verdict(s: &str) -> Result<i32> {
         "reclassify" => action::TC_ACT_RECLASSIFY,
         "stolen" => action::TC_ACT_STOLEN,
         "continue" => action::TC_ACT_UNSPEC,
+        "trap" => action::TC_ACT_TRAP,
+        // tc's `goto chain N` and `jump N`, joined by `ActionWords` (#1006).
+        joined if joined.starts_with("goto chain ") => {
+            let n = &joined["goto chain ".len()..];
+            let chain = action_parse_u32("gact", "goto chain", n)?;
+            action::tc_act_goto_chain(chain).ok_or_else(|| goto_chain_past_limit("gact", chain))?
+        }
+        joined if joined.starts_with("jump ") => {
+            let n = action_parse_u32("gact", "jump", &joined["jump ".len()..])?;
+            if n > action::TC_ACT_EXT_VAL_MASK as u32 {
+                return Err(Error::invalid_message(format!(
+                    "gact: jump {n} is out of range (at most {})",
+                    action::TC_ACT_EXT_VAL_MASK
+                )));
+            }
+            action::TC_ACT_JUMP | n as i32
+        }
         other => {
             return Err(Error::invalid_message(format!(
-                "gact: unknown verdict `{other}` (expected pass/drop/pipe/reclassify/stolen/continue)"
+                "gact: unknown verdict `{other}` (expected pass/drop/pipe/reclassify/stolen/continue/trap, \
+                 goto chain <n>, jump <n>)"
             )));
         }
     })
@@ -8334,7 +8575,8 @@ mod tests {
         let last = (1u32 << 28) - 1;
         let a = GactAction::parse_params(&["goto_chain", &last.to_string()]).unwrap();
         assert_eq!(write_options_bytes(&a), write_options_bytes(&GactAction::goto_chain(last)));
-        assert_eq!(ActionConfig::to_params(&a).unwrap(), ["goto_chain", &last.to_string()]);
+        // Written in tc's words, which tc reads (#1006).
+        assert_eq!(ActionConfig::to_params(&a).unwrap(), ["goto", "chain", &last.to_string()]);
 
         for past in [1u32 << 28, (1 << 28) + 5, u32::MAX] {
             let err = GactAction::parse_params(&["goto_chain", &past.to_string()]).unwrap_err();
@@ -9141,6 +9383,56 @@ mod tests {
     /// #959: a police `rate` needs a `burst`, as tc has it ("When the TB
     /// policer is used, burst is required"). Without one the action
     /// installed `burst 0b`, a bucket every packet exceeds.
+    /// #1006: a packet rate and the framing words, as tc reads and refuses
+    /// them, and what goes on the wire for each.
+    #[test]
+    fn police_reads_a_packet_rate_and_framing() {
+        use super::super::types::tc::action::police::{
+            TCA_POLICE_PKTBURST64, TCA_POLICE_PKTRATE64, TCA_POLICE_TBF,
+        };
+        use crate::netlink::test_support::action_attrs;
+        let pps = PoliceAction::parse_params(&["pkts_rate", "1000", "pkts_burst", "100", "drop"]).unwrap();
+        assert_eq!(
+            ActionConfig::to_params(&pps).unwrap(),
+            ["pkts_rate", "1000", "pkts_burst", "100", "exceed", "drop"]
+        );
+        let attrs = action_attrs(&pps);
+        let u64_at = |id| u64::from_ne_bytes(attrs[&id][..8].try_into().unwrap());
+        assert_eq!(u64_at(TCA_POLICE_PKTRATE64), 1000);
+        // 100 packets at 1000 a second: 100 ms, in 64 ns ticks.
+        assert_eq!(u64_at(TCA_POLICE_PKTBURST64), 1_562_500);
+        assert!(!attrs.contains_key(&police::TCA_POLICE_RATE), "no rate table");
+
+        let framed = PoliceAction::parse_params(&[
+            "rate", "1mbit", "burst", "32k", "overhead", "14", "mpu", "64", "linklayer", "adsl",
+        ])
+        .unwrap();
+        assert_eq!(
+            ActionConfig::to_params(&framed).unwrap(),
+            ["rate", "1mbit", "burst", "32kib", "overhead", "14", "mpu", "64", "linklayer", "atm"]
+        );
+        // struct tc_police's rate spec at 20: cell_log, linklayer,
+        // overhead, cell_align, mpu.
+        let tbf = &action_attrs(&framed)[&TCA_POLICE_TBF];
+        assert_eq!(tbf[21], 2, "TC_LINKLAYER_ATM");
+        assert_eq!(u16::from_ne_bytes([tbf[22], tbf[23]]), 14);
+        assert_eq!(u16::from_ne_bytes([tbf[26], tbf[27]]), 64);
+
+        for (line, says) in [
+            (&["pkts_rate", "10"][..], "go together"),
+            (&["pkts_burst", "10"][..], "go together"),
+            (&["pkts_rate", "10", "pkts_burst", "1", "rate", "1mbit", "burst", "1k"][..], "cannot be used with"),
+            (&["pkts_rate", "0", "pkts_burst", "1"][..], "must not be 0"),
+            (&["pkts_rate", "x", "pkts_burst", "1"][..], "invalid pkts_rate"),
+            (&["pkts_rate", "10", "pkts_burst", "1", "mpu", "64"][..], "`mpu` requires `rate`"),
+            (&["rate", "1mbit", "burst", "1k", "overhead", "70000"][..], "invalid overhead"),
+            (&["rate", "1mbit", "burst", "1k", "linklayer", "token"][..], "invalid linklayer"),
+        ] {
+            let err = PoliceAction::parse_params(line).unwrap_err().to_string();
+            assert!(err.starts_with("invalid message: police:") && err.contains(says), "{line:?}: {err}");
+        }
+    }
+
     #[test]
     fn police_parse_params_rate_without_burst_is_refused() {
         let err = PoliceAction::parse_params(&["rate", "1mbit"]).unwrap_err();
@@ -9573,7 +9865,16 @@ mod params_tests {
         // A value over tc's limit has no token.
         let odd = GactAction::pass().random_drop_one_in(10001);
         assert!(ActionConfig::to_params(&odd).is_err());
-        assert!(ActionConfig::to_params(&GactAction::new(action::TC_ACT_TRAP)).is_err());
+        // tc's CONTROL (#1006): `trap`, `jump N` and `goto chain N`.
+        assert_eq!(round_trips(GactAction::new(action::TC_ACT_TRAP)), ["trap"]);
+        assert_eq!(round_trips(GactAction::new(action::TC_ACT_JUMP | 2)), ["jump", "2"]);
+        assert_eq!(round_trips(GactAction::goto_chain(7)), ["goto", "chain", "7"]);
+        assert_eq!(
+            round_trips(GactAction::pass().deterministic(10, action::tc_act_goto_chain(3).unwrap())),
+            ["pass", "random", "determ", "goto", "chain", "3", "10"]
+        );
+        // `queued` and `repeat` have no word in tc.
+        assert!(ActionConfig::to_params(&GactAction::new(action::TC_ACT_QUEUED)).is_err());
     }
 
     /// A goto is its opcode, not one bit of it: `continue` (-1) has every
@@ -9675,8 +9976,9 @@ mod params_tests {
         // What `parse_params` refuses, the writer does too.
         assert!(ActionConfig::to_params(&VlanAction::push(5000)).is_err());
         assert!(ActionConfig::to_params(&VlanAction::pop().priority(8)).is_err());
+        // A goto is tc's CONTROL, as for every kind (#1006).
         let goto = VlanAction::pop().action(action::tc_act_goto_chain(2).unwrap());
-        assert!(ActionConfig::to_params(&goto).is_err());
+        assert_eq!(round_trips(goto), ["pop", "goto", "chain", "2"]);
     }
 
     #[test]
@@ -10063,10 +10365,10 @@ mod params_tests {
         ] {
             round_trips(a);
         }
-        assert_eq!(
-            round_trips(SimpleAction::new("y").drop()),
-            ["sdata", "y", "verdict", "drop"]
-        );
+        // A bare verdict, as tc writes it (#1006); `verdict drop` still reads.
+        assert_eq!(round_trips(SimpleAction::new("y").drop()), ["sdata", "y", "drop"]);
+        let older = SimpleAction::parse_params(&["sdata", "y", "verdict", "drop"]).unwrap();
+        assert_eq!(bytes(&older), bytes(&SimpleAction::new("y").drop()));
     }
 
     /// A program opened from its pin is written as the path; one given by
@@ -10078,7 +10380,7 @@ mod params_tests {
         let tokens = ActionConfig::to_params(&a).unwrap();
         assert_eq!(
             tokens,
-            ["pinned", "/sys/fs/bpf/nlink-test-absent", "name", "trace", "verdict", "drop"]
+            ["pinned", "/sys/fs/bpf/nlink-test-absent", "name", "trace", "drop"]
         );
         // Read back, the pin is opened again, and this one does not exist.
         let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();

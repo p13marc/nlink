@@ -574,3 +574,157 @@ async fn a_flush_empties_one_chain_and_leaves_the_rest() -> nlink::Result<()> {
     conn.flush_filter_chain("d2", TcHandle::CLSACT_INGRESS, 0).await?;
     Ok(())
 }
+
+/// A matchall at ingress priority 1 of `d0` carrying `police`, declared.
+fn policed(police: nlink::netlink::action::PoliceAction) -> nlink::netlink::config::NetworkConfig {
+    nlink::netlink::config::NetworkConfig::new()
+        .link("d0", |l| l.dummy().up())
+        .qdisc("d0", |q| q.clsact())
+        .tc("d0", move |t| {
+            t.filter(
+                TcHandle::CLSACT_INGRESS,
+                FilterPriority::new(1),
+                EthProto::ALL,
+                MatchallFilter::new().actions(ActionList::new().with(police.clone())),
+            )
+        })
+}
+
+/// Each of tc's police `lines`, installed by tc, is what the declaration
+/// nlink parses from it says: the diff is empty. The declarative layer
+/// compares the packet rate and burst, and the rate's overhead, mpu and
+/// link layer, which `tc -d` does not all print (the mpu never).
+async fn tc_installs_what_nlink_declares(prefix: &str, lines: &[&str]) -> nlink::Result<()> {
+    use nlink::netlink::action::PoliceAction;
+    let ns = TestNamespace::new(prefix)?;
+    let conn = ns.connection()?;
+    for line in lines {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let declared = policed(PoliceAction::parse_params(&words)?);
+        let applied = declared.apply(&conn).await?;
+        assert!(applied.is_success(), "police {line}: {applied:?}");
+        ns.exec("tc", &["filter", "del", "dev", "d0", "ingress"])?;
+        let mut args = vec!["filter", "add", "dev", "d0", "ingress", "prio", "1", "protocol", "all", "matchall", "action", "police"];
+        args.extend(&words);
+        ns.exec("tc", &args)?;
+        let diff = declared.diff(&conn).await?;
+        assert!(diff.is_empty(), "police {line}: tc's differs from nlink's declaration: {diff:?}");
+        ns.exec("tc", &["filter", "del", "dev", "d0", "ingress"])?;
+    }
+    Ok(())
+}
+
+/// #1006: a police packet rate, `pkts_rate` and `pkts_burst`: tc's lines
+/// install what nlink declares of them, and a declared rate or burst that
+/// changes converges.
+#[tokio::test]
+async fn a_police_packet_rate_reads_as_tcs_and_converges() -> nlink::Result<()> {
+    use nlink::netlink::action::PoliceAction;
+
+    use crate::common::converge::{assert_converges, case};
+    require_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_matchall", "act_police");
+    tc_installs_what_nlink_declares(
+        "ff-pps-tc",
+        &["pkts_rate 1000 pkts_burst 100", "pkts_rate 20 pkts_burst 3 conform-exceed drop/pass", "pkts_rate 5 pkts_burst 1 drop"],
+    )
+    .await?;
+    let pps = |rate, burst| policed(PoliceAction::new().packet_rate(rate, burst).exceed_drop());
+    assert_converges(
+        "ff-pps",
+        vec![
+            case("a packet rate", vec![pps(1000, 100)]),
+            case("its rate changes", vec![pps(1000, 100), pps(2000, 100)]),
+            case("its burst changes", vec![pps(1000, 100), pps(1000, 50)]),
+        ],
+    )
+    .await
+}
+
+/// #1006: a police byte rate's `overhead`, `mpu` and `linklayer`: tc's
+/// lines install what nlink declares of them, and each converges as it
+/// changes. The police rate table needs root in the initial user
+/// namespace.
+#[tokio::test]
+async fn police_framing_reads_as_tcs_and_converges() -> nlink::Result<()> {
+    use nlink::netlink::action::PoliceAction;
+    use nlink::netlink::psched::LinkLayer;
+    use nlink::{Bytes, Rate};
+
+    use crate::common::converge::{assert_converges, case};
+    require_root!();
+    nlink::require_host_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_matchall", "act_police");
+    tc_installs_what_nlink_declares(
+        "ff-frame-tc",
+        &[
+            "rate 1mbit burst 32k mpu 64",
+            "rate 1mbit burst 32k overhead 14 linklayer atm",
+            // 50k at 10mbit is 40960 us. tc drops the fraction of a
+            // microsecond before it counts ticks, and nlink does not, so a
+            // burst of 64k (52428.8 us) is 13 ticks apart.
+            "rate 10mbit burst 50k peakrate 20mbit mtu 2k overhead 4 mpu 96 linklayer adsl",
+            "rate 1mbit burst 32k drop",
+        ],
+    )
+    .await?;
+    let police = || PoliceAction::new().rate(Rate::mbit(1)).burst(Bytes::kib(32));
+    assert_converges(
+        "ff-frame",
+        vec![
+            case("an mpu", vec![policed(police().mpu(64))]),
+            case("its mpu changes", vec![policed(police().mpu(64)), policed(police().mpu(96))]),
+            case("an overhead comes", vec![policed(police()), policed(police().overhead(14))]),
+            case("atm, then ethernet", vec![policed(police().linklayer(LinkLayer::Atm)), policed(police())]),
+        ],
+    )
+    .await
+}
+
+/// #1006: bpf and simple take tc's bare verdict, and a goto, and write
+/// them back as tc does: `verdict <kw>` was nlink's word, which tc does
+/// not read. Loading a program needs root in the initial user namespace.
+#[tokio::test]
+async fn bpf_and_simple_take_a_bare_verdict_as_tc_does() -> nlink::Result<()> {
+    use nlink::netlink::action::{BpfAction, SimpleAction};
+
+    use crate::tc::{BPF_PROG_TYPE_SCHED_ACT, BpfPin};
+    require_root!();
+    nlink::require_host_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_matchall", "act_bpf", "act_simple");
+    let pin = BpfPin::load("ff-verdict", BPF_PROG_TYPE_SCHED_ACT)?;
+    let path = pin.path.to_str().expect("a UTF-8 pin");
+    let (ns, conn) = clsact_dummy("ff-verdict")?;
+    let file = pin.path.file_name().and_then(|f| f.to_str()).expect("a pin's name").to_string();
+    for (kind, line) in [
+        ("bpf", format!("pinned {path} drop")),
+        ("bpf", format!("pinned {path} goto chain 3")),
+        ("simple", "sdata hi pass".to_string()),
+        ("simple", "sdata hi goto chain 4".to_string()),
+    ] {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let mut args = vec!["filter", "add", "dev", "d1", "ingress", "prio", "1", "protocol", "all", "matchall", "action", kind];
+        args.extend(&words);
+        ns.exec("tc", &args)?;
+        // Written back as tc wrote it, the verdict bare.
+        let (list, tokens) = match kind {
+            "bpf" => {
+                let a = BpfAction::parse_params(&words)?;
+                (ActionList::new().with(a.clone()), a.to_params()?)
+            }
+            _ => {
+                let a = SimpleAction::parse_params(&words)?;
+                (ActionList::new().with(a.clone()), a.to_params()?)
+            }
+        };
+        assert_eq!(tokens, words, "{kind}");
+        conn.add_filter_full("d1", TcHandle::CLSACT_INGRESS, None, EthProto::ALL, FilterPriority::new(2), MatchallFilter::new().actions(list))
+            .await?;
+        // tc names a pinned program `<file>:[*fsobj]`, and nlink sends no
+        // name: the program, its verdict and the rest must agree.
+        let theirs = filter_text(&ns, "d1", 1).replace(&format!("{file}:[*fsobj] "), "");
+        assert_eq!(theirs, filter_text(&ns, "d1", 2), "{kind} {line}: tc's, then nlink's");
+        ns.exec("tc", &["filter", "del", "dev", "d1", "ingress"])?;
+    }
+    Ok(())
+}

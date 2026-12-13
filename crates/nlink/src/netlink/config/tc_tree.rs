@@ -711,8 +711,19 @@ enum ActionSummary {
     /// probability (`TCA_GACT_PROB`: type, value, verdict), #791.
     Gact { action: i32, prob: Option<(u16, u16, i32)> },
     /// Its rate, burst and mtu, its exceed and conform verdicts, peakrate
-    /// and average rate (#791).
-    Police { rate: u64, burst: u32, mtu: u32, action: i32, conform: u32, peakrate: u32, avrate: u32 },
+    /// and average rate (#791); its packet rate and burst, and the rate's
+    /// overhead, mpu and link layer (#1006).
+    Police {
+        rate: u64,
+        burst: u32,
+        mtu: u32,
+        action: i32,
+        conform: u32,
+        peakrate: u32,
+        avrate: u32,
+        pkt_rate: Option<(u64, u64)>,
+        framing: (u16, u16, u8),
+    },
     /// A gate's schedule as the kernel keeps it (#813): its verdict,
     /// priority, base time, cycle and extension, flags and clock, and each
     /// entry's state, interval, IPV and octet limit, with the kernel's
@@ -972,6 +983,7 @@ fn split_filter(kind: &str, options: &[u8]) -> (BTreeMap<u16, Vec<u8>>, Vec<Acti
                             .and_then(|b| b.get(..8))
                             .map(|b| u64::from_ne_bytes(b.try_into().unwrap()));
                         let u32_of = |id| find(id).and_then(|b| b.get(..4)).map(|b| u32::from_ne_bytes(b.try_into().unwrap()));
+                        let u64_of = |id| find(id).and_then(|b| b.get(..8)).map(|b| u64::from_ne_bytes(b.try_into().unwrap()));
                         ActionSummary::Police {
                             rate: rate64.unwrap_or(u64::from(p.rate.rate)),
                             burst: p.burst,
@@ -988,6 +1000,10 @@ fn split_filter(kind: &str, options: &[u8]) -> (BTreeMap<u16, Vec<u8>>, Vec<Acti
                             conform: u32_of(police::TCA_POLICE_RESULT).unwrap_or(0),
                             peakrate: p.peakrate.rate,
                             avrate: u32_of(police::TCA_POLICE_AVRATE).unwrap_or(0),
+                            // The kernel keeps the burst in ticks, as sent.
+                            pkt_rate: u64_of(police::TCA_POLICE_PKTRATE64)
+                                .map(|r| (r, u64_of(police::TCA_POLICE_PKTBURST64).unwrap_or(0))),
+                            framing: (p.rate.overhead, p.rate.mpu, p.rate.linklayer),
                         }
                     }),
                 _ => None,

@@ -54,3 +54,5 @@ wireguard_echo::every_wireguard_shape_converges	host root
 wireguard_echo::wg_quick_profile_converges	host root
 tc_filter_features::a_bpf_filter_runs_its_action_list	host root
 tc_filter_features::add_action_returns_the_index_of_the_action_it_made	host root
+tc_filter_features::bpf_and_simple_take_a_bare_verdict_as_tc_does	host root
+tc_filter_features::police_framing_reads_as_tcs_and_converges	host root
