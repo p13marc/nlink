@@ -138,14 +138,17 @@ impl<'b> ActionWords<'b> {
         let mut words = Vec::with_capacity(params.len());
         let mut i = 0;
         while i < params.len() {
-            // Only the exact shapes are joined: anything else is left for
-            // the kind to read, `simple sdata goto` included.
+            // Only the exact shapes are joined, and never in a value slot:
+            // `simple sdata jump 5` is the string `jump`, as tc reads it.
+            // Anything else is left for the kind to read, `simple sdata
+            // goto` included.
+            let value_slot = i > 0 && params[i - 1] == "sdata";
             match params[i..] {
-                ["goto", "chain", n, ..] if n.parse::<u32>().is_ok() => {
+                ["goto", "chain", n, ..] if !value_slot && n.parse::<u32>().is_ok() => {
                     words.push(format!("goto chain {n}").into());
                     i += 3;
                 }
-                ["jump", n, ..] if n.parse::<u32>().is_ok() => {
+                ["jump", n, ..] if !value_slot && n.parse::<u32>().is_ok() => {
                     words.push(format!("jump {n}").into());
                     i += 2;
                 }
@@ -1160,7 +1163,10 @@ impl PoliceAction {
     ///   dropped as [`new`](Self::new)'s default is (#800).
     pub fn parse_params(params: &[&str]) -> Result<Self> {
         let words = ActionWords::new("police", params)?;
-        Ok(Self::parse_own_params(&words.tokens())?.index(words.index))
+        let act = Self::parse_own_params(&words.tokens())?;
+        // m_police.c reads `index` anywhere in the line; a closing one has
+        // been taken off already, any other is read in the loop.
+        Ok(if words.index != 0 { act.index(words.index) } else { act })
     }
 
     /// [`parse_params`](Self::parse_params) without the `index` word.
@@ -1172,6 +1178,14 @@ impl PoliceAction {
         while i < params.len() {
             let key = params[i];
             match key {
+                "index" => {
+                    let s = action_need_value(params, i, "police", key)?;
+                    let index = s.parse::<u32>().map_err(|_| {
+                        Error::invalid_message(format!("police: invalid index `{s}` (expected unsigned integer)"))
+                    })?;
+                    act = act.index(index);
+                    i += 2;
+                }
                 "rate" => {
                     let s = action_need_value(params, i, "police", key)?;
                     let r = crate::util::Rate::parse(s).map_err(|_| {
@@ -1487,7 +1501,15 @@ impl ActionConfig for PoliceAction {
         // bucket takes to fill at the rate, as for the byte burst
         // (`tcf_police_init`: `PSCHED_TICKS2NS(ppsburst)`).
         if let Some((per_sec, burst)) = self.pkt_rate {
-            let ticks = psched::tc_calc_xmittime(per_sec, u32::try_from(burst).unwrap_or(u32::MAX));
+            // As `parse_params` refuses them: a zero rate or burst, or a
+            // burst the kernel's 32-bit tick count cannot hold.
+            if per_sec == 0 || burst == 0 {
+                return Err(Error::invalid_message("police: a packet rate and its burst must not be 0"));
+            }
+            let burst = u32::try_from(burst).map_err(|_| {
+                Error::invalid_message(format!("police: a packet burst of {burst} is over {}", u32::MAX))
+            })?;
+            let ticks = psched::tc_calc_xmittime(per_sec, burst);
             builder.append_attr_u64(police::TCA_POLICE_PKTRATE64, per_sec);
             builder.append_attr_u64(police::TCA_POLICE_PKTBURST64, u64::from(ticks));
         }
@@ -9266,6 +9288,35 @@ mod tests {
         let a = SimpleAction::parse_params(&["sdata", "matched-port-80"]).unwrap();
         let b = SimpleAction::new("matched-port-80");
         assert_eq!(write_options_bytes(&a), write_options_bytes(&b));
+    }
+
+    /// #1006 review: a CONTROL word in a value slot is a value. tc reads
+    /// `sdata jump 5` as the string `jump` and stops at `5`; joining the
+    /// two made the string `jump 5`.
+    #[test]
+    fn simple_sdata_is_never_joined_with_a_control_word() {
+        assert!(SimpleAction::parse_params(&["sdata", "jump", "5"]).is_err());
+        let goto = SimpleAction::parse_params(&["sdata", "goto"]).unwrap();
+        assert_eq!(write_options_bytes(&goto), write_options_bytes(&SimpleAction::new("goto")));
+    }
+
+    /// #1006 review: m_police reads `index` anywhere in its line.
+    #[test]
+    fn police_takes_index_anywhere() {
+        let middle = PoliceAction::parse_params(&["rate", "1mbit", "burst", "10k", "index", "5", "drop"]).unwrap();
+        let last = PoliceAction::parse_params(&["rate", "1mbit", "burst", "10k", "drop", "index", "5"]).unwrap();
+        assert_eq!(write_options_bytes(&middle), write_options_bytes(&last));
+    }
+
+    /// #1006 review: the builder refuses what `parse_params` refuses, a
+    /// zero packet rate or burst, and a burst over 32 bits.
+    #[test]
+    fn police_builder_refuses_a_zero_packet_rate() {
+        for (rate, burst) in [(0, 10), (10, 0), (10, u64::from(u32::MAX) + 1)] {
+            let mut b = MessageBuilder::new(0, 0);
+            let act = PoliceAction::new().packet_rate(rate, burst);
+            assert!(ActionConfig::write_options(&act, &mut b).is_err(), "{rate} {burst}");
+        }
     }
 
     #[test]

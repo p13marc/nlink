@@ -6460,8 +6460,8 @@ impl FlowFilter {
     /// **Net new CLI capability**: the legacy filter dispatcher's
     /// `_ => i += 1` arm silently swallowed `flow`.
     ///
-    /// Action attachment isn't parsed here; build the filter typed
-    /// and use `actions()` if you need that.
+    /// - `action <kind> …` — the actions to attach, as tc(8) writes them
+    ///   ([`ActionList::parse_params`](super::action::ActionList::parse_params)).
     pub fn parse_params(params: &[&str]) -> crate::Result<Self> {
         let (params, actions) = super::action::split_action_params(params)?;
         let mut filter = Self::parse_own_params(params)?;
