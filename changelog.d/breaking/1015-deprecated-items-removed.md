@@ -14,3 +14,12 @@
     `ConfigDiff::summary` (its text is the diff's `Display`), and
     `Stack::{diff, diff_with, diff_in, diff_in_with}` (use `Stack::plan`
     and `plan_in`).
+  - routes, TC and the rest: `Connection::get_timeout` (use
+    `operation_timeout`), `Connection::{get_route_v4, get_route_v6}` (use
+    `lookup_route`, which returns the not-found error where they returned
+    `None`), `Connection::{stream_classes, stream_filters}` (always empty;
+    use the `_by_index` forms), `MirredAction::{redirect_by_index,
+    mirror_by_index, ingress_redirect_by_index, ingress_mirror_by_index}`
+    (use `{redirect,mirror}_to_{egress,ingress}`), and `tc::AtmConfig` and
+    `tc::DsmarkConfig`, whose qdiscs Linux 6.8 removed; `nlink-tc` no
+    longer offers `atm` or `dsmark`.

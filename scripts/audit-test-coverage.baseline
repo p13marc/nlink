@@ -62,8 +62,6 @@ crates/nlink/src/netlink/connection.rs::get_qdisc_by_handle
 crates/nlink/src/netlink/connection.rs::get_qdisc_by_handle_index
 crates/nlink/src/netlink/connection.rs::get_qdiscs_full
 crates/nlink/src/netlink/connection.rs::get_root_qdisc_by_index
-crates/nlink/src/netlink/connection.rs::get_route_v4
-crates/nlink/src/netlink/connection.rs::get_route_v6
 crates/nlink/src/netlink/connection.rs::get_routes_for_table
 crates/nlink/src/netlink/connection.rs::get_rules
 crates/nlink/src/netlink/connection.rs::get_rules_for_family
@@ -93,8 +91,6 @@ crates/nlink/src/netlink/connection.rs::set_link_txqlen
 crates/nlink/src/netlink/connection.rs::set_link_txqlen_by_index
 crates/nlink/src/netlink/connection.rs::sibling_async
 crates/nlink/src/netlink/connection.rs::stream_addresses
-crates/nlink/src/netlink/connection.rs::stream_classes
-crates/nlink/src/netlink/connection.rs::stream_filters
 crates/nlink/src/netlink/connection.rs::stream_neighbors
 crates/nlink/src/netlink/connection.rs::stream_qdiscs
 crates/nlink/src/netlink/connection.rs::stream_routes
