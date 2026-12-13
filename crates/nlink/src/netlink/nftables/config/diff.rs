@@ -2077,9 +2077,8 @@ impl NftablesConfig {
                     list.push((declared.name().to_string(), declared.family(), o.clone()));
                 };
                 let family = declared.family();
-                match current.map(|c| {
-                    object_change(o.config(), c.state.config(), c.declared_states.as_deref(), family)
-                }) {
+                let recorded = current.and_then(|c| c.declared_states.as_deref());
+                match current.map(|c| object_change(o.config(), c.state.config(), recorded, family)) {
                     None => push(&mut diff.objects_to_add),
                     Some(ObjectChange::Nothing) => {}
                     Some(ObjectChange::Update) => push(&mut diff.objects_to_update),
@@ -3248,7 +3247,8 @@ mod tests {
         use super::super::super::object::{CtHelperObject, CtTimeoutObject, UdpTimeout};
         use super::super::super::types::LimitUnit;
         use ObjectChange::{Nothing, Recreate, Update};
-        let change = |declared: &ObjectConfig, current| object_change(declared, current, None, Family::Ip);
+        let change =
+            |declared: &ObjectConfig, current| object_change(declared, current, None, Family::Ip);
         let quota = |b| ObjectConfig::Quota(QuotaExpr::new(b));
         assert_eq!(change(&quota(10), Some(quota(10))), Nothing);
         assert_eq!(change(&quota(10), Some(quota(20))), Update);

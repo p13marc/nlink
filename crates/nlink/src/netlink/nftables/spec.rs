@@ -2218,7 +2218,6 @@ fn check_family(field: &Field, addr: IpAddr, width: u8) -> std::result::Result<(
     }
 }
 
-
 /// The word a `jhash`'s fields are loaded from: the first of `NFT_REG_2`,
 /// the register after `NFT_REG_1`, which the hash writes. nft loads them
 /// there, and lowering them where nft does is what lets a rule nft wrote
@@ -2231,7 +2230,7 @@ pub(crate) const JHASH_FIRST_WORD: usize = 4;
 /// padded to the 4-byte words [`concat_load`](Lowering::concat_load) puts
 /// them in. `jhash ip6 saddr` is 16, `jhash tcp dport` 2, `jhash ip6 saddr
 /// . tcp dport` 20.
-fn jhash_len(fields: &[PacketField]) -> u32 {
+pub(crate) fn jhash_len(fields: &[PacketField]) -> u32 {
     match fields {
         [one] => one.len(),
         _ => fields.iter().map(|f| f.len().next_multiple_of(4)).sum(),

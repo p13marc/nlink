@@ -198,17 +198,26 @@ pub(crate) fn encode_object_userdata(
 
 /// The TLV recording a ct timeout's declared states (#921). A state id is
 /// a `CTA_TIMEOUT_*` attribute number, which is far below 256; one that is
-/// not is left out, as the kernel would leave it out of the object.
+/// not is left out, as the kernel would leave it out of the object. A
+/// protocol has a dozen states at most, so the list fits a TLV's length
+/// byte; past 255 it is cut, rather than wrap the length and spoil every
+/// TLV after it.
 pub(crate) fn encode_ct_timeout_states(states: impl IntoIterator<Item = u16>) -> Vec<u8> {
-    let ids: Vec<u8> = states.into_iter().filter_map(|s| u8::try_from(s).ok()).collect();
-    let mut out = vec![NLINK_UDATA_CT_TIMEOUT_STATES, ids.len() as u8];
+    let ids: Vec<u8> = states
+        .into_iter()
+        .filter_map(|s| u8::try_from(s).ok())
+        .take(usize::from(u8::MAX))
+        .collect();
+    let len = u8::try_from(ids.len()).expect("at most 255 ids");
+    let mut out = vec![NLINK_UDATA_CT_TIMEOUT_STATES, len];
     out.extend(ids);
     out
 }
 
 /// The states a ct timeout was created with, if nlink recorded them.
 pub(crate) fn ct_timeout_states(userdata: &[u8]) -> Option<Vec<u16>> {
-    tlv_of(userdata, NLINK_UDATA_CT_TIMEOUT_STATES).map(|ids| ids.iter().map(|&id| u16::from(id)).collect())
+    let ids = tlv_of(userdata, NLINK_UDATA_CT_TIMEOUT_STATES)?;
+    Some(ids.iter().map(|&id| u16::from(id)).collect())
 }
 
 /// The payload of the TLV of type `kind` in `userdata`.

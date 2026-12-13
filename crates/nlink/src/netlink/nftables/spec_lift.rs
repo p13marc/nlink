@@ -18,7 +18,9 @@ use super::expr::{
     Expr, HashKind, LookupExpr, NatFlags, ObjrefExpr, RuleExpr, SocketKey, exprs_for_family,
     guard_at, guard_implied,
 };
-use super::spec::{Field, Item, JHASH_FIRST_WORD, Match, MatchOp, Reject, RuleSpec, Stmt, Value};
+use super::spec::{
+    Field, Item, JHASH_FIRST_WORD, Match, MatchOp, Reject, RuleSpec, Stmt, Value, jhash_len,
+};
 use super::types::{
     ByteorderOp, CmpOp, CtDirection, CtKey, CtState, CtStatus, ExthdrOp, Family, FibFlags,
     FibResult, Generated, HeaderWrite, IcmpxCode, MetaKey, NatKind, NatRegs, NatStatement, NatType,
@@ -811,11 +813,16 @@ fn concat_items(fields: Vec<PacketField>, rest: &[Expr], first: usize) -> Vec<It
             dreg,
             kind: HashKind::Jenkins,
             sreg: Some(sreg),
+            len,
             modulus,
             seed,
             offset,
             ..
-        }) if *dreg == r0 && *sreg == start && first == JHASH_FIRST_WORD => {
+        }) if *dreg == r0
+            && *sreg == start
+            && first == JHASH_FIRST_WORD
+            && *len == jhash_len(&fields) =>
+        {
             out.push(Item::Stmt(Stmt::Generate(Generated::Jhash {
                 fields,
                 modulus: *modulus,
