@@ -565,6 +565,15 @@ impl DevlinkRateType {
             Self::Node => super::DEVLINK_RATE_TYPE_NODE,
         }
     }
+
+    /// The type a kernel value names, if it is one nlink knows.
+    pub(crate) fn from_u16(value: u16) -> Option<Self> {
+        match value {
+            super::DEVLINK_RATE_TYPE_LEAF => Some(Self::Leaf),
+            super::DEVLINK_RATE_TYPE_NODE => Some(Self::Node),
+            _ => None,
+        }
+    }
 }
 
 /// Port-function state — controls whether the function's
@@ -591,37 +600,49 @@ impl DevlinkPortFunctionState {
     }
 }
 
-/// A devlink rate object — terminal-leaf or scheduler-node.
+/// A devlink rate object: a port's leaf or a scheduler node.
 ///
-/// Cloud + SmartNIC users use these to rate-limit SR-IOV VFs at
-/// the kernel/firmware boundary (vs in the guest's TC stack).
+/// Cloud and SmartNIC users rate-limit SR-IOV VFs with these, at the
+/// kernel/firmware boundary rather than in the guest's TC stack.
 ///
-/// Construct via [`Self::new`] + fluent setters; install via
-/// [`super::super::super::Connection::<Devlink>::add_rate`]
-/// (`Connection<Devlink>::add_rate(&rate)`).
-#[derive(Debug, Clone)]
+/// A **leaf** is a VF or SF port's own rate. The driver creates it with
+/// the port, and the kernel finds it by the port's index: build it with
+/// [`Self::leaf`] and set it with
+/// [`set_rate`](crate::netlink::Connection::<Devlink>::set_rate). A
+/// **node** groups leaves and other nodes. It is created with
+/// [`add_rate`](crate::netlink::Connection::<Devlink>::add_rate) and found
+/// by its name: build it with [`Self::new`].
+/// [`get_rates`](crate::netlink::Connection::<Devlink>::get_rates) reads
+/// both back.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevlinkRate {
     /// Bus identifier (e.g., `"pci"`).
     pub bus_name: String,
     /// Device identifier (e.g., `"0000:01:00.0"`).
     pub device_name: String,
-    /// Rate-object node name (caller-chosen).
+    /// A node's name. Empty for a leaf.
     pub node_name: String,
-    /// Parent scheduler node, if this rate is grouped under one.
+    /// A leaf's port index: the port whose rate it is (#1061). `None` for
+    /// a node.
+    pub port_index: Option<u32>,
+    /// The parent scheduler node, if this rate is grouped under one.
     pub parent_node: Option<String>,
-    /// Guaranteed bandwidth share in **bytes/second** (kernel
-    /// units — pair with [`crate::Rate`]'s `bytes_per_sec()`).
+    /// Guaranteed bandwidth share in **bytes/second** (kernel units, as
+    /// [`crate::Rate::as_bytes_per_sec`] gives them). A rate read back
+    /// carries 0 where none is set.
     pub tx_share: Option<u64>,
-    /// Maximum bandwidth cap in bytes/second.
+    /// Maximum bandwidth in bytes/second; 0 read back where none is set.
     pub tx_max: Option<u64>,
-    /// Rate-object type (leaf vs node).
+    /// Leaf or node: [`Self::leaf`] and [`Self::new`] set it, and a rate
+    /// read back says what the kernel reported.
     pub rate_type: DevlinkRateType,
 }
 
 impl DevlinkRate {
-    /// New rate-object builder. Defaults to `Leaf` type; call
-    /// `.rate_type(DevlinkRateType::Node)` to build a scheduler
-    /// node instead.
+    /// A scheduler node named `node_name`.
+    ///
+    /// Before #1061 this built a leaf, which no request could address: a
+    /// leaf is found by its port, so use [`Self::leaf`] for one.
     pub fn new(
         bus_name: impl Into<String>,
         device_name: impl Into<String>,
@@ -631,17 +652,32 @@ impl DevlinkRate {
             bus_name: bus_name.into(),
             device_name: device_name.into(),
             node_name: node_name.into(),
+            port_index: None,
+            parent_node: None,
+            tx_share: None,
+            tx_max: None,
+            rate_type: DevlinkRateType::Node,
+        }
+    }
+
+    /// The leaf of port `port_index`, a VF or SF port (#1061). It exists
+    /// as long as the port does; set it with
+    /// [`set_rate`](crate::netlink::Connection::<Devlink>::set_rate).
+    pub fn leaf(
+        bus_name: impl Into<String>,
+        device_name: impl Into<String>,
+        port_index: u32,
+    ) -> Self {
+        Self {
+            bus_name: bus_name.into(),
+            device_name: device_name.into(),
+            node_name: String::new(),
+            port_index: Some(port_index),
             parent_node: None,
             tx_share: None,
             tx_max: None,
             rate_type: DevlinkRateType::Leaf,
         }
-    }
-
-    /// Set the rate-object type. Default is `Leaf`.
-    pub fn rate_type(mut self, t: DevlinkRateType) -> Self {
-        self.rate_type = t;
-        self
     }
 
     /// Guaranteed-share rate in bytes/sec. Accepts an
@@ -657,7 +693,9 @@ impl DevlinkRate {
         self
     }
 
-    /// Group this rate object under a parent scheduler node.
+    /// Group this rate object under the node `name`. An empty name takes
+    /// it out of its parent, as `devlink port function rate set … noparent`
+    /// does.
     pub fn parent_node(mut self, name: impl Into<String>) -> Self {
         self.parent_node = Some(name.into());
         self
@@ -851,22 +889,28 @@ mod rate_tests {
         assert_eq!(DevlinkPortFunctionState::Active.as_u8(), 1);
     }
 
+    /// A node is named, a leaf is its port's (#1061): before, `new` built a
+    /// leaf named by a string, which no request could address.
     #[test]
     fn devlink_rate_builder_composition() {
         use crate::Rate;
-        let r = DevlinkRate::new("pci", "0000:01:00.0", "vf0_rate")
-            .rate_type(DevlinkRateType::Leaf)
+        let node = DevlinkRate::new("pci", "0000:01:00.0", "group_a")
             .tx_share(Rate::mbit(100))
             .tx_max(Rate::gbit(1))
-            .parent_node("group_a");
-        assert_eq!(r.bus_name, "pci");
-        assert_eq!(r.device_name, "0000:01:00.0");
-        assert_eq!(r.node_name, "vf0_rate");
-        assert_eq!(r.rate_type, DevlinkRateType::Leaf);
+            .parent_node("root");
+        assert_eq!(node.bus_name, "pci");
+        assert_eq!(node.device_name, "0000:01:00.0");
+        assert_eq!((node.node_name.as_str(), node.port_index), ("group_a", None));
+        assert_eq!(node.rate_type, DevlinkRateType::Node);
         // Rate::mbit(100) = 100 Mbit/s = 12_500_000 bytes/s.
-        assert_eq!(r.tx_share, Some(12_500_000));
+        assert_eq!(node.tx_share, Some(12_500_000));
         // Rate::gbit(1) = 1 Gbit/s = 125_000_000 bytes/s.
-        assert_eq!(r.tx_max, Some(125_000_000));
-        assert_eq!(r.parent_node.as_deref(), Some("group_a"));
+        assert_eq!(node.tx_max, Some(125_000_000));
+        assert_eq!(node.parent_node.as_deref(), Some("root"));
+
+        let leaf = DevlinkRate::leaf("pci", "0000:01:00.0", 128).parent_node("group_a");
+        assert_eq!((leaf.node_name.as_str(), leaf.port_index), ("", Some(128)));
+        assert_eq!(leaf.rate_type, DevlinkRateType::Leaf);
+        assert_eq!(leaf.parent_node.as_deref(), Some("group_a"));
     }
 }

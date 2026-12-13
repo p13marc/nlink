@@ -9,7 +9,11 @@
 
 use std::time::Duration;
 
-use nlink::netlink::genl::devlink::{ConfigMode, DevlinkEvent, HealthState, ParamData};
+use nlink::Rate;
+use nlink::netlink::genl::devlink::{
+    ConfigMode, DevlinkEvent, DevlinkPortFunctionState, DevlinkRate, DevlinkRateType, HealthState,
+    ParamData,
+};
 use nlink::netlink::genl::hwsim::NewRadio;
 use nlink::netlink::genl::nl80211::PowerSaveState;
 use nlink::netlink::{Connection, Devlink, Hwsim, Nl80211};
@@ -204,6 +208,18 @@ impl SimDevice {
         format!("netdevsim{}", self.id)
     }
 
+    /// The same, with `vfs` VFs and its eswitch in switchdev mode: each VF
+    /// is a port, with a rate leaf.
+    fn with_vfs(ns: &TestNamespace, k: u32, vfs: u32) -> nlink::Result<Self> {
+        let sim = Self::new(ns, k)?;
+        let numvfs = format!("/sys/bus/netdevsim/devices/{}/sriov_numvfs", sim.name());
+        std::fs::write(&numvfs, vfs.to_string())
+            .map_err(|e| nlink::Error::from(e).with_context(format!("write {numvfs}")))?;
+        let handle = format!("netdevsim/{}", sim.name());
+        ns.exec("devlink", &["dev", "eswitch", "set", &handle, "mode", "switchdev"])?;
+        Ok(sim)
+    }
+
     /// netdevsim's debugfs file `file` for this device.
     fn debugfs(&self, file: &str) -> String {
         format!("/sys/kernel/debug/netdevsim/{}/{file}", self.name())
@@ -341,5 +357,128 @@ async fn devlink_reports_a_device_that_comes_and_goes() -> nlink::Result<()> {
         matches!(e, DevlinkEvent::DelDevice { bus, device } if bus == "netdevsim" && *device == dev)
     })
     .await?;
+    Ok(())
+}
+
+/// The rates of `dev` as nlink reads them, checked against
+/// `devlink -j port function rate show`: the same objects, each with the
+/// same type, tx_share, tx_max and parent. devlink leaves out a zero.
+async fn rates_as_devlink_reads_them(
+    dl: &Connection<Devlink>,
+    ns: &TestNamespace,
+    dev: &str,
+) -> nlink::Result<Vec<DevlinkRate>> {
+    let ours: Vec<DevlinkRate> = dl
+        .get_rates()
+        .await?
+        .into_iter()
+        .filter(|r| r.bus_name == "netdevsim" && r.device_name == dev)
+        .collect();
+    let json = devlink_json(ns, &["port", "function", "rate", "show"])?;
+    let prefix = format!("netdevsim/{dev}/");
+    let empty = serde_json::Map::new();
+    let theirs: Vec<(&String, &serde_json::Value)> = json["rate"]
+        .as_object()
+        .unwrap_or(&empty)
+        .iter()
+        .filter(|(handle, _)| handle.starts_with(&prefix))
+        .collect();
+    assert_eq!(ours.len(), theirs.len(), "nlink {ours:?}, devlink {json}");
+    for (handle, them) in theirs {
+        let name = &handle[prefix.len()..];
+        let us = ours
+            .iter()
+            .find(|r| match r.port_index {
+                Some(port) => port.to_string() == name,
+                None => r.node_name == name,
+            })
+            .unwrap_or_else(|| panic!("devlink has {handle}; nlink has {ours:?}"));
+        let kind = match us.rate_type {
+            DevlinkRateType::Leaf => "leaf",
+            DevlinkRateType::Node => "node",
+            other => panic!("{handle}: {other:?}"),
+        };
+        assert_eq!(them["type"], kind, "{handle}");
+        assert_eq!(them["tx_share"].as_u64().unwrap_or(0), us.tx_share.unwrap_or(0), "{handle}");
+        assert_eq!(them["tx_max"].as_u64().unwrap_or(0), us.tx_max.unwrap_or(0), "{handle}");
+        assert_eq!(them["parent"].as_str(), us.parent_node.as_deref(), "{handle}");
+    }
+    Ok(ours)
+}
+
+#[tokio::test]
+async fn devlink_sets_rate_nodes_and_leaves_as_devlink_reads_them() -> nlink::Result<()> {
+    nlink::require_root!();
+    nlink::require_module!("netdevsim");
+
+    let ns = TestNamespace::new("sim-rate")?;
+    let sim = SimDevice::with_vfs(&ns, 3, 2)?;
+    let dev = sim.name();
+    let dl: Connection<Devlink> = Connection::new_in_async(ns.name()).await?;
+
+    // Each VF's port has its leaf, set to nothing.
+    let rates = rates_as_devlink_reads_them(&dl, &ns, &dev).await?;
+    let leaves: Vec<u32> = rates.iter().filter_map(|r| r.port_index).collect();
+    assert_eq!(leaves.len(), 2, "{rates:?}");
+    let vf = leaves[0];
+    let find = |rates: &[DevlinkRate], node: Option<&str>, port: Option<u32>| {
+        let rate = rates.iter().find(|r| match node {
+            Some(name) => r.node_name == name && r.port_index.is_none(),
+            None => r.port_index == port,
+        });
+        rate.cloned().unwrap_or_else(|| panic!("no {node:?}/{port:?} in {rates:?}"))
+    };
+
+    // A node, added, then changed A -> B.
+    let grp = DevlinkRate::new("netdevsim", &dev, "grp");
+    dl.add_rate(&grp.clone().tx_share(Rate::mbit(1)).tx_max(Rate::mbit(10))).await?;
+    let node = find(&rates_as_devlink_reads_them(&dl, &ns, &dev).await?, Some("grp"), None);
+    assert_eq!(node.rate_type, DevlinkRateType::Node);
+    assert_eq!((node.tx_share, node.tx_max), (Some(125_000), Some(1_250_000)));
+    dl.set_rate(&grp.clone().tx_max(Rate::mbit(20))).await?;
+    let node = find(&rates_as_devlink_reads_them(&dl, &ns, &dev).await?, Some("grp"), None);
+    assert_eq!(node.tx_max, Some(2_500_000));
+
+    // A VF's leaf, found by its port (#1061), put under the node.
+    let leaf = DevlinkRate::leaf("netdevsim", &dev, vf);
+    dl.set_rate(&leaf.clone().tx_max(Rate::mbit(5)).parent_node("grp")).await?;
+    let read = find(&rates_as_devlink_reads_them(&dl, &ns, &dev).await?, None, Some(vf));
+    assert_eq!((read.tx_max, read.parent_node.as_deref()), (Some(625_000), Some("grp")));
+
+    // Out of the node again; then the node goes, and only the leaves stay.
+    dl.set_rate(&leaf.clone().parent_node("")).await?;
+    let read = find(&rates_as_devlink_reads_them(&dl, &ns, &dev).await?, None, Some(vf));
+    assert_eq!(read.parent_node, None);
+    dl.del_rate("netdevsim", &dev, "grp").await?;
+    let rates = rates_as_devlink_reads_them(&dl, &ns, &dev).await?;
+    assert!(rates.iter().all(|r| r.port_index.is_some()), "{rates:?}");
+
+    // A leaf is the driver's: it is not added.
+    assert!(dl.add_rate(&leaf).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn devlink_port_function_state_reaches_the_driver() -> nlink::Result<()> {
+    nlink::require_root!();
+    nlink::require_module!("netdevsim");
+
+    let ns = TestNamespace::new("sim-fnstate")?;
+    let sim = SimDevice::with_vfs(&ns, 4, 1)?;
+    let dev = sim.name();
+    let dl: Connection<Devlink> = Connection::new_in_async(ns.name()).await?;
+    let vf = dl.get_rates().await?.iter().find(|r| r.device_name == dev).and_then(|r| r.port_index);
+    let vf = vf.expect("the VF's port");
+
+    // netdevsim has no function state. The kernel says so only once it
+    // has read the state out of the port-function nest, so its words are
+    // the proof that the request is the one it reads: the attribute was
+    // once sent as 174, which it never got that far with.
+    let err = dl
+        .set_port_function_state("netdevsim", &dev, vf, DevlinkPortFunctionState::Active)
+        .await
+        .expect_err("netdevsim has no port function state");
+    assert!(err.is_not_supported(), "{err}");
+    assert!(err.to_string().contains("Function does not support state setting"), "{err}");
     Ok(())
 }

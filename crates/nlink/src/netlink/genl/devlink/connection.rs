@@ -351,22 +351,47 @@ impl Connection<Devlink> {
     // devlink_cmd_builder helper for the bus/device prefix.
     // =========================================================================
 
-    /// Create a new devlink rate object. Sets `rate_type`,
-    /// `node_name`, and any of `tx_share` / `tx_max` /
-    /// `parent_node` that the builder populated.
+    /// Create a scheduler node (`devlink port function rate add`), with
+    /// any of `tx_share`, `tx_max` and `parent_node` the builder set.
+    ///
+    /// Only a node can be added: a leaf belongs to its port, and the
+    /// driver creates it with the port. A [`DevlinkRate::leaf`] is
+    /// refused here; set it with [`set_rate`](Self::set_rate).
     ///
     /// On NICs without rate support (most non-SmartNIC hardware),
     /// the kernel returns `EOPNOTSUPP` — callers dispatch via
     /// `Error::is_not_supported()`.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "add_rate"))]
     pub async fn add_rate(&self, rate: &super::types::DevlinkRate) -> Result<()> {
+        if let Some(port) = rate.port_index {
+            return Err(Error::invalid_message(format!(
+                "devlink rate: the leaf of port {port} is created with the port; set it with \
+                 set_rate (add_rate creates nodes)"
+            )));
+        }
         self.send_rate(DEVLINK_CMD_RATE_NEW, rate).await
     }
 
-    /// Update an existing devlink rate object's fields.
+    /// Set a rate object's `tx_share`, `tx_max` or parent
+    /// (`devlink port function rate set`): a port's leaf, found by its
+    /// index, or a node, found by its name (#1061).
     #[tracing::instrument(level = "debug", skip_all, fields(method = "set_rate"))]
     pub async fn set_rate(&self, rate: &super::types::DevlinkRate) -> Result<()> {
         self.send_rate(DEVLINK_CMD_RATE_SET, rate).await
+    }
+
+    /// Every rate object in the connection's namespace
+    /// (`devlink port function rate show`, #1061): each port's leaf and
+    /// each node, with what the kernel reports for it. The kernel reports
+    /// `tx_share` and `tx_max` always, 0 where none is set.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_rates"))]
+    pub async fn get_rates(&self) -> Result<Vec<super::types::DevlinkRate>> {
+        let responses = self.devlink_dump(DEVLINK_CMD_RATE_GET).await?;
+        Ok(responses
+            .iter()
+            .filter(|payload| payload.len() >= GENL_HDRLEN)
+            .filter_map(|payload| parse_rate_object(&payload[GENL_HDRLEN..]))
+            .collect())
     }
 
     /// Delete a devlink rate object (`Leaf` or `Node`) by
@@ -420,8 +445,15 @@ impl Connection<Devlink> {
         rate: &super::types::DevlinkRate,
     ) -> Result<()> {
         let mut builder = self.devlink_cmd_builder(cmd, &rate.bus_name, &rate.device_name);
-        builder.append_attr_str(DEVLINK_ATTR_RATE_NODE_NAME, &rate.node_name);
-        builder.append_attr_u16(DEVLINK_ATTR_RATE_TYPE, rate.rate_type.as_u16());
+        // The kernel looks for a leaf by its port index and, without one,
+        // for a node by its name (`devlink_rate_get_from_info`), so a leaf
+        // named by a string found nothing (#1061). The type is not part of
+        // a request: the old commands are parsed liberally, which is all
+        // that let it through.
+        match rate.port_index {
+            Some(port) => builder.append_attr_u32(DEVLINK_ATTR_PORT_INDEX, port),
+            None => builder.append_attr_str(DEVLINK_ATTR_RATE_NODE_NAME, &rate.node_name),
+        }
         if let Some(share) = rate.tx_share {
             builder.append_attr_u64(DEVLINK_ATTR_RATE_TX_SHARE, share);
         }
@@ -877,6 +909,31 @@ fn attr_u64(payload: &[u8]) -> Option<u64> {
     payload.get(0..8).map(|b| {
         u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     })
+}
+
+/// A rate object from a `DEVLINK_CMD_RATE_GET` reply (#1061): a leaf
+/// names its port, a node its name. One without a type nlink knows is
+/// left out.
+fn parse_rate_object(data: &[u8]) -> Option<DevlinkRate> {
+    let mut rate = DevlinkRate::new(String::new(), String::new(), String::new());
+    let mut rate_type = None;
+    for (attr_type, payload) in AttrIter::new(data) {
+        match attr_type {
+            DEVLINK_ATTR_BUS_NAME => rate.bus_name = attr_str(payload).unwrap_or_default(),
+            DEVLINK_ATTR_DEV_NAME => rate.device_name = attr_str(payload).unwrap_or_default(),
+            DEVLINK_ATTR_PORT_INDEX => rate.port_index = attr_u32(payload),
+            DEVLINK_ATTR_RATE_TYPE => {
+                rate_type = attr_u16(payload).and_then(DevlinkRateType::from_u16);
+            }
+            DEVLINK_ATTR_RATE_TX_SHARE => rate.tx_share = attr_u64(payload),
+            DEVLINK_ATTR_RATE_TX_MAX => rate.tx_max = attr_u64(payload),
+            DEVLINK_ATTR_RATE_NODE_NAME => rate.node_name = attr_str(payload).unwrap_or_default(),
+            DEVLINK_ATTR_RATE_PARENT_NODE_NAME => rate.parent_node = attr_str(payload),
+            _ => {}
+        }
+    }
+    rate.rate_type = rate_type?;
+    Some(rate)
 }
 
 fn parse_shared_buffer(data: &[u8]) -> Option<SharedBuffer> {
@@ -1591,6 +1648,44 @@ mod read_parse_tests {
         b.as_bytes()[16..].to_vec()
     }
 
+    /// #1061: a rate dump names a leaf by its port and a node by its
+    /// name, with what the kernel reports for each; a type nlink does not
+    /// know is left out.
+    #[test]
+    fn a_rate_reads_a_leaf_by_its_port_and_a_node_by_its_name() {
+        let leaf = attrs(|b| {
+            b.append_attr_str(DEVLINK_ATTR_BUS_NAME, "netdevsim");
+            b.append_attr_str(DEVLINK_ATTR_DEV_NAME, "netdevsim1");
+            b.append_attr_u16(DEVLINK_ATTR_RATE_TYPE, DEVLINK_RATE_TYPE_LEAF);
+            b.append_attr_u32(DEVLINK_ATTR_PORT_INDEX, 128);
+            b.append_attr_u64(DEVLINK_ATTR_RATE_TX_SHARE, 0);
+            b.append_attr_u64(DEVLINK_ATTR_RATE_TX_MAX, 625_000);
+            b.append_attr_str(DEVLINK_ATTR_RATE_PARENT_NODE_NAME, "grp");
+        });
+        let read = parse_rate_object(&leaf).expect("a leaf");
+        let mut want = DevlinkRate::leaf("netdevsim", "netdevsim1", 128).parent_node("grp");
+        want.tx_share = Some(0);
+        want.tx_max = Some(625_000);
+        assert_eq!(read, want);
+
+        let node = attrs(|b| {
+            b.append_attr_str(DEVLINK_ATTR_BUS_NAME, "netdevsim");
+            b.append_attr_str(DEVLINK_ATTR_DEV_NAME, "netdevsim1");
+            b.append_attr_u16(DEVLINK_ATTR_RATE_TYPE, DEVLINK_RATE_TYPE_NODE);
+            b.append_attr_str(DEVLINK_ATTR_RATE_NODE_NAME, "grp");
+            b.append_attr_u64(DEVLINK_ATTR_RATE_TX_SHARE, 125_000);
+            b.append_attr_u64(DEVLINK_ATTR_RATE_TX_MAX, 1_250_000);
+        });
+        let read = parse_rate_object(&node).expect("a node");
+        let mut want = DevlinkRate::new("netdevsim", "netdevsim1", "grp");
+        want.tx_share = Some(125_000);
+        want.tx_max = Some(1_250_000);
+        assert_eq!(read, want);
+
+        let unknown = attrs(|b| b.append_attr_u16(DEVLINK_ATTR_RATE_TYPE, 7));
+        assert_eq!(parse_rate_object(&unknown), None);
+    }
+
     /// #1045: a bool parameter's value is a flag. True is the data
     /// attribute with no payload, false is no data attribute; each read
     /// as the bool, in its configuration mode. True read as `U32(0)` and
@@ -1851,6 +1946,44 @@ mod request_shape_tests {
         off.set_param("netdevsim", "netdevsim1", "test1", ConfigMode::Runtime, ParamData::Bool(false))
             .await
             .expect("false is the flag left out");
+    }
+
+    /// #1061: `RATE_SET` (75) finds a leaf by its port (`PORT_INDEX` 3)
+    /// and a node by its name (168); `RATE_NEW` (76) creates a node. No
+    /// request carries the type (165). Then tx_share (166), tx_max (167)
+    /// and the parent (169).
+    #[tokio::test]
+    async fn rate_requests_name_a_leaf_by_its_port_and_a_node_by_its_name() {
+        let conn = expecting(request(
+            75,
+            &[
+                nla(3, &128u32.to_ne_bytes()),
+                nla(167, &625_000u64.to_ne_bytes()),
+                nla(169, b"grp\0"),
+            ],
+        ));
+        let leaf = DevlinkRate::leaf("netdevsim", "netdevsim1", 128)
+            .tx_max(crate::Rate::mbit(5))
+            .parent_node("grp");
+        conn.set_rate(&leaf).await.expect("the leaf is found by its port");
+
+        let conn = expecting(request(
+            76,
+            &[
+                nla(168, b"grp\0"),
+                nla(166, &125_000u64.to_ne_bytes()),
+                nla(167, &1_250_000u64.to_ne_bytes()),
+            ],
+        ));
+        let node = DevlinkRate::new("netdevsim", "netdevsim1", "grp")
+            .tx_share(crate::Rate::mbit(1))
+            .tx_max(crate::Rate::mbit(10));
+        conn.add_rate(&node).await.expect("the node is created by its name");
+
+        // Nothing is sent for a leaf: it is the driver's to create.
+        let conn = expecting(request(76, &[]));
+        let err = conn.add_rate(&leaf).await.expect_err("a leaf cannot be added");
+        assert!(err.to_string().contains("set_rate"), "{err}");
     }
 
     /// `HEALTH_REPORTER_RECOVER` (54) and `_SET` (53): the reporter's name
