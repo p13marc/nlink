@@ -71,8 +71,6 @@ mod types;
 // `ApplyResult` is `Serialize` under the `serde` feature, so `ApplyError`
 // was in the JSON ABI while being unnameable in Rust.
 pub use apply::{ApplyError, ApplyOptions, ApplyResult, ExecOptions};
-#[allow(deprecated)]
-pub use diff::DiffOptions;
 pub use diff::{
     ConfigDiff, LinkChanges, NexthopConflict, PlanOptions, RouteConflict, Snapshot, VethPeerChange,
 };
@@ -106,7 +104,7 @@ impl NetworkConfig {
     /// # let config = nlink::netlink::config::NetworkConfig::new();
     /// let diff = config.diff(&conn).await?;
     /// if !diff.is_empty() {
-    ///     println!("Changes needed:\n{}", diff.summary());
+    ///     println!("Changes needed:\n{diff}");
     /// }
     /// # Ok(())
     /// # }
@@ -134,7 +132,7 @@ impl NetworkConfig {
     /// # let conn = nlink::Connection::<nlink::Route>::new()?;
     /// # let config = nlink::netlink::config::NetworkConfig::new();
     /// let diff = config.diff_with_options(&conn, PlanOptions::default().purge(true)).await?;
-    /// // `diff.summary()` now shows `-` lines for resources that
+    /// // Printing `diff` now shows `-` lines for resources that
     /// // would be removed; inspect before calling `diff.apply(&conn)`.
     /// # Ok(())
     /// # }

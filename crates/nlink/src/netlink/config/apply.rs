@@ -178,12 +178,6 @@ impl ApplyOptions {
         self.exec.verify = on;
         self
     }
-
-    /// The plan half, [`Self::plan`].
-    #[deprecated(since = "0.32.0", note = "read `ApplyOptions::plan` (#519)")]
-    pub fn diff_options(&self) -> PlanOptions {
-        self.plan.clone()
-    }
 }
 
 /// Result of applying configuration.

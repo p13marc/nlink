@@ -27,5 +27,3 @@ pub mod stack;
 pub mod watch;
 
 pub use stack::{Stack, StackPlan, StackReport};
-#[allow(deprecated)]
-pub use stack::{StackApplyReport, StackDiff};

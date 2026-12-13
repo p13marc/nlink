@@ -5692,14 +5692,6 @@ impl QdiscSpec {
     }
 }
 
-/// The declarative qdisc type: [`QdiscSpec`], which the imperative path
-/// takes too, since 0.32 (#515).
-#[deprecated(
-    since = "0.32.0",
-    note = "renamed `QdiscSpec`, which holds the imperative configs (#515)"
-)]
-pub type DeclaredQdiscType = QdiscSpec;
-
 /// Builder for qdisc configuration.
 ///
 /// Its setters write into the [`QdiscSpec`] the qdisc is declared as —
@@ -6901,9 +6893,9 @@ mod serde_roundtrip_tests {
 
     /// A config that round-trips must serialize, deserialize, and
     /// re-serialize to a byte-identical document. (The `Declared*`
-    /// types don't all implement `PartialEq` — `DeclaredQdiscType`
-    /// carries `f64` — so re-serialization equality is the round-trip
-    /// oracle.)
+    /// types did not all implement `PartialEq` when this was written —
+    /// `DeclaredQdiscType`, now `QdiscSpec`, carried `f64` — so
+    /// re-serialization equality is the round-trip oracle.)
     fn assert_roundtrips(cfg: &NetworkConfig) {
         let json = cfg.to_json_string().expect("serialize");
         let back = NetworkConfig::from_json_str(&json).expect("deserialize");

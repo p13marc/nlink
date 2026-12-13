@@ -13,9 +13,6 @@ crates/nlink/src/facade/diff.rs::network_in_with
 crates/nlink/src/facade/diff.rs::nftables_in
 crates/nlink/src/facade/diff.rs::wireguard_in
 crates/nlink/src/facade/stack.rs::apply_with
-crates/nlink/src/facade/stack.rs::diff_in
-crates/nlink/src/facade/stack.rs::diff_in_with
-crates/nlink/src/facade/stack.rs::diff_with
 crates/nlink/src/facade/watch.rs::nftables_changes
 crates/nlink/src/facade/watch.rs::nftables_changes_in
 crates/nlink/src/facade/watch.rs::route_changes

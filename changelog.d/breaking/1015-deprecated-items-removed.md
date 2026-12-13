@@ -9,3 +9,8 @@
     `Stack::{apply_in_namespace, diff_in_namespace}`, and the
     `namespace_events` module. Use `Connection::new_in{,_async}` and the
     `*_in` forms, which take any `NetnsTarget`.
+  - the declarative leftovers: the `DeclaredQdiscType`, `DiffOptions`,
+    `StackDiff` and `StackApplyReport` aliases, `ApplyOptions::diff_options`,
+    `ConfigDiff::summary` (its text is the diff's `Display`), and
+    `Stack::{diff, diff_with, diff_in, diff_in_with}` (use `Stack::plan`
+    and `plan_in`).
