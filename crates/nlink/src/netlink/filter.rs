@@ -6557,6 +6557,31 @@ fn filter_info(config: &impl FilterConfig) -> (EthProto, FilterPriority) {
     )
 }
 
+/// Refuse a request that would name more than one filter (#1005): handle
+/// 0 is every filter at the priority, and priority 0 a flush of the chain.
+fn names_one_filter(method: &str, priority: FilterPriority, handle: TcHandle) -> Result<()> {
+    if handle.as_raw() == 0 {
+        return Err(Error::invalid_message(format!(
+            "{method}: handle 0 names every filter at the priority; `del_filter` deletes them all"
+        )));
+    }
+    if priority.as_u16() == 0 {
+        return Err(Error::invalid_message(format!(
+            "{method}: priority 0 is the kernel's flush of the chain; `flush_filter_chain` is that"
+        )));
+    }
+    Ok(())
+}
+
+/// The `tcmsg` of a request for one filter.
+fn one_filter(ifindex: u32, parent: TcHandle, protocol: EthProto, priority: FilterPriority, handle: TcHandle) -> TcMsg {
+    TcMsg::new()
+        .with_ifindex(ifindex as i32)
+        .with_parent(parent.as_raw())
+        .with_handle(handle.as_raw())
+        .with_filter_info(protocol.as_u16(), priority.as_u16())
+}
+
 #[nlink_macros::send_futures]
 impl Connection<Route> {
     /// Add a filter to an interface.
@@ -7147,6 +7172,129 @@ impl Connection<Route> {
             .map_err(|e| e.with_context("del_filter"))
     }
 
+    /// Delete one filter, named by its handle (#1005): of the filters at a
+    /// priority, the one with `handle`, and no other.
+    ///
+    /// [`del_filter`](Self::del_filter) names a priority and no handle,
+    /// which the kernel reads as every filter there: several flowers or
+    /// u32 nodes at one priority all go. Here the others stay. `chain` is
+    /// tc(8)'s `chain N`, 0 for none.
+    ///
+    /// # Errors
+    ///
+    /// A `handle` of 0 or a `priority` of 0 is refused before anything is
+    /// sent: to the kernel the first is every filter at the priority and
+    /// the second a flush of the chain. A filter that is not there is
+    /// [`is_not_found`](crate::Error::is_not_found).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use nlink::{EthProto, FilterPriority, TcHandle};
+    /// # async fn example() -> nlink::Result<()> {
+    /// # let conn = nlink::Connection::<nlink::Route>::new()?;
+    /// // tc filter del dev eth0 ingress chain 0 protocol ip pref 5 handle 0x2 flower
+    /// conn.del_filter_by_handle(
+    ///     "eth0",
+    ///     TcHandle::CLSACT_INGRESS,
+    ///     0,
+    ///     EthProto::IP,
+    ///     FilterPriority::new(5),
+    ///     TcHandle::from_raw(2),
+    /// )
+    /// .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "del_filter_by_handle"))]
+    pub async fn del_filter_by_handle(
+        &self,
+        dev: impl Into<InterfaceRef>,
+        parent: TcHandle,
+        chain: u32,
+        protocol: EthProto,
+        priority: FilterPriority,
+        handle: TcHandle,
+    ) -> Result<()> {
+        names_one_filter("del_filter_by_handle", priority, handle)?;
+        let ifindex = self.resolve_interface(&dev.into()).await?;
+        let mut builder = create_request(NlMsgType::RTM_DELTFILTER);
+        builder.append(&one_filter(ifindex, parent, protocol, priority, handle));
+        builder.append_attr_u32(TcaAttr::Chain as u16, chain);
+        self.send_ack(builder)
+            .await
+            .map_err(|e| e.with_context("del_filter_by_handle"))
+    }
+
+    /// Get one filter, named by its handle (#1005): what `tc filter get`
+    /// prints. `None` when no filter at that priority has the handle.
+    /// Arguments as in [`del_filter_by_handle`](Self::del_filter_by_handle),
+    /// and refused the same way.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_filter_by_handle"))]
+    pub async fn get_filter_by_handle(
+        &self,
+        dev: impl Into<InterfaceRef>,
+        parent: TcHandle,
+        chain: u32,
+        protocol: EthProto,
+        priority: FilterPriority,
+        handle: TcHandle,
+    ) -> Result<Option<super::messages::TcMessage>> {
+        use super::parse::FromNetlink;
+        names_one_filter("get_filter_by_handle", priority, handle)?;
+        let ifindex = self.resolve_interface(&dev.into()).await?;
+        let mut builder = MessageBuilder::new(NlMsgType::RTM_GETTFILTER, NLM_F_REQUEST);
+        builder.append(&one_filter(ifindex, parent, protocol, priority, handle));
+        builder.append_attr_u32(TcaAttr::Chain as u16, chain);
+        match self.send_request(builder).await {
+            Ok(data) if data.len() > super::message::NLMSG_HDRLEN => Ok(Some(
+                super::messages::TcMessage::from_bytes(&data[super::message::NLMSG_HDRLEN..])
+                    .map_err(|e| e.with_context("get_filter_by_handle"))?,
+            )),
+            Ok(_) => Ok(None),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e.with_context("get_filter_by_handle")),
+        }
+    }
+
+    /// Delete every filter in one chain of a parent, by the kernel's own
+    /// flush (#1005): a delete that names the chain and no priority,
+    /// protocol, kind or handle. The parent's other chains stay, and so
+    /// does the chain itself when it was made with
+    /// [`add_tc_chain`](Self::add_tc_chain). A chain with no filters, or a
+    /// parent with no qdisc, is `Ok`. [`TcHandle::ROOT`] is the root
+    /// qdisc, whatever its handle.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "flush_filter_chain"))]
+    pub async fn flush_filter_chain(
+        &self,
+        dev: impl Into<InterfaceRef>,
+        parent: TcHandle,
+        chain: u32,
+    ) -> Result<()> {
+        let ifindex = self.resolve_interface(&dev.into()).await?;
+        match self.flush_chain_at(ifindex, parent, chain).await {
+            Err(e) if (e.is_invalid_argument() || e.is_not_found()) && !self.qdisc_exists_at(ifindex, parent).await? => {
+                Ok(())
+            }
+            done => done,
+        }
+    }
+
+    /// The kernel's flush of one chain at `parent` (`tc_del_tfilter` with
+    /// `tcm_info` 0).
+    async fn flush_chain_at(&self, ifindex: u32, parent: TcHandle, chain: u32) -> Result<()> {
+        // The kernel finds the qdisc by the parent's major, and `ROOT`'s
+        // is the ingress qdisc's; parent 0 is its word for the root qdisc.
+        let at = if parent.is_root() { 0 } else { parent.as_raw() };
+        let tcmsg = TcMsg::new().with_ifindex(ifindex as i32).with_parent(at);
+        let mut builder = create_request(NlMsgType::RTM_DELTFILTER);
+        builder.append(&tcmsg);
+        builder.append_attr_u32(TcaAttr::Chain as u16, chain);
+        self.send_ack(builder)
+            .await
+            .map_err(|e| e.with_context(format!("flush_filters(chain {chain})")))
+    }
+
     /// Delete every filter at a parent: a qdisc, a class or a hook, in
     /// every chain. Nothing there, or no such parent, is `Ok`.
     /// [`TcHandle::ROOT`] is the root qdisc, whatever its handle.
@@ -7184,19 +7332,9 @@ impl Connection<Route> {
         chains.sort_unstable();
         chains.dedup();
 
-        // The kernel finds the qdisc by the parent's major, and `ROOT`'s
-        // is the ingress qdisc's; parent 0 is its word for the root qdisc.
-        let at = if parent.is_root() { 0 } else { parent.as_raw() };
         for chain in chains {
-            // `tcm_info` 0, and no kind or handle: "flush this chain"
-            // (`tc_del_tfilter`). A chain made with `add_tc_chain` stays.
-            let tcmsg = TcMsg::new().with_ifindex(ifindex as i32).with_parent(at);
-            let mut builder = create_request(NlMsgType::RTM_DELTFILTER);
-            builder.append(&tcmsg);
-            builder.append_attr_u32(TcaAttr::Chain as u16, chain);
-            self.send_ack(builder)
-                .await
-                .map_err(|e| e.with_context(format!("flush_filters(chain {chain})")))?;
+            // A chain made with `add_tc_chain` stays.
+            self.flush_chain_at(ifindex, parent, chain).await?;
         }
         Ok(())
     }

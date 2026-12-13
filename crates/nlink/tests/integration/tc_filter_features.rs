@@ -446,3 +446,131 @@ async fn a_bpf_filter_runs_its_action_list() -> nlink::Result<()> {
     assert_eq!(action_packets(ns, dev, 11), [5, 5], "each action saw the five");
     Ok(())
 }
+
+/// Every filter at `dev`'s ingress, as `tc -j filter show` lists it:
+/// chain, priority and handle (a flower's number, a u32's `fh`).
+fn ingress_filters(ns: &TestNamespace, dev: &str) -> Vec<(u64, u64, String)> {
+    let shown = tc_json(ns, &["filter", "show", "dev", dev, "ingress"]);
+    let mut all: Vec<(u64, u64, String)> = shown
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let opts = f.get("options")?;
+            let handle = match (&opts["handle"], &opts["fh"]) {
+                (serde_json::Value::Number(n), _) => n.to_string(),
+                (_, serde_json::Value::String(fh)) => fh.clone(),
+                _ => return None,
+            };
+            Some((f["chain"].as_u64().unwrap_or(0), f["pref"].as_u64()?, handle))
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// #1005: one filter is deleted and read by its handle; the filters beside
+/// it, at the same priority, at another priority and in another chain,
+/// stay. `del_filter` names a priority alone, which the kernel reads as
+/// every filter there, and there was no way to name one.
+#[tokio::test]
+async fn one_filter_is_deleted_and_read_by_its_handle() -> nlink::Result<()> {
+    nlink::require_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_flower", "cls_u32", "act_gact");
+    let (ns, conn) = clsact_dummy("ff-byhandle")?;
+    let tc = |args: &str| {
+        let mut all = vec!["filter", "add", "dev", "d1", "ingress"];
+        all.extend(args.split_whitespace());
+        ns.exec("tc", &all).map(drop)
+    };
+    tc("protocol ip pref 5 handle 1 flower ip_proto tcp action pass")?;
+    tc("protocol ip pref 5 handle 2 flower ip_proto udp action pass")?;
+    tc("protocol ip pref 6 handle 1 flower ip_proto tcp action pass")?;
+    tc("chain 3 protocol ip pref 5 handle 1 flower ip_proto tcp action pass")?;
+    tc("protocol ip pref 7 u32 match ip dport 80 0xffff action pass")?;
+    tc("protocol ip pref 7 u32 match ip dport 81 0xffff action pass")?;
+    let all = ingress_filters(&ns, "d1");
+    let without = |gone: &[(u64, u64, &str)]| -> Vec<(u64, u64, String)> {
+        all.iter().filter(|f| !gone.iter().any(|g| (g.0, g.1, g.2) == (f.0, f.1, f.2.as_str()))).cloned().collect()
+    };
+    let (ingress, ip) = (TcHandle::CLSACT_INGRESS, EthProto::IP);
+    let (p5, p7) = (FilterPriority::new(5), FilterPriority::new(7));
+
+    // Read one: the flower at 5 with handle 2, in chain 0 and not in 3.
+    let got = conn.get_filter_by_handle("d1", ingress, 0, ip, p5, TcHandle::from_raw(2)).await?;
+    let got = got.expect("the flower with handle 2");
+    assert_eq!((got.kind(), got.handle_raw(), got.priority()), (Some("flower"), 2, p5));
+    assert!(conn.get_filter_by_handle("d1", ingress, 3, ip, p5, TcHandle::from_raw(2)).await?.is_none());
+    let in3 = conn.get_filter_by_handle("d1", ingress, 3, ip, p5, TcHandle::from_raw(1)).await?;
+    assert_eq!(in3.and_then(|f| f.chain()), Some(3));
+    let node = conn.get_filter_by_handle("d1", ingress, 0, ip, p7, TcHandle::from_raw(0x8000_0801)).await?;
+    assert_eq!(node.map(|f| f.handle_raw()), Some(0x8000_0801), "a u32 node");
+
+    // Delete one flower: its neighbour at 5, the one at 6 and chain 3's stay.
+    conn.del_filter_by_handle("d1", ingress, 0, ip, p5, TcHandle::from_raw(1)).await?;
+    assert_eq!(ingress_filters(&ns, "d1"), without(&[(0, 5, "1")]));
+    // And one u32 node of two, the device named by its index.
+    let d1 = conn.get_link_by_name("d1").await?.expect("d1").ifindex();
+    conn.del_filter_by_handle(d1, ingress, 0, ip, p7, TcHandle::from_raw(0x8000_0800)).await?;
+    assert_eq!(ingress_filters(&ns, "d1"), without(&[(0, 5, "1"), (0, 7, "800::800")]));
+
+    // What is not there is not found, and nothing else goes.
+    let again = conn.del_filter_by_handle("d1", ingress, 0, ip, p5, TcHandle::from_raw(1)).await;
+    assert!(again.as_ref().is_err_and(|e| e.is_not_found()), "{again:?}");
+    assert!(conn.get_filter_by_handle("d1", ingress, 0, ip, p5, TcHandle::from_raw(1)).await?.is_none());
+
+    // A request that would name more than one filter is refused before it
+    // is sent.
+    for (prio, handle, says) in [(p5, 0, "handle 0"), (FilterPriority::new(0), 2, "priority 0")] {
+        let err = conn.del_filter_by_handle("d1", ingress, 0, ip, prio, TcHandle::from_raw(handle)).await.unwrap_err();
+        assert!(err.to_string().contains(says), "{err}");
+        let err = conn.get_filter_by_handle("d1", ingress, 0, ip, prio, TcHandle::from_raw(handle)).await.unwrap_err();
+        assert!(err.to_string().contains(says), "{err}");
+    }
+    assert_eq!(ingress_filters(&ns, "d1"), without(&[(0, 5, "1"), (0, 7, "800::800")]));
+    Ok(())
+}
+
+/// #1005: the kernel's flush of one chain empties that chain and leaves the
+/// parent's others, and the other hook. A chain with nothing in it, and a
+/// parent with no qdisc, are `Ok`.
+#[tokio::test]
+async fn a_flush_empties_one_chain_and_leaves_the_rest() -> nlink::Result<()> {
+    nlink::require_root!();
+    nlink::require_modules!("dummy", "sch_ingress", "cls_flower", "act_gact");
+    let (ns, conn) = clsact_dummy("ff-flushchain")?;
+    for args in [
+        "ingress protocol ip pref 5 flower ip_proto tcp action pass",
+        "ingress chain 3 protocol ip pref 5 flower ip_proto tcp action pass",
+        "ingress chain 3 protocol ip pref 6 flower ip_proto udp action pass",
+        "ingress chain 4 protocol ip pref 5 flower ip_proto tcp action pass",
+        "egress chain 3 protocol ip pref 5 flower ip_proto tcp action pass",
+    ] {
+        let mut all = vec!["filter", "add", "dev", "d1"];
+        all.extend(args.split_whitespace());
+        ns.exec("tc", &all)?;
+    }
+    let chains = |hook: &str| -> Vec<u64> {
+        let shown = tc_json(&ns, &["filter", "show", "dev", "d1", hook]);
+        let mut chains: Vec<u64> = shown
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f.get("options").is_some())
+            .filter_map(|f| f["chain"].as_u64())
+            .collect();
+        chains.sort_unstable();
+        chains
+    };
+    assert_eq!(chains("ingress"), [0, 3, 3, 4]);
+
+    conn.flush_filter_chain("d1", TcHandle::CLSACT_INGRESS, 3).await?;
+    assert_eq!(chains("ingress"), [0, 4], "chain 3 is empty, 0 and 4 are not");
+    assert_eq!(chains("egress"), [3], "the other hook's chain 3 stays");
+
+    conn.flush_filter_chain("d1", TcHandle::CLSACT_INGRESS, 9).await?;
+    assert_eq!(chains("ingress"), [0, 4], "a chain that does not exist");
+    ns.exec("ip", &["link", "add", "d2", "type", "dummy"])?;
+    conn.flush_filter_chain("d2", TcHandle::CLSACT_INGRESS, 0).await?;
+    Ok(())
+}
