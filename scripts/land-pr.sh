@@ -125,8 +125,10 @@ try:
             sys.exit(2)
         run = max(mine)
         jobs = runs[run]
+        # The head'"'"'s run is there and not finished: still going (3), which
+        # is no reason to give up however long the queue is.
         if set(jobs) != names or any(s not in ("success", "skipped", "failure", "cancelled") for s in jobs.values()):
-            sys.exit(2)
+            sys.exit(3)
         shown += [f"  {flow} run #{run}: {s} {job}" for job, s in sorted(jobs.items())]
         red = red or any(s not in ("success", "skipped") for s in jobs.values())
     print("land-pr: fj pr status cannot be read; the head'"'"'s jobs, from fj actions tasks:")
@@ -144,13 +146,27 @@ wait_for_ci() {
     # has finished as well. That is not a failure. Ask again, and read the
     # head's jobs from `fj actions tasks` meanwhile.
     # A head pushed a moment ago has no jobs yet; that is not green either.
-    local out tries=0 rc
+    # Twenty minutes with nothing known gives up; a run that is there and
+    # still going is waited for up to six hours (a queued job can sit long:
+    # #1050's did twenty minutes).
+    local out tries=0 running=0 rc
     while :; do
         out=$(fj pr status "$REPO#$PR" --wait 2>&1 | clean) || true
         if grep -q 'unknown variant' <<<"$out" || ! grep -qE '^- ' <<<"$out"; then
             rc=0
             ci_from_tasks "$1" || rc=$?
-            (( rc == 2 )) || return "$rc"
+            (( rc == 2 || rc == 3 )) || return "$rc"
+            if (( rc == 3 )); then
+                tries=0
+                running=$((running + 1))
+                (( running % 20 == 0 )) && echo "land-pr: the head's run is still going ($((running / 2)) min)"
+                if (( running > 720 )); then
+                    echo "land-pr: the head's run has not finished in six hours; look at it on the forge." >&2
+                    return 1
+                fi
+                sleep 30
+                continue
+            fi
             tries=$((tries + 1))
             if (( tries > 40 )); then
                 echo "$out" | tail -n 5
