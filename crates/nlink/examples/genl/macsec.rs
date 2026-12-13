@@ -81,6 +81,7 @@ fn print_overview() {
     // TX SA (encodes outgoing frames).
     conn.add_tx_sa("macsec0",
         MacsecSaBuilder::new(0, &local_key)   // AN=0, key
+            .key_id([0x01; 16])                     // required by the kernel
             .packet_number(1)
             .active(true),
     ).await?;
@@ -89,6 +90,7 @@ fn print_overview() {
     conn.add_rx_sc("macsec0", peer_sci).await?;
     conn.add_rx_sa("macsec0", peer_sci,
         MacsecSaBuilder::new(0, &peer_key)
+            .key_id([0x02; 16])
             .packet_number(1)
             .active(true),
     ).await?;
@@ -200,11 +202,12 @@ async fn run_demo(ns_name: &str) -> nlink::Result<()> {
 
     // 4. Add a TX SA.
     println!();
-    println!("  add_tx_sa(AN=0, key=0x11.., pn=1, active=true)");
+    println!("  add_tx_sa(AN=0, key=0x11.., key id 0x01.., pn=1, active=true)");
     macsec
         .add_tx_sa(
             "macsec0",
             MacsecSaBuilder::new(0, &LOCAL_KEY)
+                .key_id([0x01; 16])
                 .packet_number(1)
                 .active(true),
         )
@@ -220,6 +223,7 @@ async fn run_demo(ns_name: &str) -> nlink::Result<()> {
             "macsec0",
             PEER_SCI,
             MacsecSaBuilder::new(0, &PEER_KEY)
+                .key_id([0x02; 16])
                 .packet_number(1)
                 .active(true),
         )
@@ -233,9 +237,13 @@ async fn run_demo(ns_name: &str) -> nlink::Result<()> {
 
     // 7. Cleanup.
     println!();
-    println!("  Cleaning up: del_rx_sa, del_rx_sc, del_tx_sa...");
+    // The kernel will not delete an active SA (EBUSY): turn each off first.
+    println!("  Cleaning up: deactivate, then del_rx_sa, del_rx_sc, del_tx_sa...");
+    let off = |key: &[u8]| MacsecSaBuilder::new(0, key).active(false);
+    macsec.update_rx_sa("macsec0", PEER_SCI, off(&PEER_KEY)).await?;
     macsec.del_rx_sa("macsec0", PEER_SCI, 0).await?;
     macsec.del_rx_sc("macsec0", PEER_SCI).await?;
+    macsec.update_tx_sa("macsec0", off(&LOCAL_KEY)).await?;
     macsec.del_tx_sa("macsec0", 0).await?;
 
     Ok(())

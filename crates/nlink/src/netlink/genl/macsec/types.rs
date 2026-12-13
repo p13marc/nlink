@@ -192,6 +192,9 @@ pub struct MacsecTxSa {
     pub pn: u64,
     /// Key ID (128 bits).
     pub key_id: Option<[u8; 16]>,
+    /// Short Secure Channel Identifier, on a SecY with an XPN cipher suite
+    /// (#1012). The kernel never dumps the salt.
+    pub ssci: Option<u32>,
 }
 
 /// RX Secure Channel information.
@@ -226,6 +229,9 @@ pub struct MacsecRxSa {
     pub pn: u64,
     /// Key ID (128 bits).
     pub key_id: Option<[u8; 16]>,
+    /// Short Secure Channel Identifier, on a SecY with an XPN cipher suite
+    /// (#1012). The kernel never dumps the salt.
+    pub ssci: Option<u32>,
 }
 
 /// Builder for MACsec Security Association configuration.
@@ -235,9 +241,11 @@ pub struct MacsecRxSa {
 /// ```no_run
 /// use nlink::netlink::genl::macsec::MacsecSaBuilder;
 ///
-/// // Create a TX SA with a 128-bit key
+/// // Create a TX SA with a 128-bit key. The kernel refuses an SA added
+/// // without a key id.
 /// let key = [0u8; 16];
 /// let sa = MacsecSaBuilder::new(0, &key)
+///     .key_id([1; 16])
 ///     .packet_number(1)
 ///     .active(true);
 /// ```
@@ -254,6 +262,8 @@ pub struct MacsecSaBuilder {
     active: bool,
     /// Key ID.
     key_id: Option<[u8; 16]>,
+    /// XPN: the SSCI and the salt.
+    xpn: Option<(u32, [u8; 12])>,
 }
 
 impl std::fmt::Debug for MacsecSaBuilder {
@@ -265,6 +275,8 @@ impl std::fmt::Debug for MacsecSaBuilder {
             .field("pn", &self.pn)
             .field("active", &self.active)
             .field("key_id", &self.key_id)
+            .field("ssci", &self.xpn.map(|(ssci, _)| ssci))
+            .field("salt", &self.xpn.as_ref().map(|(_, salt)| crate::util::SecretBytes(salt)))
             .finish()
     }
 }
@@ -288,6 +300,7 @@ impl MacsecSaBuilder {
             pn: None,
             active: false,
             key_id: None,
+            xpn: None,
         }
     }
 
@@ -295,6 +308,11 @@ impl MacsecSaBuilder {
     ///
     /// For TX SAs, this is the next PN to use.
     /// For RX SAs, this is the next expected PN.
+    ///
+    /// The kernel takes a 32-bit packet number on a SecY with a standard
+    /// cipher suite and a 64-bit one with an XPN suite, and refuses the
+    /// other width. Without [`Self::xpn`] the PN is sent as 32 bits, and one
+    /// above `u32::MAX` is refused before anything is sent; with it, as 64.
     pub fn packet_number(mut self, pn: u64) -> Self {
         self.pn = Some(pn);
         self
@@ -311,9 +329,34 @@ impl MacsecSaBuilder {
 
     /// Set the key identifier.
     ///
-    /// The key ID is a 128-bit identifier used for key management.
+    /// The key ID is a 128-bit identifier used for key management. An add
+    /// needs one: the kernel refuses an SA without it (`EINVAL`).
     pub fn key_id(mut self, id: [u8; 16]) -> Self {
         self.key_id = Some(id);
+        self
+    }
+
+    /// An SA of a SecY with an XPN cipher suite (extended packet
+    /// numbering, IEEE 802.1AEbw; #1012): its Short Secure Channel
+    /// Identifier and its 96-bit salt, which the kernel requires on such an
+    /// SA. The packet number is sent as 64 bits.
+    ///
+    /// The salt and the SSCI go with an add; an update keeps the same
+    /// builder and sends neither, since the kernel refuses to change them.
+    ///
+    /// ```no_run
+    /// use nlink::netlink::genl::macsec::MacsecSaBuilder;
+    ///
+    /// let key = [0u8; 16];
+    /// let salt = [0x5a; 12];
+    /// let sa = MacsecSaBuilder::new(0, &key)
+    ///     .key_id([1; 16])
+    ///     .xpn(1, salt)
+    ///     .packet_number(1 << 40)
+    ///     .active(true);
+    /// ```
+    pub fn xpn(mut self, ssci: u32, salt: [u8; 12]) -> Self {
+        self.xpn = Some((ssci, salt));
         self
     }
 
@@ -340,6 +383,16 @@ impl MacsecSaBuilder {
     /// Get the key ID if set.
     pub fn get_key_id(&self) -> Option<&[u8; 16]> {
         self.key_id.as_ref()
+    }
+
+    /// The SSCI, for an XPN SA.
+    pub fn get_ssci(&self) -> Option<u32> {
+        self.xpn.map(|(ssci, _)| ssci)
+    }
+
+    /// The salt, for an XPN SA.
+    pub fn get_salt(&self) -> Option<&[u8; 12]> {
+        self.xpn.as_ref().map(|(_, salt)| salt)
     }
 }
 

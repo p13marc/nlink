@@ -1173,6 +1173,82 @@ async fn the_macsec_genl_api_reads_and_writes_the_sci_as_the_kernel_does() -> Re
     Ok(())
 }
 
+/// #1012: an SA of a SecY with an XPN cipher suite carries its salt and
+/// SSCI, and its packet number is 64 bits whatever its value. The PN's
+/// width used to follow its value, and an XPN SecY refuses a 4-byte PN
+/// (`ip macsec add … pn 5` on one is EINVAL). Both suites are fixed at
+/// create, so the link sends its cipher.
+#[tokio::test]
+async fn macsec_xpn_sas_carry_their_salt_ssci_and_64_bit_packet_number() -> Result<()> {
+    use nlink::netlink::genl::macsec::{MacsecCipherSuite, MacsecSaBuilder};
+    use nlink::netlink::link::MacsecLink;
+    require_root!();
+    nlink::require_host_root!();
+    nlink::require_modules!("dummy", "macsec");
+
+    let ns = TestNamespace::new("macsec-xpn")?;
+    let conn = ns.connection()?;
+    conn.add_link(DummyLink::new("d0")).await?;
+    conn.add_link(
+        MacsecLink::new("mx0", "d0")
+            .port(2)
+            .cipher_suite(MacsecCipherSuite::GcmAesXpn128)
+            .icv_len(12),
+    )
+    .await?;
+    let genl = ns.connection_for_async::<nlink::netlink::Macsec>().await?;
+    let device = genl.get_device("mx0").await?;
+    assert_eq!((device.cipher, device.icv_len), (MacsecCipherSuite::GcmAesXpn128, 12));
+
+    let key = [0x11; 16];
+    let tx = MacsecSaBuilder::new(0, &key)
+        .key_id([1; 16])
+        .xpn(7, [0x5a; 12])
+        .packet_number(1 << 33)
+        .active(true);
+    genl.add_tx_sa("mx0", tx.clone()).await?;
+    let peer = 0x0200_0000_0002_0001;
+    genl.add_rx_sc("mx0", peer).await?;
+    // A PN below 2^32 goes as 64 bits too.
+    let rx = MacsecSaBuilder::new(1, &key)
+        .key_id([2; 16])
+        .xpn(9, [0xa5; 12])
+        .packet_number(5)
+        .active(true);
+    genl.add_rx_sa("mx0", peer, rx).await?;
+    // An update takes the same builder and sends neither salt nor SSCI,
+    // which the kernel refuses there.
+    genl.update_tx_sa("mx0", tx.packet_number(3 << 32)).await?;
+
+    let device = genl.get_device("mx0").await?;
+    let txsa = &device.tx_sc.as_ref().expect("a TX SC").sas[0];
+    assert_eq!((txsa.an, txsa.pn, txsa.ssci, txsa.active), (0, 3 << 32, Some(7), true));
+    let rxsa = &device.rx_scs[0].sas[0];
+    assert_eq!((rxsa.an, rxsa.pn, rxsa.ssci), (1, 5, Some(9)));
+    let shown = ns.exec("ip", &["macsec", "show", "mx0"])?;
+    assert!(shown.contains("GCM-AES-XPN-128, using ICV length 12"), "{shown}");
+    assert!(shown.contains("0: PN 12884901888,SSCI 00000007 state on"), "{shown}");
+    assert!(shown.contains("1: PN 5,SSCI 00000009 state on"), "{shown}");
+
+    // A PN wider than 32 bits without XPN is refused before it is sent,
+    // and an SA without salt and SSCI by an XPN SecY.
+    let wide = MacsecSaBuilder::new(2, &key).packet_number(1 << 33);
+    let wide = genl.add_tx_sa("mx0", wide).await.expect_err("needs XPN");
+    assert!(wide.to_string().contains("needs an XPN SA"), "{wide}");
+    let bare = MacsecSaBuilder::new(2, &key).key_id([3; 16]).packet_number(1);
+    let bare = genl.add_tx_sa("mx0", bare).await.expect_err("an XPN SecY needs salt and SSCI");
+    assert!(bare.is_invalid_argument(), "{bare}");
+
+    // A standard SecY: 32 bits, and no SSCI read back.
+    conn.add_link(MacsecLink::new("ms0", "d0").port(3)).await?;
+    let plain = MacsecSaBuilder::new(0, &key).key_id([4; 16]).packet_number(1 << 31);
+    genl.add_tx_sa("ms0", plain).await?;
+    let device = genl.get_device("ms0").await?;
+    let txsa = &device.tx_sc.as_ref().expect("a TX SC").sas[0];
+    assert_eq!((device.cipher, txsa.pn, txsa.ssci), (MacsecCipherSuite::GcmAes128, 1 << 31, None));
+    Ok(())
+}
+
 /// #526: `Batch::execute_all` returns the failing operation's error, so
 /// its errno answers the predicates. It returned a string of it, which
 /// answered none of them.

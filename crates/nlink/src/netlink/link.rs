@@ -5982,12 +5982,14 @@ impl LinkConfig for WireguardLink {
 // ============================================================================
 
 /// IFLA_MACSEC_* attribute IDs (kernel `include/uapi/linux/if_link.h`).
-/// We only emit the subset the builder exposes; `ICV_LEN`,
-/// `CIPHER_SUITE`, and `VALIDATION` are managed via the GENL
-/// `Connection::<Macsec>` API after creation.
+/// We only emit the subset the builder exposes. The cipher suite and the
+/// ICV length are fixed at create: a change link that names either is
+/// refused, and the GENL API has no command for them (#1012).
 mod macsec {
     pub const IFLA_MACSEC_SCI: u16 = 1;
     pub const IFLA_MACSEC_PORT: u16 = 2;
+    pub const IFLA_MACSEC_ICV_LEN: u16 = 3;
+    pub const IFLA_MACSEC_CIPHER_SUITE: u16 = 4;
     pub const IFLA_MACSEC_WINDOW: u16 = 5;
     pub const IFLA_MACSEC_ENCODING_SA: u16 = 6;
     pub const IFLA_MACSEC_ENCRYPT: u16 = 7;
@@ -6046,6 +6048,8 @@ pub struct MacsecLink {
     replay_protect: Option<bool>,
     replay_window: Option<u32>,
     encoding_sa: Option<u8>,
+    cipher: Option<crate::netlink::genl::macsec::MacsecCipherSuite>,
+    icv_len: Option<u8>,
 }
 
 impl MacsecLink {
@@ -6067,6 +6071,8 @@ impl MacsecLink {
             replay_protect: None,
             replay_window: None,
             encoding_sa: None,
+            cipher: None,
+            icv_len: None,
         }
     }
 
@@ -6088,6 +6094,8 @@ impl MacsecLink {
             replay_protect: None,
             replay_window: None,
             encoding_sa: None,
+            cipher: None,
+            icv_len: None,
         }
     }
 
@@ -6168,6 +6176,26 @@ impl MacsecLink {
         self.encoding_sa = Some(an);
         self
     }
+
+    /// The cipher suite (#1012). Default: GCM-AES-128. An XPN suite
+    /// ([`MacsecCipherSuite::GcmAesXpn128`] or `GcmAesXpn256`) gives the
+    /// SecY 64-bit packet numbers, and its SAs need
+    /// [`MacsecSaBuilder::xpn`]. Fixed at create: the kernel refuses to
+    /// change it on an existing link.
+    ///
+    /// [`MacsecCipherSuite::GcmAesXpn128`]: crate::netlink::genl::macsec::MacsecCipherSuite::GcmAesXpn128
+    /// [`MacsecSaBuilder::xpn`]: crate::netlink::genl::macsec::MacsecSaBuilder::xpn
+    pub fn cipher_suite(mut self, cipher: crate::netlink::genl::macsec::MacsecCipherSuite) -> Self {
+        self.cipher = Some(cipher);
+        self
+    }
+
+    /// The ICV (integrity check value) length in bytes, 8 to 16 (#1012).
+    /// Default: 16. Fixed at create, like the cipher suite.
+    pub fn icv_len(mut self, len: u8) -> Self {
+        self.icv_len = Some(len);
+        self
+    }
 }
 
 impl LinkConfig for MacsecLink {
@@ -6207,6 +6235,12 @@ impl LinkConfig for MacsecLink {
         if let Some(port) = self.port {
             // Big-endian: the kernel reads it with `nla_get_be16` (#516).
             builder.append_attr_u16_be(macsec::IFLA_MACSEC_PORT, port);
+        }
+        if let Some(len) = self.icv_len {
+            builder.append_attr_u8(macsec::IFLA_MACSEC_ICV_LEN, len);
+        }
+        if let Some(cipher) = self.cipher {
+            builder.append_attr_u64(macsec::IFLA_MACSEC_CIPHER_SUITE, cipher.to_u64());
         }
         if let Some(window) = self.replay_window {
             builder.append_attr_u32(macsec::IFLA_MACSEC_WINDOW, window);

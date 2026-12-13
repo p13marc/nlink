@@ -211,10 +211,8 @@ crates/nlink/src/netlink/genl/hwsim/connection.rs::del_radio_by_name
 crates/nlink/src/netlink/genl/hwsim/connection.rs::get_radio
 crates/nlink/src/netlink/genl/hwsim/connection.rs::get_radios
 crates/nlink/src/netlink/genl/hwsim/connection.rs::new_radio
-crates/nlink/src/netlink/genl/macsec/connection.rs::add_rx_sa
 crates/nlink/src/netlink/genl/macsec/connection.rs::add_rx_sa_by_index
 crates/nlink/src/netlink/genl/macsec/connection.rs::add_rx_sc_by_index
-crates/nlink/src/netlink/genl/macsec/connection.rs::add_tx_sa
 crates/nlink/src/netlink/genl/macsec/connection.rs::add_tx_sa_by_index
 crates/nlink/src/netlink/genl/macsec/connection.rs::del_rx_sa
 crates/nlink/src/netlink/genl/macsec/connection.rs::del_rx_sa_by_index
@@ -225,7 +223,6 @@ crates/nlink/src/netlink/genl/macsec/connection.rs::del_tx_sa_by_index
 crates/nlink/src/netlink/genl/macsec/connection.rs::get_device_by_index
 crates/nlink/src/netlink/genl/macsec/connection.rs::update_rx_sa
 crates/nlink/src/netlink/genl/macsec/connection.rs::update_rx_sa_by_index
-crates/nlink/src/netlink/genl/macsec/connection.rs::update_tx_sa
 crates/nlink/src/netlink/genl/macsec/connection.rs::update_tx_sa_by_index
 crates/nlink/src/netlink/genl/mptcp/connection.rs::del_endpoint
 crates/nlink/src/netlink/genl/mptcp/connection.rs::flush_endpoints

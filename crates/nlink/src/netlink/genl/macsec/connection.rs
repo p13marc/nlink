@@ -13,7 +13,7 @@ use crate::{
         attr::{AttrIter, NLA_F_NESTED, get},
         builder::MessageBuilder,
         connection::Connection,
-        error::Result,
+        error::{Error, Result},
         genl::{GENL_HDRLEN, GenlMsgHdr},
         interface_ref::InterfaceRef,
         message::{NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, NLMSG_HDRLEN},
@@ -182,25 +182,11 @@ impl Connection<Macsec> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "add_tx_sa_by_index"))]
     pub async fn add_tx_sa_by_index(&self, ifindex: u32, sa: MacsecSaBuilder) -> Result<()> {
+        check_sa_pn(&sa)?;
         self.macsec_command(macsec_cmd::ADD_TXSA, |builder| {
             builder.append_attr_u32(macsec_attr::IFINDEX, ifindex);
 
-            let sa_config = builder.nest_start(macsec_attr::SA_CONFIG | NLA_F_NESTED);
-            builder.append_attr_u8(macsec_sa_attr::AN, sa.get_an());
-            builder.append_attr(macsec_sa_attr::KEY, sa.get_key());
-            if let Some(pn) = sa.get_pn() {
-                // Use u32 for standard PN, u64 for XPN
-                if pn <= u32::MAX as u64 {
-                    builder.append_attr_u32(macsec_sa_attr::PN, pn as u32);
-                } else {
-                    builder.append_attr_u64(macsec_sa_attr::PN, pn);
-                }
-            }
-            builder.append_attr_u8(macsec_sa_attr::ACTIVE, sa.is_active() as u8);
-            if let Some(key_id) = sa.get_key_id() {
-                builder.append_attr(macsec_sa_attr::KEYID, key_id);
-            }
-            builder.nest_end(sa_config);
+            write_sa_config(builder, &sa, SaOp::Add);
         })
         .await?;
 
@@ -232,20 +218,11 @@ impl Connection<Macsec> {
     /// This can be used to activate/deactivate an SA or update the packet number.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "update_tx_sa_by_index"))]
     pub async fn update_tx_sa_by_index(&self, ifindex: u32, sa: MacsecSaBuilder) -> Result<()> {
+        check_sa_pn(&sa)?;
         self.macsec_command(macsec_cmd::UPD_TXSA, |builder| {
             builder.append_attr_u32(macsec_attr::IFINDEX, ifindex);
 
-            let sa_config = builder.nest_start(macsec_attr::SA_CONFIG | NLA_F_NESTED);
-            builder.append_attr_u8(macsec_sa_attr::AN, sa.get_an());
-            if let Some(pn) = sa.get_pn() {
-                if pn <= u32::MAX as u64 {
-                    builder.append_attr_u32(macsec_sa_attr::PN, pn as u32);
-                } else {
-                    builder.append_attr_u64(macsec_sa_attr::PN, pn);
-                }
-            }
-            builder.append_attr_u8(macsec_sa_attr::ACTIVE, sa.is_active() as u8);
-            builder.nest_end(sa_config);
+            write_sa_config(builder, &sa, SaOp::Update);
         })
         .await?;
 
@@ -304,6 +281,7 @@ impl Connection<Macsec> {
         sci: u64,
         sa: MacsecSaBuilder,
     ) -> Result<()> {
+        check_sa_pn(&sa)?;
         self.macsec_command(macsec_cmd::ADD_RXSA, |builder| {
             builder.append_attr_u32(macsec_attr::IFINDEX, ifindex);
 
@@ -312,22 +290,7 @@ impl Connection<Macsec> {
             builder.append_attr(macsec_rxsc_attr::SCI, &sci.to_be_bytes());
             builder.nest_end(rxsc_config);
 
-            // SA config
-            let sa_config = builder.nest_start(macsec_attr::SA_CONFIG | NLA_F_NESTED);
-            builder.append_attr_u8(macsec_sa_attr::AN, sa.get_an());
-            builder.append_attr(macsec_sa_attr::KEY, sa.get_key());
-            if let Some(pn) = sa.get_pn() {
-                if pn <= u32::MAX as u64 {
-                    builder.append_attr_u32(macsec_sa_attr::PN, pn as u32);
-                } else {
-                    builder.append_attr_u64(macsec_sa_attr::PN, pn);
-                }
-            }
-            builder.append_attr_u8(macsec_sa_attr::ACTIVE, sa.is_active() as u8);
-            if let Some(key_id) = sa.get_key_id() {
-                builder.append_attr(macsec_sa_attr::KEYID, key_id);
-            }
-            builder.nest_end(sa_config);
+            write_sa_config(builder, &sa, SaOp::Add);
         })
         .await?;
 
@@ -361,6 +324,7 @@ impl Connection<Macsec> {
         sci: u64,
         sa: MacsecSaBuilder,
     ) -> Result<()> {
+        check_sa_pn(&sa)?;
         self.macsec_command(macsec_cmd::UPD_RXSA, |builder| {
             builder.append_attr_u32(macsec_attr::IFINDEX, ifindex);
 
@@ -368,17 +332,7 @@ impl Connection<Macsec> {
             builder.append_attr(macsec_rxsc_attr::SCI, &sci.to_be_bytes());
             builder.nest_end(rxsc_config);
 
-            let sa_config = builder.nest_start(macsec_attr::SA_CONFIG | NLA_F_NESTED);
-            builder.append_attr_u8(macsec_sa_attr::AN, sa.get_an());
-            if let Some(pn) = sa.get_pn() {
-                if pn <= u32::MAX as u64 {
-                    builder.append_attr_u32(macsec_sa_attr::PN, pn as u32);
-                } else {
-                    builder.append_attr_u64(macsec_sa_attr::PN, pn);
-                }
-            }
-            builder.append_attr_u8(macsec_sa_attr::ACTIVE, sa.is_active() as u8);
-            builder.nest_end(sa_config);
+            write_sa_config(builder, &sa, SaOp::Update);
         })
         .await?;
 
@@ -626,6 +580,58 @@ fn parse_txsc_stats(data: &[u8], device: &mut MacsecDevice) -> Result<()> {
     Ok(())
 }
 
+/// What an SA nest is for: an add carries the key, its id and the XPN
+/// salt and SSCI; an update must not (the kernel refuses them there).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaOp {
+    Add,
+    Update,
+}
+
+/// A PN wider than 32 bits fits only an XPN SA: the kernel takes 4 bytes on
+/// a standard SecY and 8 on an XPN one, and refuses the other width.
+fn check_sa_pn(sa: &MacsecSaBuilder) -> Result<()> {
+    match sa.get_pn() {
+        Some(pn) if pn > u64::from(u32::MAX) && sa.get_ssci().is_none() => {
+            Err(Error::invalid_message(format!(
+                "macsec: packet number {pn} needs an XPN SA (MacsecSaBuilder::xpn)"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `MACSEC_ATTR_SA_CONFIG`. The PN's width follows the SA's kind: 64 bits
+/// for an XPN SA, whatever its value, and 32 bits otherwise (#1012). It
+/// used to follow the value, so a small PN on an XPN SecY was refused.
+fn write_sa_config(builder: &mut MessageBuilder, sa: &MacsecSaBuilder, op: SaOp) {
+    let sa_config = builder.nest_start(macsec_attr::SA_CONFIG | NLA_F_NESTED);
+    builder.append_attr_u8(macsec_sa_attr::AN, sa.get_an());
+    if op == SaOp::Add {
+        builder.append_attr(macsec_sa_attr::KEY, sa.get_key());
+    }
+    if let Some(pn) = sa.get_pn() {
+        if sa.get_ssci().is_some() {
+            builder.append_attr_u64(macsec_sa_attr::PN, pn);
+        } else {
+            builder.append_attr_u32(macsec_sa_attr::PN, pn as u32);
+        }
+    }
+    builder.append_attr_u8(macsec_sa_attr::ACTIVE, sa.is_active() as u8);
+    if op == SaOp::Add {
+        if let Some(key_id) = sa.get_key_id() {
+            builder.append_attr(macsec_sa_attr::KEYID, key_id);
+        }
+        if let (Some(ssci), Some(salt)) = (sa.get_ssci(), sa.get_salt()) {
+            // Big-endian: the kernel puts its bytes in the GCM IV as they
+            // come, and iproute2 writes and prints it so.
+            builder.append_attr_u32_be(macsec_sa_attr::SSCI, ssci);
+            builder.append_attr(macsec_sa_attr::SALT, salt);
+        }
+    }
+    builder.nest_end(sa_config);
+}
+
 /// Parse TX SA list.
 fn parse_txsa_list(data: &[u8], device: &mut MacsecDevice) -> Result<()> {
     let tx_sc = device.tx_sc.get_or_insert_with(MacsecTxSc::default);
@@ -638,6 +644,7 @@ fn parse_txsa_list(data: &[u8], device: &mut MacsecDevice) -> Result<()> {
             active: sa.1,
             pn: sa.2,
             key_id: sa.3,
+            ssci: sa.4,
         });
     }
     Ok(())
@@ -672,6 +679,7 @@ fn parse_rxsc_attrs(data: &[u8]) -> Result<MacsecRxSc> {
                         active: sa.1,
                         pn: sa.2,
                         key_id: sa.3,
+                        ssci: sa.4,
                     });
                 }
             }
@@ -717,11 +725,14 @@ fn parse_rxsc_stats_attrs(data: &[u8], rxsc: &mut MacsecRxSc) -> Result<()> {
 }
 
 /// Parse SA attributes, returns (an, active, pn, key_id).
-fn parse_sa_attrs(data: &[u8]) -> Result<(u8, bool, u64, Option<[u8; 16]>)> {
+type SaAttrs = (u8, bool, u64, Option<[u8; 16]>, Option<u32>);
+
+fn parse_sa_attrs(data: &[u8]) -> Result<SaAttrs> {
     let mut an = 0u8;
     let mut active = false;
     let mut pn = 0u64;
     let mut key_id: Option<[u8; 16]> = None;
+    let mut ssci = None;
 
     for (attr_type, payload) in AttrIter::new(data) {
         match attr_type {
@@ -744,11 +755,15 @@ fn parse_sa_attrs(data: &[u8]) -> Result<(u8, bool, u64, Option<[u8; 16]>)> {
                 id.copy_from_slice(&payload[..16]);
                 key_id = Some(id);
             }
+            // Big-endian, as it is written.
+            t if t == macsec_sa_attr::SSCI && payload.len() >= 4 => {
+                ssci = Some(get::u32_be(payload)?);
+            }
             _ => {}
         }
     }
 
-    Ok((an, active, pn, key_id))
+    Ok((an, active, pn, key_id, ssci))
 }
 
 /// Parse offload configuration.
