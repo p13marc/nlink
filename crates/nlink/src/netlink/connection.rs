@@ -1302,6 +1302,77 @@ impl<P: ProtocolState> Connection<P> {
         self.with_timeout(self.send_ack_inner(builder)).await
     }
 
+    /// Send a request that asks for its echo and its ACK (`NLM_F_ECHO |
+    /// NLM_F_ACK`), and return the datagram the kernel echoed: the
+    /// notification the request caused, which carries what the kernel
+    /// made of it (#1003). `None` when the ACK came without one.
+    ///
+    /// The kernel sends an echo through the notification path, so it
+    /// arrives flagged as a multicast copy; it is told from another
+    /// socket's notification by the request's seq and this socket's port.
+    pub(crate) async fn send_echo(&self, mut builder: MessageBuilder) -> Result<Option<Vec<u8>>> {
+        builder.check_size()?;
+        self.with_timeout(async {
+            let pid = self.socket.pid();
+            let mut echo = None;
+            // What one datagram says about the request `seq`: `Some(true)`
+            // for its ACK, `Some(false)` for its echo.
+            let read = |data: &[u8], multicast: bool, seq: u32| -> Result<Option<bool>> {
+                let mut found = None;
+                for (header, payload) in MessageIter::new(data).flatten() {
+                    if header.nlmsg_seq != seq || (multicast && header.nlmsg_pid != pid) {
+                        continue;
+                    }
+                    if header.is_error() {
+                        let err = NlMsgError::from_bytes(payload)?;
+                        err.warn_if_ack_warns(header.nlmsg_flags, payload);
+                        if !err.is_ack() {
+                            return Err(err.to_error(header.nlmsg_flags, payload));
+                        }
+                        return Ok(Some(true));
+                    }
+                    found = Some(false);
+                }
+                Ok(found)
+            };
+            if self.dispatcher_mode {
+                self.ensure_driver();
+                let seq = self.socket.next_seq();
+                builder.set_seq(seq);
+                builder.set_pid(pid);
+                let mut guard = self.dispatcher.register(seq);
+                self.dispatcher.expect_echo(seq, pid);
+                let _forget = ForgetEcho(&self.dispatcher, seq);
+                self.socket.send(&builder.finish()).await?;
+                loop {
+                    let Some(buf) = guard.rx.recv().await else {
+                        return Err(self.dispatcher.take_fatal_error());
+                    };
+                    // The driver sent it here, so it is this request's.
+                    match read(&buf, false, seq)? {
+                        Some(true) => return Ok(echo),
+                        Some(false) => echo = Some((*buf).clone()),
+                        None => {}
+                    }
+                }
+            }
+            let _guard = self.lock_request().await?;
+            let seq = self.socket.next_seq();
+            builder.set_seq(seq);
+            builder.set_pid(pid);
+            self.socket.send(&builder.finish()).await?;
+            loop {
+                let (data, multicast) = self.socket.recv_msg_from().await?;
+                match read(&data, multicast, seq)? {
+                    Some(true) => return Ok(echo),
+                    Some(false) => echo = Some(data),
+                    None => {}
+                }
+            }
+        })
+        .await
+    }
+
     /// Send `builder` and wait for its ACK, returning the value some
     /// generic-netlink families put there (#530): `mac80211_hwsim`
     /// answers `NEW_RADIO` with the new radio's id where an ACK has 0. Only
@@ -2124,6 +2195,15 @@ impl Connection<Route> {
 /// [`Error::dump_interrupted()`] (#494). Cilium allows about 30; a dump torn
 /// that often is a namespace that will not hold still.
 const DUMP_INTR_ATTEMPTS: usize = 10;
+
+/// Ends a request's wait for its echo, however the request ends.
+struct ForgetEcho<'a>(&'a Dispatcher, u32);
+
+impl Drop for ForgetEcho<'_> {
+    fn drop(&mut self) {
+        self.0.forget_echo(self.1);
+    }
+}
 
 pub(crate) fn dump_request(msg_type: u16) -> MessageBuilder {
     MessageBuilder::new(msg_type, NLM_F_REQUEST | NLM_F_DUMP)

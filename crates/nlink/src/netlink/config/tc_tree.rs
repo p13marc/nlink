@@ -1146,7 +1146,41 @@ impl DeclaredFilter {
                 .all(|id| !have_attrs.contains_key(id) || want_attrs.contains_key(id))
             && want_actions.len() == have_actions.len()
             && want_actions.iter().zip(&have_actions).all(|(w, h)| action_matches(w, h))
+            // An index the declaration asks for is the action's own; one
+            // it leaves to the kernel is whatever the kernel picked (#1003).
+            && action_indexes(kind, &b.as_bytes()[start..])
+                .iter()
+                .zip(action_indexes(kind, live.raw_options().unwrap_or(&[])))
+                .all(|(want, have)| *want == 0 || *want == have)
     }
+}
+
+/// The index of each of a filter's actions, from its `TCA_OPTIONS`; 0 for
+/// an action whose kind nlink does not know.
+fn action_indexes(kind: &str, options: &[u8]) -> Vec<u32> {
+    use crate::netlink::types::tc::action::{TCA_ACT_KIND, TCA_ACT_OPTIONS};
+    let act = act_attr(kind);
+    let mut indexes = Vec::new();
+    for (_, payload) in AttrIter::new(options).filter(|(ty, _)| Some(ty & 0x7FFF) == act) {
+        for (_, slot) in AttrIter::new(payload) {
+            let mut action = String::new();
+            let mut opts: &[u8] = &[];
+            for (t, p) in AttrIter::new(slot) {
+                match t & 0x7FFF {
+                    TCA_ACT_KIND => action = String::from_utf8_lossy(p).trim_end_matches('\0').to_string(),
+                    TCA_ACT_OPTIONS => opts = p,
+                    _ => {}
+                }
+            }
+            let parms = crate::netlink::action::parms_attrs(&action).unwrap_or(&[]);
+            let index = AttrIter::new(opts)
+                .find(|(t, _)| parms.contains(&(t & 0x7FFF)))
+                .and_then(|(_, p)| p.get(..4)?.try_into().ok())
+                .map_or(0, u32::from_ne_bytes);
+            indexes.push(index);
+        }
+    }
+    indexes
 }
 
 /// What the apply changes in one device's tree.

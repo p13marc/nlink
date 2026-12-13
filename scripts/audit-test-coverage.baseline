@@ -38,8 +38,6 @@ crates/nlink/src/macros/genl_dispatch.rs::dump_typed_stream
 crates/nlink/src/macros/genl_dispatch.rs::send_typed
 crates/nlink/src/macros/mod.rs::resolve_genl_family
 crates/nlink/src/macros/mod.rs::resolve_genl_family_with_groups
-crates/nlink/src/netlink/action.rs::del_action
-crates/nlink/src/netlink/action.rs::get_action
 crates/nlink/src/netlink/addr.rs::del_address_v4
 crates/nlink/src/netlink/addr.rs::del_address_v6
 crates/nlink/src/netlink/addr.rs::flush_addresses_by_index

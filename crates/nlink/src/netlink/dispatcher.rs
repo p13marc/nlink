@@ -106,6 +106,12 @@ struct DispatcherInner {
     /// across an await.
     pending: Mutex<HashMap<u32, mpsc::UnboundedSender<Arc<Vec<u8>>>>>,
 
+    /// The requests that asked for their echo (`NLM_F_ECHO`, #1003): seq
+    /// to this socket's port id. The kernel sends an echo as the
+    /// notification it is, flagged as a multicast copy, so it is told
+    /// from other sockets' notifications by the two.
+    echoes: Mutex<HashMap<u32, u32>>,
+
     /// #134 — the background recv-driver task handle, spawned lazily
     /// on first dispatcher-mode use via [`Dispatcher::ensure_driver`].
     driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -170,6 +176,7 @@ impl Dispatcher {
             inner: Arc::new(DispatcherInner {
                 subscribers: RwLock::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
+                echoes: Mutex::new(HashMap::new()),
                 driver: Mutex::new(None),
                 shutdown: Notify::new(),
                 fatal: Mutex::new(None),
@@ -308,6 +315,17 @@ impl Dispatcher {
         }
     }
 
+    /// Route the echo of the request `seq`, sent from port `pid`, to that
+    /// request until [`forget_echo`](Self::forget_echo) (#1003).
+    pub(crate) fn expect_echo(&self, seq: u32, pid: u32) {
+        self.inner.echoes.lock().unwrap_or_else(|p| p.into_inner()).insert(seq, pid);
+    }
+
+    /// The request `seq` no longer waits for its echo.
+    pub(crate) fn forget_echo(&self, seq: u32) {
+        self.inner.echoes.lock().unwrap_or_else(|p| p.into_inner()).remove(&seq);
+    }
+
     /// Register interest in **several** seqs that share one response
     /// channel. Used by the batch path: it sends N messages with N
     /// distinct seqs in one `sendmsg` and collects their ACKs from a
@@ -363,7 +381,11 @@ impl Dispatcher {
             return;
         };
         let seq = header.nlmsg_seq;
-        if multicast {
+        // A request's echo is its own notification sent back to it: it
+        // goes to the request, not to the event streams (#1003).
+        let echo = multicast
+            && self.inner.echoes.lock().unwrap_or_else(|p| p.into_inner()).get(&seq) == Some(&header.nlmsg_pid);
+        if multicast && !echo {
             // Multicast notification. Feed both surfaces: the typed
             // `DispatcherEvent` broadcast (resync/ENOBUFS consumers) and
             // the raw-frame `event_listeners` (the `events()` streams).
