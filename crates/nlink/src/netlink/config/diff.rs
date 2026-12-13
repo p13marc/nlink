@@ -73,7 +73,12 @@ pub struct PlanOptions {
     /// - **Links and qdiscs are never purged** — deleting
     ///   interfaces is too destructive to infer; use the imperative
     ///   `Connection::del_link` / `del_qdisc` for those.
-    /// - **Neighbours, FDB entries, rules and nexthop objects are never
+    /// - **Rules**: every rule with the config's route protocol that no
+    ///   declared rule equals (#990). A declared rule carries that
+    ///   protocol (`boot` by default) and `ip rule add` leaves it
+    ///   `unspec`, so the protocol says whose a rule is. Until 0.34 a
+    ///   purge left rules alone.
+    /// - **Neighbours, FDB entries and nexthop objects are never
     ///   purged** (#516): one the previous config declared goes through
     ///   [`Self::previous`].
     pub purge: bool,
@@ -1394,11 +1399,7 @@ impl Snapshot {
         tree_links.sort_unstable();
         tree_links.dedup();
         snapshot.read_tc(conn, tree_links).await?;
-        if config
-            .links
-            .iter()
-            .any(|l| l.port.as_ref().is_some_and(|p| p.vlans.is_some()))
-        {
+        if config.links.iter().any(|l| l.declared_vlans().is_some()) {
             snapshot.bridge_vlans = conn.get_bridge_vlans_dump().await?;
         }
         if !config.neighbours.is_empty()
@@ -1414,7 +1415,12 @@ impl Snapshot {
                 snapshot.bridge_vlans = conn.get_bridge_vlans_dump().await?;
             }
         }
-        if !config.rules.is_empty() || opts.previous.as_ref().is_some_and(|p| !p.rules.is_empty()) {
+        // A purge looks for the config's rules even when it declares none:
+        // the last one to leave the declaration is one of them (#990).
+        if opts.purge
+            || !config.rules.is_empty()
+            || opts.previous.as_ref().is_some_and(|p| !p.rules.is_empty())
+        {
             snapshot.rules = conn.get_rules().await?;
         }
         let wants_nexthops = |c: &NetworkConfig| {
@@ -2163,23 +2169,23 @@ fn diff_nexthops(
 /// with only the selectors and actions [`DeclaredRule`] has.
 pub(crate) fn rule_from_live(r: &RuleMessage) -> Option<DeclaredRule> {
     use crate::netlink::types::rule::FibRuleAction as A;
+    let l3mdev = r.l3mdev().is_some_and(|on| on != 0);
     let action = match r.action() {
+        A::ToTbl if l3mdev => RuleAction::L3mdev,
         A::ToTbl => RuleAction::Table(r.table_id()),
         A::Blackhole => RuleAction::Blackhole,
         A::Unreachable => RuleAction::Unreachable,
         A::Prohibit => RuleAction::Prohibit,
+        A::Goto => RuleAction::Goto(r.goto()?),
         _ => return None,
     };
-    // What a declaration has no word for makes another rule (#793): a TOS,
-    // realms (`FRA_FLOW`) or a suppressed interface group read back
-    // without it would pass for the declared rule, which does not exist.
-    if r.goto().is_some()
-        || r.tun_id().is_some()
-        || r.uid_range().is_some()
-        || r.l3mdev().is_some()
-        || r.header.tos != 0
+    // What a declaration has no word for makes another rule (#793):
+    // realms (`FRA_FLOW`), a tunnel id, or `l3mdev` beside a drop action
+    // read back without it would pass for the declared rule, which does
+    // not exist.
+    if r.tun_id().is_some()
+        || (l3mdev && action != RuleAction::L3mdev)
         || r.flow().is_some_and(|f| f != 0)
-        || r.suppress_ifgroup().is_some_and(|g| g != u32::MAX)
     {
         return None;
     }
@@ -2200,6 +2206,9 @@ pub(crate) fn rule_from_live(r: &RuleMessage) -> Option<DeclaredRule> {
         invert: r.is_invert(),
         // The kernel reports -1 for "not set" (`ip rule` shows none).
         suppress_prefixlen: r.suppress_prefixlen().filter(|l| *l != u32::MAX),
+        suppress_ifgroup: r.suppress_ifgroup().filter(|g| *g != u32::MAX),
+        tos: Some(r.header.tos).filter(|tos| *tos != 0),
+        uid_range: r.uid_range().map(|u| (u.start, u.end)),
         action,
     })
 }
@@ -2224,6 +2233,8 @@ pub(crate) fn normal_rule(r: &DeclaredRule) -> DeclaredRule {
         r.fwmask = None;
     }
     r.ipv6 = r.is_ipv6();
+    // A TOS of 0 is none.
+    r.tos = r.tos.filter(|tos| *tos != 0);
     r.from = r.from.filter(|(_, len)| *len != 0);
     r.to = r.to.filter(|(_, len)| *len != 0);
     r
@@ -2242,6 +2253,12 @@ pub(crate) async fn rule_present(
 /// The declared rules against the kernel's (#516). Only a rule with the
 /// config's protocol is the config's: one another tool added — `ip rule
 /// add` leaves it `unspec` — is another rule to the kernel, however alike.
+///
+/// A purge removes every rule with that protocol that no declared rule
+/// equals (#990): the protocol is the ownership mark, as a route's is, so
+/// a rule that left the declaration goes without the previous config.
+/// One with a selector a declaration has no word for is left: it cannot
+/// be named in a delete.
 fn diff_rules(config: &NetworkConfig, snapshot: &Snapshot, opts: &PlanOptions, diff: &mut ConfigDiff) {
     let ours = u8::from(config.routes_protocol());
     let live = live_rules(&snapshot.rules, ours);
@@ -2256,11 +2273,20 @@ fn diff_rules(config: &NetworkConfig, snapshot: &Snapshot, opts: &PlanOptions, d
             diff.rules_to_remove.push(prev.clone());
         }
     }
+    if opts.purge {
+        for rule in live {
+            let declared = config.rules.iter().any(|r| normal(r) == rule);
+            let queued = diff.rules_to_remove.iter().any(|r| normal(r) == rule);
+            if !declared && !queued {
+                diff.rules_to_remove.push(rule);
+            }
+        }
+    }
 }
 
-/// A declared port's VLANs against the port's (#516): the change lines,
-/// and the declared set the apply makes the port's. A link the apply
-/// creates gets them at create.
+/// A declared port's VLANs against the port's (#516), or a bridge's own
+/// against the bridge's (#992): the change lines, and the declared set the
+/// apply makes the device's. A link the apply creates gets them at create.
 fn diff_port_vlans(
     config: &NetworkConfig,
     link_by_name: &HashMap<&str, &LinkMessage>,
@@ -2268,7 +2294,7 @@ fn diff_port_vlans(
     diff: &mut ConfigDiff,
 ) {
     for declared in &config.links {
-        let Some(want) = declared.port.as_ref().and_then(|p| p.vlans.as_ref()) else {
+        let Some(want) = declared.declared_vlans() else {
             continue;
         };
         let Some(link) = link_by_name.get(declared.name.as_str()) else {
@@ -2676,7 +2702,7 @@ fn new_peer_changes(declared: &DeclaredLink, bonds: &HashSet<&str>) -> LinkChang
             .as_ref()
             .map(|p| p.to_config())
             .filter(|c| !c.is_empty()),
-        port_vlans: declared.port.as_ref().and_then(|p| p.vlans.clone()),
+        port_vlans: declared.declared_vlans().cloned(),
         ..LinkChanges::declaring(&declared.attrs)
     }
 }
@@ -3260,7 +3286,7 @@ fn diff_routes(
         let foreign = current_by_key.get(&key).and_then(|kernel_routes| {
             kernel_routes.iter().find(|r| {
                 r.priority().unwrap_or(0) == slot
-                    && r.header.rtm_tos == 0
+                    && r.header.rtm_tos == declared.attrs.tos.unwrap_or(0)
                     && !config.owns_route_protocol(r.protocol())
             })
         });
@@ -3274,7 +3300,9 @@ fn diff_routes(
                 let replaced = current_by_key.get(&key).and_then(|kernel_routes| {
                     kernel_routes
                         .iter()
-                        .find(|r| r.priority().unwrap_or(0) == slot && r.header.rtm_tos == 0)
+                        .find(|r| {
+                            r.priority().unwrap_or(0) == slot && r.header.rtm_tos == declared.attrs.tos.unwrap_or(0)
+                        })
                         .and_then(|r| Some((declared_from_live(r, ifindex_to_name)?, r.protocol(), route_lost(r))))
                 });
                 if let Some((replaced, protocol, lost)) = replaced {
@@ -3366,15 +3394,17 @@ fn diff_routes(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let carried = declared_here.iter().any(|d| route_matches(d, oif_of(d), &resolve, r));
+        // The same slot: metric and TOS.
+        let same_tos = |d: &DeclaredRoute| d.attrs.tos.unwrap_or(0) == r.header.rtm_tos;
         let replaced = declared_here
             .iter()
-            .any(|d| kernel_metric(d) == r.priority().unwrap_or(0));
+            .any(|d| same_tos(d) && kernel_metric(d) == r.priority().unwrap_or(0));
         if carried || replaced {
             continue;
         }
         let superseded = declared_here
             .iter()
-            .any(|d| route_matches_but_metric(d, oif_of(d), &resolve, r));
+            .any(|d| same_tos(d) && route_matches_but_metric(d, oif_of(d), &resolve, r));
         // The caller's own tables are never purged (#513).
         let purged = purge && purgeable_route(r, &tables, config) && !opts.owns_table(r.table_id());
         // Declared before, not now: it goes, wherever its table (#512).
@@ -3395,9 +3425,10 @@ fn diff_routes(
 }
 
 /// What a kernel route has that its declaration cannot say (#783): a
-/// metric past the six a declaration has, locked metrics, a congestion
-/// control, realms, an encap other than MPLS, an IPv6 router preference or
-/// expiry. Read back without it, the route is put back as another; a
+/// metric past the six a declaration has, an encap other than MPLS, an
+/// IPv6 router preference, a next hop's own encap or realms. (Locks, the
+/// congestion control, realms, the TOS and an expiry are declared since
+/// #994.) Read back without it, the route is put back as another; a
 /// replace that sends none of it drops it. `None` when there is nothing.
 pub(crate) fn route_lost(r: &RouteMessage) -> Option<String> {
     let mut what: Vec<&str> = Vec::new();
@@ -3417,14 +3448,10 @@ pub(crate) fn route_lost(r: &RouteMessage) -> Option<String> {
             }
         }
     }
-    if r.metrics_lock().is_some_and(|l| l != 0) {
-        what.push("locked metrics");
-    }
-    if r.congctl().is_some() {
-        what.push("a congestion control");
-    }
-    if r.flow().is_some_and(|f| f != 0) {
-        what.push("realms");
+    // A lock on something that is no metric.
+    let metrics = crate::netlink::route::RouteMetric::ALL.iter().fold(0, |mask, m| mask | m.lock_bit());
+    if r.metrics_lock().is_some_and(|l| l & !metrics != 0) {
+        what.push("a locked attribute that is no metric");
     }
     // Through a nexthop object, the encap dumped is the object's (#769).
     const LWTUNNEL_ENCAP_MPLS: u16 = 1;
@@ -3434,9 +3461,6 @@ pub(crate) fn route_lost(r: &RouteMessage) -> Option<String> {
     // `ICMPV6_ROUTER_PREF_MEDIUM` is 0, and every IPv6 route reports one.
     if r.pref().is_some_and(|p| p != 0) {
         what.push("a router preference");
-    }
-    if r.expires().is_some_and(|e| e != 0) {
-        what.push("an expiry");
     }
     let hops = r.multipath().unwrap_or_default();
     if r.nh_id().is_none() && hops.iter().any(|h| h.encap_type.is_some()) {
@@ -3512,6 +3536,10 @@ pub(super) fn declared_from_live(
                     onlink: h.flags & crate::netlink::route::rtnh_flags::ONLINK != 0,
                 })
                 .collect(),
+            tos: Some(r.header.rtm_tos).filter(|t| *t != 0),
+            realm: r.flow().map(|f| f as u16).filter(|f| *f != 0),
+            realm_from: r.flow().map(|f| (f >> 16) as u16).filter(|f| *f != 0),
+            expires: r.expires().filter(|e| *e != 0),
             ..Default::default()
         }
         .with_metrics(r.metrics()),
@@ -3557,6 +3585,21 @@ pub(crate) fn route_text(route: &DeclaredRoute) -> String {
         if let Some(v) = value {
             out.push_str(&format!(" {name} {v}"));
         }
+    }
+    for m in crate::netlink::route::RouteMetric::from_lock_mask(a.lock) {
+        out.push_str(&format!(" lock {}", m.name()));
+    }
+    if let Some(c) = &a.congctl {
+        out.push_str(&format!(" congctl {c}"));
+    }
+    if let Some(t) = a.tos {
+        out.push_str(&format!(" tos {t:#04x}"));
+    }
+    if a.realms() != 0 {
+        out.push_str(&format!(" realm {}/{}", a.realm_from.unwrap_or(0), a.realm.unwrap_or(0)));
+    }
+    if let Some(e) = a.expires {
+        out.push_str(&format!(" expires {e}"));
     }
     out
 }
@@ -3607,9 +3650,9 @@ fn route_matches(
     // apply.
     route_matches_but_metric(declared, declared_oif, resolve, r)
         && kernel_metric(declared) == r.priority().unwrap_or(0)
-        // A declared route has no TOS, so it is installed with 0; one with
-        // a TOS routes only that traffic, and is another route (#793).
-        && r.header.rtm_tos == 0
+        // The TOS is part of the key: a route with one routes only that
+        // traffic, and is another route than the one with none (#793).
+        && r.header.rtm_tos == declared.attrs.tos.unwrap_or(0)
         && route_attrs_match(declared, r)
 }
 
@@ -3633,6 +3676,11 @@ fn route_attrs_match(declared: &DeclaredRoute, r: &RouteMessage) -> bool {
         && a.scope.is_none_or(|s| s == r.scope())
         && (a.mtu, a.advmss, a.window) == (live.mtu, live.advmss, live.window)
         && (a.initcwnd, a.initrwnd, a.hoplimit) == (live.initcwnd, live.initrwnd, live.hoplimit)
+        // #994. The kernel counts an expiry down: set or not is what a
+        // declaration can hold it to.
+        && (a.lock, &a.congctl) == (live.lock, &live.congctl)
+        && a.realms() == r.flow().unwrap_or(0)
+        && a.expires.is_some() == r.expires().is_some_and(|e| e != 0)
 }
 
 fn route_matches_but_metric(
@@ -4109,6 +4157,11 @@ mod tests {
                     local: None,
                     port: None,
                     underlay_dev: Some("eth0".into()),
+                    ttl: None,
+                    tos: None,
+                    learning: None,
+                    external: None,
+                    vnifilter: None,
                 },
             ),
             declared("eth0", DeclaredLinkType::Dummy),

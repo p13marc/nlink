@@ -145,6 +145,29 @@ impl NetworkConfig {
             if let Some(why) = r.gateway_family_mismatch() {
                 errors.push(ValidationErrorInfo::new(at(), why));
             }
+            // What one family has and the other ignores or refuses (#994):
+            // sent anyway, it would never read back.
+            let a = &r.attrs;
+            if r.destination.is_ipv6() {
+                if a.tos.is_some() {
+                    errors.push(ValidationErrorInfo::new(at(), "tos: an IPv6 route has none"));
+                }
+                if a.realm.is_some() || a.realm_from.is_some() {
+                    errors.push(ValidationErrorInfo::new(at(), "realm: an IPv6 route has none"));
+                }
+            } else if a.expires.is_some() {
+                errors.push(ValidationErrorInfo::new(at(), "expires: an IPv4 route does not expire"));
+            }
+            if a.tos.is_some_and(|t| t & 0x03 != 0) {
+                errors.push(ValidationErrorInfo::new(at(), "tos: the two ECN bits must be 0"));
+            }
+            if a.expires == Some(0) {
+                errors.push(ValidationErrorInfo::new(at(), "expires 0: a route that is gone at once"));
+            }
+            // `TCP_CA_NAME_MAX` is 16, with the NUL.
+            if a.congctl.as_ref().is_some_and(|c| c.is_empty() || c.len() > 15) {
+                errors.push(ValidationErrorInfo::new(at(), "congctl: a name of 1 to 15 bytes"));
+            }
             // `rtnh_hops` is a u8, the weight less one (#783). The builder
             // reads 0 as 1; JSON has to say it, or the 0 is sent as 1 and
             // never matches what is read back (#936).
@@ -332,6 +355,21 @@ impl NetworkConfig {
                     bad(format!("{what} {a}-{b} runs backwards"));
                 }
             }
+            if let Some((a, b)) = r.uid_range
+                && a > b
+            {
+                bad(format!("uid-range {a}-{b} runs backwards"));
+            }
+            if let Some(tos) = r.tos
+                && tos & 0x3 != 0
+            {
+                bad(format!("tos {tos:#x}: the two ECN bits must be 0"));
+            }
+            if let RuleAction::Goto(target) = r.action
+                && target <= r.priority
+            {
+                bad(format!("goto {target}: the target must be after the rule; the kernel refuses a backward goto"));
+            }
             if self.rules[..i].contains(r) {
                 bad("declared twice".into());
             }
@@ -437,18 +475,22 @@ impl NetworkConfig {
                     _ => {}
                 }
             }
-            if let Some(vlans) = l.port.as_ref().and_then(|p| p.vlans.as_ref()) {
+            for (whose, vlans) in [
+                ("port", l.port.as_ref().and_then(|p| p.vlans.as_ref())),
+                ("bridge", l.bridge.as_ref().and_then(|b| b.vlans.as_ref())),
+            ] {
+                let Some(vlans) = vlans else { continue };
                 let mut seen = std::collections::HashSet::new();
                 for v in vlans {
                     if !(1..=4094).contains(&v.vid) || !seen.insert(v.vid) {
                         errors.push(ValidationErrorInfo::new(
                             at(),
-                            format!("port vlan {}: 1 to 4094, once each", v.vid),
+                            format!("{whose} vlan {}: 1 to 4094, once each", v.vid),
                         ));
                     }
                 }
                 if vlans.iter().filter(|v| v.pvid).count() > 1 {
-                    errors.push(ValidationErrorInfo::new(at(), "a port has one PVID"));
+                    errors.push(ValidationErrorInfo::new(at(), format!("a {whose} has one PVID")));
                 }
             }
             // The kernel gives every namespace a fallback device per tunnel
@@ -616,6 +658,18 @@ impl NetworkConfig {
                     ));
                 }
             }
+            if let DeclaredLinkType::Vxlan {
+                vnifilter: Some(true),
+                external,
+                ..
+            } = &l.link_type
+                && *external != Some(true)
+            {
+                errors.push(ValidationErrorInfo::new(
+                    format!("links.{}", l.name),
+                    "vnifilter is valid in external mode only; declare `external` too",
+                ));
+            }
             match &l.link_type {
                 DeclaredLinkType::Vxlan { vni, .. } if *vni >= 1 << 24 => {
                     errors.push(ValidationErrorInfo::new(
@@ -692,11 +746,12 @@ impl NetworkConfig {
                 r.prefix_len,
                 r.table.unwrap_or(254),
                 super::diff::kernel_metric(r),
+                r.attrs.tos.unwrap_or(0),
             );
             if !routes.insert(key) {
                 errors.push(ValidationErrorInfo::new(
                     format!("routes.{}/{}", r.destination, r.prefix_len),
-                    "declared more than once with the same table and metric",
+                    "declared more than once with the same table, metric and TOS",
                 ));
             }
         }
@@ -1161,9 +1216,10 @@ impl NetworkConfig {
     /// rule another tool added — `ip rule add` leaves the protocol
     /// `unspec` — as a rule of its own, and a delete that names the
     /// protocol removes only this one. A rule goes when it leaves the
-    /// config, through [`PlanOptions::previous`](super::PlanOptions::previous);
-    /// a purge leaves rules alone. Rules name devices, so a recreated link
-    /// keeps its rules.
+    /// config: through [`PlanOptions::previous`](super::PlanOptions::previous),
+    /// or under [`PlanOptions::purge`](super::PlanOptions::purge), which
+    /// removes every rule with the config's protocol that is not declared
+    /// (#990). Rules name devices, so a recreated link keeps its rules.
     ///
     /// ```
     /// use nlink::netlink::config::NetworkConfig;
@@ -1172,7 +1228,11 @@ impl NetworkConfig {
     /// let config = NetworkConfig::new()
     ///     .rule(100, |r| r.from(Ipv4Addr::new(10, 0, 0, 0), 8).table(100))
     ///     .rule(110, |r| r.invert().fwmark(0xca6c).table(51820))
-    ///     .rule(120, |r| r.table(254).suppress_prefixlen(0));
+    ///     .rule(120, |r| r.table(254).suppress_prefixlen(0))
+    ///     // One rule for every VRF, and the selectors `ip rule` has (#991).
+    ///     .rule(1000, |r| r.l3mdev())
+    ///     .rule(130, |r| r.uid_range(1000, 1999).tos(0x10).table(200))
+    ///     .rule(140, |r| r.fwmark(0x1).goto(1000));
     /// config.validate().unwrap();
     /// ```
     pub fn rule(mut self, priority: u32, f: impl FnOnce(PolicyRuleBuilder) -> PolicyRuleBuilder) -> Self {
@@ -1191,6 +1251,9 @@ impl NetworkConfig {
                 dport: None,
                 invert: false,
                 suppress_prefixlen: None,
+                suppress_ifgroup: None,
+                tos: None,
+                uid_range: None,
                 action: RuleAction::Table(254),
             },
         });
@@ -1475,9 +1538,41 @@ pub struct BridgeOptions {
     )]
     #[cfg_attr(feature = "schemars", schemars(with = "Option<String>"))]
     pub(crate) max_age: Option<std::time::Duration>,
+    /// The bridge's own VLANs, as against its ports': exactly these, when
+    /// declared (#992). One the bridge has and this does not name is
+    /// removed, the default PVID a bridge is created with included.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) vlans: Option<Vec<PortVlan>>,
 }
 
 impl BridgeOptions {
+    /// A VLAN the bridge itself is a tagged member of (`bridge vlan add dev
+    /// br0 vid V self`): what its own traffic, and a VLAN device on top of
+    /// it, need on a VLAN-filtering bridge.
+    ///
+    /// Declaring one VLAN declares the set: the bridge's VLANs become
+    /// exactly the declared ones, so name the PVID too
+    /// ([`pvid`](Self::pvid)) if the bridge is to keep one.
+    pub fn vlan(self, vid: u16) -> Self {
+        self.vlan_with(PortVlan::new(vid, false, false))
+    }
+
+    /// A VLAN that leaves the bridge untagged.
+    pub fn untagged(self, vid: u16) -> Self {
+        self.vlan_with(PortVlan::new(vid, false, true))
+    }
+
+    /// The bridge's own PVID, leaving untagged.
+    pub fn pvid(self, vid: u16) -> Self {
+        self.vlan_with(PortVlan::new(vid, true, true))
+    }
+
+    /// A VLAN of the bridge with the flags given.
+    pub fn vlan_with(mut self, vlan: PortVlan) -> Self {
+        self.vlans.get_or_insert_with(Vec::new).push(vlan);
+        self
+    }
+
     /// VLAN filtering on or off.
     pub fn vlan_filtering(mut self, on: bool) -> Self {
         self.vlan_filtering = Some(on);
@@ -1550,6 +1645,8 @@ pub struct PortOptions {
     pub(crate) bpdu_guard: Option<bool>,
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub(crate) root_block: Option<bool>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) vlan_tunnel: Option<bool>,
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub(crate) cost: Option<u32>,
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
@@ -1630,7 +1727,10 @@ impl PortOptions {
         /// BPDU guard.
         bpdu_guard,
         /// Root block.
-        root_block
+        root_block,
+        /// VLAN-to-tunnel mapping: what a VXLAN port needs before a VLAN
+        /// can be mapped to a VNI (#992).
+        vlan_tunnel
     );
 
     /// The STP path cost.
@@ -1679,6 +1779,7 @@ impl PortOptions {
             proxy_arp: self.proxy_arp,
             bpdu_guard: self.bpdu_guard,
             root_block: self.root_block,
+            vlan_tunnel: self.vlan_tunnel,
             cost: self.cost,
             priority: self.priority,
             ..Default::default()
@@ -1751,6 +1852,15 @@ impl LinkAttrs {
 }
 
 impl DeclaredLink {
+    /// The VLAN set declared for the link: a bridge port's, or a bridge's
+    /// own (#992). A link is one or the other, never both.
+    pub(crate) fn declared_vlans(&self) -> Option<&Vec<PortVlan>> {
+        self.port
+            .as_ref()
+            .and_then(|p| p.vlans.as_ref())
+            .or_else(|| self.bridge.as_ref().and_then(|b| b.vlans.as_ref()))
+    }
+
     /// Why the declared MAC address cannot go on this kind of link: an
     /// ovpn link, or a netkit link in L3 mode, has no hardware address.
     pub(crate) fn unaddressable_mac(&self) -> Option<&'static str> {
@@ -1981,6 +2091,24 @@ pub enum DeclaredLinkType {
         /// Underlay parent device by name
         /// (`IFLA_VXLAN_LINK`).
         underlay_dev: Option<String>,
+        /// The TTL of the outer header (`ttl`); unset is the kernel's and
+        /// not compared, like the four below (#993).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        ttl: Option<u8>,
+        /// The TOS of the outer header (`tos`).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        tos: Option<u8>,
+        /// Learn remote MACs from what arrives (`learning`).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        learning: Option<bool>,
+        /// Metadata mode (`external`): the VNI comes with each packet.
+        /// Fixed at creation, so a change recreates the link.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        external: Option<bool>,
+        /// Per-VNI filtering (`vnifilter`), in metadata mode only. Fixed
+        /// at creation.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        vnifilter: Option<bool>,
     },
     /// Macvlan interface.
     Macvlan { parent: String, mode: MacvlanMode },
@@ -2535,7 +2663,69 @@ impl LinkBuilder {
             local: None,
             port: None,
             underlay_dev: None,
+            ttl: None,
+            tos: None,
+            learning: None,
+            external: None,
+            vnifilter: None,
         };
+        self
+    }
+
+    /// Set the TTL of a VXLAN's outer header (`ip link … type vxlan ttl`).
+    /// Changed in place.
+    pub fn vxlan_ttl(mut self, value: u8) -> Self {
+        if let DeclaredLinkType::Vxlan { ttl, .. } = &mut self.link_type {
+            *ttl = Some(value);
+        } else {
+            self.wrong_kind("vxlan_ttl", "vxlan");
+        }
+        self
+    }
+
+    /// Set the TOS of a VXLAN's outer header (`tos`). Changed in place.
+    pub fn vxlan_tos(mut self, value: u8) -> Self {
+        if let DeclaredLinkType::Vxlan { tos, .. } = &mut self.link_type {
+            *tos = Some(value);
+        } else {
+            self.wrong_kind("vxlan_tos", "vxlan");
+        }
+        self
+    }
+
+    /// Whether a VXLAN learns remote MACs from what arrives (`learning` /
+    /// `nolearning`). Changed in place.
+    pub fn vxlan_learning(mut self, on: bool) -> Self {
+        if let DeclaredLinkType::Vxlan { learning, .. } = &mut self.link_type {
+            *learning = Some(on);
+        } else {
+            self.wrong_kind("vxlan_learning", "vxlan");
+        }
+        self
+    }
+
+    /// A VXLAN in metadata mode (`external`): the VNI and the remote come
+    /// with each packet, from a route's encap or a bridge port's
+    /// VLAN-to-VNI mapping. Declare it with VNI 0, as `ip link add …
+    /// external` creates it. The kernel fixes the mode at creation, so a
+    /// change recreates the link.
+    pub fn vxlan_external(mut self, on: bool) -> Self {
+        if let DeclaredLinkType::Vxlan { external, .. } = &mut self.link_type {
+            *external = Some(on);
+        } else {
+            self.wrong_kind("vxlan_external", "vxlan");
+        }
+        self
+    }
+
+    /// Per-VNI filtering on a VXLAN in metadata mode (`vnifilter`, Linux
+    /// 5.18). Fixed at creation.
+    pub fn vxlan_vnifilter(mut self, on: bool) -> Self {
+        if let DeclaredLinkType::Vxlan { vnifilter, .. } = &mut self.link_type {
+            *vnifilter = Some(on);
+        } else {
+            self.wrong_kind("vxlan_vnifilter", "vxlan");
+        }
         self
     }
 
@@ -3709,6 +3899,17 @@ pub struct DeclaredRule {
     /// (`suppress_prefixlength`).
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub suppress_prefixlen: Option<u32>,
+    /// Ignore a lookup whose route leaves through a device of this group
+    /// (`suppress_ifgroup`).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub suppress_ifgroup: Option<u32>,
+    /// The TOS / DS field to match (`tos`). The two ECN bits are 0.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub tos: Option<u8>,
+    /// The uids of the sending socket's owner, `[first, last]`
+    /// (`uidrange`).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub uid_range: Option<(u32, u32)>,
     /// What it does.
     pub action: RuleAction,
 }
@@ -3728,6 +3929,13 @@ pub enum RuleAction {
     Unreachable,
     /// Drop with ICMP prohibited.
     Prohibit,
+    /// Continue at the rule with this priority, which is after this one
+    /// (`goto`).
+    Goto(u32),
+    /// For a packet on a device of an L3 master device (a VRF), look that
+    /// device's table up (`l3mdev`): what a VRF setup needs in place of
+    /// one rule per VRF.
+    L3mdev,
 }
 
 impl DeclaredRule {
@@ -3764,6 +3972,12 @@ impl std::fmt::Display for DeclaredRule {
         if let Some(oif) = &self.oif {
             write!(f, " oif {oif}")?;
         }
+        if let Some(tos) = self.tos {
+            write!(f, " tos {tos:#x}")?;
+        }
+        if let Some((a, b)) = self.uid_range {
+            write!(f, " uidrange {a}-{b}")?;
+        }
         if let Some(p) = self.ipproto {
             write!(f, " ipproto {p}")?;
         }
@@ -3779,9 +3993,14 @@ impl std::fmt::Display for DeclaredRule {
             RuleAction::Blackhole => f.write_str(" blackhole")?,
             RuleAction::Unreachable => f.write_str(" unreachable")?,
             RuleAction::Prohibit => f.write_str(" prohibit")?,
+            RuleAction::Goto(target) => write!(f, " goto {target}")?,
+            RuleAction::L3mdev => f.write_str(" lookup [l3mdev-table]")?,
         }
         if let Some(len) = self.suppress_prefixlen {
             write!(f, " suppress_prefixlength {len}")?;
+        }
+        if let Some(group) = self.suppress_ifgroup {
+            write!(f, " suppress_ifgroup {group}")?;
         }
         Ok(())
     }
@@ -3889,6 +4108,39 @@ impl PolicyRuleBuilder {
     /// Drop with ICMP prohibited.
     pub fn prohibit(mut self) -> Self {
         self.rule.action = RuleAction::Prohibit;
+        self
+    }
+
+    /// Continue at the rule with priority `target`, which must be after
+    /// this one; it need not be declared.
+    pub fn goto(mut self, target: u32) -> Self {
+        self.rule.action = RuleAction::Goto(target);
+        self
+    }
+
+    /// For a packet on a device that belongs to a VRF, look the VRF's
+    /// table up (`ip rule add l3mdev`). One such rule serves every VRF.
+    pub fn l3mdev(mut self) -> Self {
+        self.rule.action = RuleAction::L3mdev;
+        self
+    }
+
+    /// Ignore a lookup whose route leaves through a device of `group`.
+    pub fn suppress_ifgroup(mut self, group: u32) -> Self {
+        self.rule.suppress_ifgroup = Some(group);
+        self
+    }
+
+    /// Match the TOS / DS field. The two ECN bits must be 0.
+    pub fn tos(mut self, tos: u8) -> Self {
+        self.rule.tos = Some(tos);
+        self
+    }
+
+    /// Match the sending socket's owner: a uid from `first` to `last`,
+    /// both included.
+    pub fn uid_range(mut self, first: u32, last: u32) -> Self {
+        self.rule.uid_range = Some((first, last));
         self
     }
 }
@@ -4473,6 +4725,20 @@ pub(crate) struct RouteAttrs {
     pub(crate) initcwnd: Option<u32>,
     pub(crate) initrwnd: Option<u32>,
     pub(crate) hoplimit: Option<u32>,
+    /// The metrics locked (`mtu lock 1400`), as `RTAX_LOCK` has them: a
+    /// bit per metric; 0 for none (#994).
+    pub(crate) lock: u32,
+    /// The congestion control (`congctl`).
+    pub(crate) congctl: Option<String>,
+    /// The TOS an IPv4 route is for (`tos`); part of its key, so a route
+    /// with one sits next to the route with none.
+    pub(crate) tos: Option<u8>,
+    /// An IPv4 route's realms (`realm FROM/TO`): destination, source.
+    pub(crate) realm: Option<u16>,
+    pub(crate) realm_from: Option<u16>,
+    /// The seconds an IPv6 route is installed for (`expires`). The kernel
+    /// counts them down, so it is compared as set or not.
+    pub(crate) expires: Option<u32>,
     /// The nexthop object the route goes through (`nhid`, `RTA_NH_ID`),
     /// in place of a gateway and device.
     pub(crate) nhid: Option<u32>,
@@ -4584,18 +4850,29 @@ impl RouteAttrs {
             initcwnd: self.initcwnd,
             initrwnd: self.initrwnd,
             hoplimit: self.hoplimit,
+            lock: (self.lock != 0).then_some(self.lock),
+            congctl: self.congctl.clone(),
             ..Default::default()
         };
         (m != crate::netlink::route::RouteMetrics::default()).then_some(m)
     }
 
-    /// The six metrics a declaration has, from a route's metrics.
+    /// The six metrics a declaration has, the locks and the congestion
+    /// control, from a route's metrics.
     pub(crate) fn with_metrics(mut self, m: Option<&crate::netlink::route::RouteMetrics>) -> Self {
         if let Some(m) = m {
             (self.mtu, self.advmss, self.window) = (m.mtu, m.advmss, m.window);
             (self.initcwnd, self.initrwnd, self.hoplimit) = (m.initcwnd, m.initrwnd, m.hoplimit);
+            self.lock = m.lock.unwrap_or(0);
+            self.congctl.clone_from(&m.congctl);
         }
         self
+    }
+
+    /// `RTA_FLOW`: the source realm in the high half, the destination
+    /// realm in the low; 0 for none.
+    pub(crate) fn realms(&self) -> u32 {
+        u32::from(self.realm_from.unwrap_or(0)) << 16 | u32::from(self.realm.unwrap_or(0))
     }
 }
 
@@ -4652,6 +4929,24 @@ struct RouteRepr {
     /// Hop limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hoplimit: Option<u32>,
+    /// The metrics locked against change, by name (`["mtu"]` is `mtu lock`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lock: Vec<crate::netlink::route::RouteMetric>,
+    /// The congestion control for connections over the route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    congctl: Option<String>,
+    /// The TOS an IPv4 route is for; part of its key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tos: Option<u8>,
+    /// An IPv4 route's destination realm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    realm: Option<u16>,
+    /// An IPv4 route's source realm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    realm_from: Option<u16>,
+    /// The seconds an IPv6 route is installed for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires: Option<u32>,
     /// The nexthop object it goes through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nhid: Option<u32>,
@@ -4715,6 +5010,12 @@ impl From<DeclaredRoute> for RouteRepr {
             initcwnd: a.initcwnd,
             initrwnd: a.initrwnd,
             hoplimit: a.hoplimit,
+            lock: crate::netlink::route::RouteMetric::from_lock_mask(a.lock),
+            congctl: a.congctl,
+            tos: a.tos,
+            realm: a.realm,
+            realm_from: a.realm_from,
+            expires: a.expires,
             nhid: a.nhid,
             nexthops: a.multipath,
             encap_mpls: a.mpls_encap,
@@ -4793,6 +5094,12 @@ impl TryFrom<RouteRepr> for DeclaredRoute {
                 initcwnd: r.initcwnd,
                 initrwnd: r.initrwnd,
                 hoplimit: r.hoplimit,
+                lock: r.lock.iter().fold(0, |mask, m| mask | m.lock_bit()),
+                congctl: r.congctl,
+                tos: r.tos,
+                realm: r.realm,
+                realm_from: r.realm_from,
+                expires: r.expires,
                 nhid: r.nhid,
                 multipath: r.nexthops,
                 mpls_encap: r.encap_mpls,
@@ -5128,6 +5435,55 @@ impl RouteBuilder {
     /// The hop limit (`hoplimit`).
     pub fn hoplimit(mut self, hoplimit: u32) -> Self {
         self.attrs.hoplimit = Some(hoplimit);
+        self
+    }
+
+    /// Lock a metric against change (`ip route … mtu lock 1400` is
+    /// `.mtu(1400).lock(RouteMetric::Mtu)`).
+    pub fn lock(mut self, metric: crate::netlink::route::RouteMetric) -> Self {
+        self.attrs.lock |= metric.lock_bit();
+        self
+    }
+
+    /// Lock the MTU: no path MTU discovery over the route.
+    pub fn lock_mtu(self) -> Self {
+        self.lock(crate::netlink::route::RouteMetric::Mtu)
+    }
+
+    /// The congestion control for connections over the route (`congctl`).
+    /// The kernel refuses one it does not have.
+    pub fn congctl(mut self, name: &str) -> Self {
+        self.attrs.congctl = Some(name.to_string());
+        self
+    }
+
+    /// The TOS the route is for (`tos`), IPv4 only. It is part of the
+    /// route's key: the route carries only packets with that TOS, next to
+    /// a route with none to the same destination. The ECN bits are 0.
+    pub fn tos(mut self, tos: u8) -> Self {
+        self.attrs.tos = Some(tos);
+        self
+    }
+
+    /// The route's realm (`realm`), IPv4 only: what the `route` classifier
+    /// and `nft meta rtclassid` match.
+    pub fn realm(mut self, to: u16) -> Self {
+        self.attrs.realm = Some(to);
+        self
+    }
+
+    /// The source realm (`realm FROM/TO`), IPv4 only.
+    pub fn realm_from(mut self, from: u16) -> Self {
+        self.attrs.realm_from = Some(from);
+        self
+    }
+
+    /// Install an IPv6 route for that many seconds (`expires`). The kernel
+    /// counts them down and removes the route, so the diff compares
+    /// whether the route expires, not when: a route that is gone is added
+    /// again by the next apply, and one still there keeps its clock.
+    pub fn expires(mut self, seconds: u32) -> Self {
+        self.attrs.expires = Some(seconds);
         self
     }
 
@@ -6060,6 +6416,7 @@ mod plan_190_tests {
                 local,
                 port,
                 underlay_dev,
+                ..
             } => {
                 assert_eq!(vni, 42);
                 assert!(remote.is_none());
@@ -6088,6 +6445,7 @@ mod plan_190_tests {
                 local,
                 port,
                 underlay_dev,
+                ..
             } => {
                 assert_eq!(vni, 100);
                 assert_eq!(remote, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));

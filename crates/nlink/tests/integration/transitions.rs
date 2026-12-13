@@ -1232,6 +1232,129 @@ async fn route_attributes_change_in_place() -> nlink::Result<()> {
     .await
 }
 
+/// #994: a route's TOS, realms, metric locks and congestion control, and
+/// an IPv6 route's expiry, declared and changed A→B→none. `route_lost`
+/// named all five as what no declaration has, so a route carrying one was
+/// refused by the undo and stripped by a replace. The TOS is part of the
+/// key: the route with one is declared next to the route with none, and a
+/// purge removes it by that key.
+#[tokio::test]
+async fn route_tos_realm_locks_congctl_and_expiry_are_declared() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy");
+
+    type RB = nlink::netlink::config::RouteBuilder;
+    let step = |v4: fn(RB) -> RB, tos: Option<u8>, v6: fn(RB) -> RB| {
+        let mut cfg = dummy(|l| l)
+            .address("d0", "10.80.0.1/24")
+            .expect("address")
+            .address_with("d0", "fd80::1/64", |a| a.nodad())
+            .expect("v6 address")
+            .route("10.81.0.0/16", move |r| v4(r.via("10.80.0.2").dev("d0")))
+            .and_then(|c| c.route("fd81::/64", move |r| v6(r.via("fd80::2").dev("d0"))))
+            .expect("routes");
+        if let Some(tos) = tos {
+            cfg = cfg.route("10.81.0.0/16", move |r| r.via("10.80.0.3").dev("d0").tos(tos)).expect("tos route");
+        }
+        cfg
+    };
+    let steps = [
+        step(|r| r.mtu(1400).lock_mtu().congctl("reno").realm(10), Some(0x10), |r| r.expires(300).congctl("reno")),
+        // Only the expiry's number: nothing to change, the clock is kept.
+        step(|r| r.mtu(1400).lock_mtu().congctl("reno").realm(10), Some(0x10), |r| r.expires(900).congctl("reno")),
+        step(|r| r.mtu(1400).congctl("cubic").realm(20).realm_from(5), Some(0x20), |r| r.expires(600).mtu(1300).lock_mtu()),
+        step(|r| r, None, |r| r),
+    ];
+    // What `ip -d route` prints for the plain IPv4 route and the IPv6 one,
+    // and the TOS route's own line.
+    type Words = &'static [&'static str];
+    let first: (Words, Words, Option<&str>, Words, Words) = (
+        &["realm 10", "mtu lock 1400", "congctl reno"],
+        &["realms "],
+        Some("tos 0x10 via 10.80.0.3"),
+        &["expires", "congctl reno"],
+        &["lock"],
+    );
+    let want = [
+        first,
+        first,
+        (
+            &["realms 5/20", "mtu 1400", "congctl cubic"],
+            &["lock", "reno"],
+            Some("tos 0x20 via 10.80.0.3"),
+            &["expires", "mtu lock 1300"],
+            &["congctl"],
+        ),
+        (&[], &["realm", "mtu", "congctl"], None, &[], &["expires", "mtu", "congctl"]),
+    ];
+    let ns = TestNamespace::new("tr-rt994")?;
+    crate::common::converge::assert_transition(&ns, &steps, true, async |i, _conn| {
+        let (has, lacks, tos, has6, lacks6) = want[i];
+        let show = |args: &[&str]| ns.exec("ip", args).map_err(|e| e.to_string());
+        let v4 = show(&["-N", "-d", "route", "show", "10.81.0.0/16"])?;
+        let plain = v4.lines().find(|l| l.contains("via 10.80.0.2")).ok_or(format!("no plain route: {v4}"))?;
+        let v6 = show(&["-N", "-6", "-d", "route", "show", "fd81::/64"])?;
+        for (line, has, lacks) in [(plain, has, lacks), (v6.trim(), has6, lacks6)] {
+            if let Some(word) = has.iter().find(|w| !line.contains(**w)) {
+                return Err(format!("step {}: `{word}` missing in: {line}", i + 1));
+            }
+            if let Some(word) = lacks.iter().find(|w| line.contains(**w)) {
+                return Err(format!("step {}: `{word}` still in: {line}", i + 1));
+            }
+        }
+        // One TOS route at most, the declared one.
+        let with_tos: Vec<&str> = v4.lines().filter(|l| l.contains(" tos ")).collect();
+        match (tos, with_tos.as_slice()) {
+            (None, []) => {}
+            (Some(want), [line]) if line.contains(want) => {}
+            _ => return Err(format!("step {}: want {tos:?}, have {with_tos:?}", i + 1)),
+        }
+        // The expiry is the kernel's clock: declared again as 900, the
+        // route keeps the 300 it was installed with. Replaced for its
+        // metrics, it starts again from what is declared then.
+        let left = ip_json(&ns, &["-6", "route", "show", "fd81::/64"])?[0]["expires"].as_u64();
+        let (low, high) = [(250, 300), (250, 300), (550, 600), (0, 0)][i];
+        if !(low..=high).contains(&left.unwrap_or(0)) {
+            return Err(format!("step {}: expires {left:?}, not {low} to {high}", i + 1));
+        }
+        Ok(())
+    })
+    .await?;
+
+    // Through JSON.
+    let text = steps[2].to_json_string().expect("to JSON");
+    for word in [r#""lock":["mtu"]"#, r#""congctl":"cubic""#, r#""tos":32"#, r#""realm":20"#, r#""realm-from":5"#, r#""expires":600"#] {
+        assert!(text.contains(word), "{word} in {text}");
+    }
+    assert_eq!(NetworkConfig::from_json_str(&text).expect("from JSON").routes(), steps[2].routes());
+
+    // What validation refuses, as the kernel would or because it would
+    // never read back.
+    for (dst, f, word) in [
+        ("fd81::/64", (|r| r.tos(0x10)) as fn(RB) -> RB, "tos"),
+        ("fd81::/64", |r| r.realm(1), "realm"),
+        ("10.81.0.0/16", |r| r.expires(60), "expires"),
+        ("10.81.0.0/16", |r| r.tos(0x11), "ECN"),
+        ("fd81::/64", |r| r.expires(0), "expires 0"),
+        ("10.81.0.0/16", |r| r.congctl("a-name-that-is-too-long"), "congctl"),
+    ] {
+        let error = NetworkConfig::new().route(dst, move |r| f(r.dev("d0"))).expect("route").validate();
+        let error = error.expect_err(word).to_string();
+        assert!(error.contains(word), "{word}: {error}");
+    }
+    // Two routes to one destination are two routes when the TOS differs.
+    let twice = |tos: u8| {
+        NetworkConfig::new()
+            .route("10.81.0.0/16", |r| r.dev("d0").tos(0x10))
+            .and_then(|c| c.route("10.81.0.0/16", move |r| r.dev("d0").tos(tos)))
+            .expect("routes")
+            .validate()
+    };
+    assert!(twice(0x20).is_ok());
+    assert!(twice(0x10).expect_err("same TOS").to_string().contains("TOS"));
+    Ok(())
+}
+
 /// Link attributes changed A→B (#516): queue length, alias, group, the
 /// GSO/GRO limits, promiscuous mode, alternative names, and protodown on a
 /// vxlan (dummy and veth refuse it). A third step that declares none
@@ -1529,29 +1652,215 @@ async fn port_vlans_change_in_place() -> nlink::Result<()> {
     ];
     let ns = TestNamespace::new("tr-portvlan")?;
     crate::common::converge::assert_transition(&ns, &steps, false, async |i, _conn| {
-        let out = ns
-            .exec("bridge", &["-j", "vlan", "show", "dev", "d0"])
-            .map_err(|e| e.to_string())?;
-        let shown: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-        let have: Vec<(u64, bool, bool)> = shown[0]["vlans"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|v| {
-                let flags: Vec<&str> = v["flags"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
-                (
-                    v["vlan"].as_u64().unwrap_or(0),
-                    flags.contains(&"PVID"),
-                    flags.contains(&"Egress Untagged"),
-                )
-            })
-            .collect();
+        let have = vlans_of(&ns, "d0")?;
         if have != want[i] {
-            return Err(format!("step {}: want {:?}, have {have:?}: {out}", i + 1, want[i]));
+            return Err(format!("step {}: want {:?}, have {have:?}", i + 1, want[i]));
         }
         Ok(())
     })
     .await
+}
+
+/// `(vid, pvid, untagged)` of every VLAN `bridge -j vlan show dev` lists.
+fn vlans_of(ns: &TestNamespace, dev: &str) -> Result<Vec<(u64, bool, bool)>, String> {
+    let out = ns.exec("bridge", &["-j", "vlan", "show", "dev", dev]).map_err(|e| e.to_string())?;
+    let shown: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    Ok(shown[0]["vlans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| {
+            let flags: Vec<&str> = v["flags"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
+            (v["vlan"].as_u64().unwrap_or(0), flags.contains(&"PVID"), flags.contains(&"Egress Untagged"))
+        })
+        .collect())
+}
+
+/// #992: a bridge's own VLANs are declared, as against its ports', and
+/// changed A→B→C→D: a tagged one comes, one becomes untagged, the PVID
+/// moves, and at the end the bridge has no PVID at all. The declared set
+/// is the bridge's: the default PVID it was created with goes when it is
+/// not named. The port keeps its own set throughout, and the last step,
+/// which declares none, leaves the bridge's alone. `bridge -j vlan` shows
+/// each step.
+#[tokio::test]
+async fn a_bridges_own_vlans_change_in_place() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("dummy", "bridge");
+
+    type B = nlink::netlink::config::BridgeOptions;
+    let step = |vlans: fn(B) -> B| {
+        NetworkConfig::new()
+            .link("br0", move |l| l.bridge().up().bridge_options(|b| vlans(b.vlan_filtering(true))))
+            .link("d0", |l| l.dummy().master("br0").up().port_options(|p| p.pvid(10).vlan(20)))
+    };
+    let steps = [
+        step(|b| b.pvid(1).vlan(10).vlan(20)),
+        step(|b| b.pvid(1).untagged(20).vlan(40)),
+        step(|b| b.pvid(40).vlan(10)),
+        step(|b| b.vlan(10)),
+        step(|b| b),
+    ];
+    let want: [&[(u64, bool, bool)]; 5] = [
+        &[(1, true, true), (10, false, false), (20, false, false)],
+        &[(1, true, true), (20, false, true), (40, false, false)],
+        &[(10, false, false), (40, true, true)],
+        &[(10, false, false)],
+        &[(10, false, false)],
+    ];
+    let ns = TestNamespace::new("tr-brvlan")?;
+    crate::common::converge::assert_transition(&ns, &steps, false, async |i, _conn| {
+        let (bridge, port) = (vlans_of(&ns, "br0")?, vlans_of(&ns, "d0")?);
+        if bridge != want[i] {
+            return Err(format!("step {}: the bridge has {bridge:?}, not {:?}", i + 1, want[i]));
+        }
+        if port != [(10, true, true), (20, false, false)] {
+            return Err(format!("step {}: the port's VLANs changed: {port:?}", i + 1));
+        }
+        Ok(())
+    })
+    .await?;
+
+    // Through JSON, and what validation refuses.
+    let text = steps[1].to_json_string().expect("to JSON");
+    assert!(text.contains(r#""vlans":[{"vid":1,"pvid":true,"untagged":true},{"vid":20,"untagged":true},{"vid":40}]"#), "{text}");
+    assert_eq!(NetworkConfig::from_json_str(&text).expect("from JSON").links(), steps[1].links());
+    for (bad, why) in [
+        (step(|b| b.vlan(4095)), "bridge vlan 4095"),
+        (step(|b| b.pvid(1).pvid(2)), "a bridge has one PVID"),
+    ] {
+        let error = bad.validate().expect_err(why).to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    Ok(())
+}
+
+/// #992: `vlan_tunnel` on a bridge port. The kernel refuses a VLAN-to-VNI
+/// mapping on a port without it, so `add_vlan_tunnel` needed `bridge link
+/// set … vlan_tunnel on` first. Set through `set_bridge_port`, then
+/// declared and changed off→on→off; `bridge -d -j link` and `bridge -j
+/// vlan tunnelshow` show it.
+#[tokio::test]
+async fn a_ports_vlan_tunnel_flag_is_set_and_declared() -> nlink::Result<()> {
+    use nlink::netlink::bridge_vlan::{BridgeVlanBuilder, BridgeVlanTunnelBuilder};
+    use nlink::netlink::link::BridgePortConfig;
+    require_root!();
+    nlink::require_modules!("dummy", "bridge", "vxlan");
+
+    let flag = |ns: &TestNamespace, dev: &str| -> Result<serde_json::Value, String> {
+        let out = ns.exec("bridge", &["-d", "-j", "link", "show", "dev", dev]).map_err(|e| e.to_string())?;
+        let shown: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+        Ok(shown[0]["vlan_tunnel"].clone())
+    };
+
+    let ns = TestNamespace::new("tr-vtun")?;
+    ns.exec("ip", &["link", "add", "br0", "type", "bridge", "vlan_filtering", "1"])?;
+    ns.exec("ip", &["link", "add", "vx0", "type", "vxlan", "external", "dstport", "4789", "nolearning"])?;
+    ns.exec("ip", &["link", "set", "vx0", "master", "br0"])?;
+    let conn = ns.connection()?;
+    conn.add_bridge_vlan(BridgeVlanBuilder::new(10).dev("vx0")).await?;
+    let map = || BridgeVlanTunnelBuilder::new(10, 1000).dev("vx0");
+    let refused = conn.add_vlan_tunnel(map()).await;
+    assert!(refused.is_err(), "the kernel refuses a mapping on a port without vlan_tunnel");
+    conn.set_bridge_port("vx0", BridgePortConfig::new().vlan_tunnel(true)).await?;
+    assert_eq!(flag(&ns, "vx0").map_err(nlink::Error::invalid_message)?, true);
+    conn.add_vlan_tunnel(map()).await?;
+    let shown = ns.exec("bridge", &["-j", "vlan", "tunnelshow", "dev", "vx0"])?;
+    let shown: serde_json::Value = serde_json::from_str(&shown).expect("JSON");
+    assert_eq!(shown[0]["tunnels"], serde_json::json!([{"vlan": 10, "tunid": 1000}]), "{shown}");
+
+    // Declared, on another port: off, on, off.
+    let step = |on: bool| {
+        NetworkConfig::new()
+            .link("d0", move |l| l.dummy().master("br0").up().port_options(|p| p.vlan_tunnel(on)))
+    };
+    let steps = [step(false), step(true), step(false)];
+    crate::common::converge::assert_transition(&ns, &steps, false, async |i, _conn| {
+        let (have, want) = (flag(&ns, "d0")?, i == 1);
+        if have != want {
+            return Err(format!("step {}: vlan_tunnel is {have}, not {want}", i + 1));
+        }
+        // The port set by hand keeps its own.
+        if flag(&ns, "vx0")? != true {
+            return Err(format!("step {}: vx0 lost its flag", i + 1));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// #993: a VXLAN's `ttl`, `tos` and `learning` are declared and changed in
+/// place; `external` and `vnifilter`, which the kernel fixes at creation,
+/// recreate the link. None of them could be declared, so a recreated VXLAN
+/// came back with the kernel's defaults. `ip -d -j link` shows each step.
+#[tokio::test]
+async fn a_vxlans_parameters_and_mode_are_declared() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("vxlan");
+
+    type L = nlink::netlink::config::LinkBuilder;
+    let step = |vx0: fn(L) -> L, vx1: fn(L) -> L| {
+        NetworkConfig::new()
+            .link("vx0", move |l| vx0(l.vxlan(100).vxlan_port(4789)))
+            .link("vx1", move |l| vx1(l.vxlan(0).vxlan_port(4790).vxlan_learning(false)))
+    };
+    let steps = [
+        step(|l| l.vxlan_ttl(16).vxlan_tos(8).vxlan_learning(false), |l| l.vxlan_external(true)),
+        step(|l| l.vxlan_ttl(32).vxlan_tos(16).vxlan_learning(true), |l| l.vxlan_external(true)),
+        step(|l| l.vxlan_ttl(32).vxlan_tos(16).vxlan_learning(true), |l| l.vxlan_external(true).vxlan_vnifilter(true)),
+        step(|l| l.vxlan_ttl(32).vxlan_learning(true), |l| l.vxlan_external(false).vxlan_vnifilter(false)),
+    ];
+    // (ttl, tos, learning, external, vnifilter): iproute2 6.1 leaves a flag
+    // out where a later one prints `false`, and `learning` where it is on.
+    type Shown = (u64, u64, bool, bool, bool);
+    let shown = |ns: &TestNamespace, dev: &str| -> Result<(u64, Shown), String> {
+        let link = ip_json(ns, &["-d", "link", "show", dev])?;
+        let data = &link[0]["linkinfo"]["info_data"];
+        let flag = |k: &str, unset: bool| data[k].as_bool().unwrap_or(unset);
+        let tos = data["tos"].as_str().map_or(Ok(0), |t| u64::from_str_radix(t.trim_start_matches("0x"), 16));
+        Ok((
+            link[0]["ifindex"].as_u64().unwrap_or(0),
+            (
+                data["ttl"].as_u64().unwrap_or(0),
+                tos.map_err(|e| e.to_string())?,
+                flag("learning", true),
+                flag("external", false),
+                flag("vnifilter", false),
+            ),
+        ))
+    };
+    let want: [(Shown, Shown); 4] = [
+        ((16, 8, false, false, false), (0, 0, false, true, false)),
+        ((32, 16, true, false, false), (0, 0, false, true, false)),
+        ((32, 16, true, false, false), (0, 0, false, true, true)),
+        // A `tos` no longer declared is left as it is.
+        ((32, 16, true, false, false), (0, 0, false, false, false)),
+    ];
+    let ns = TestNamespace::new("tr-vxlan")?;
+    let mut indexes: Vec<(u64, u64)> = Vec::new();
+    crate::common::converge::assert_transition(&ns, &steps, false, async |i, _conn| {
+        let ((if0, vx0), (if1, vx1)) = (shown(&ns, "vx0")?, shown(&ns, "vx1")?);
+        if (vx0, vx1) != want[i] {
+            return Err(format!("step {}: vx0 {vx0:?}, vx1 {vx1:?}, not {:?}", i + 1, want[i]));
+        }
+        indexes.push((if0, if1));
+        Ok(())
+    })
+    .await?;
+    assert!(indexes.iter().all(|(vx0, _)| *vx0 == indexes[0].0), "vx0 changed in place: {indexes:?}");
+    assert_eq!(indexes[0].1, indexes[1].1, "vx1 was left alone: {indexes:?}");
+    assert!(indexes[1].1 != indexes[2].1 && indexes[2].1 != indexes[3].1, "vx1 was recreated twice: {indexes:?}");
+
+    // Through JSON, and what validation refuses.
+    let text = steps[2].to_json_string().expect("to JSON");
+    for word in [r#""ttl":32"#, r#""tos":16"#, r#""learning":true"#, r#""external":true"#, r#""vnifilter":true"#] {
+        assert!(text.contains(word), "{word} in {text}");
+    }
+    assert_eq!(NetworkConfig::from_json_str(&text).expect("from JSON").links(), steps[2].links());
+    let bad = NetworkConfig::new().link("vx0", |l| l.vxlan(0).vxlan_vnifilter(true));
+    let error = bad.validate().expect_err("vnifilter without external").to_string();
+    assert!(error.contains("vnifilter"), "{error}");
+    Ok(())
 }
 
 /// Ipvlan and macvtap declared and changed in place (#516): an ipvlan's
@@ -1981,6 +2290,204 @@ async fn rules_change_and_go_with_the_previous_config() -> nlink::Result<()> {
         Ok(())
     })
     .await
+}
+
+/// #990: under a purge, a rule that left the declaration goes, with no
+/// previous config to name it. The config's protocol is the ownership
+/// mark: a rule made by hand with it goes at the first apply, and another
+/// tool's rules stay, the one that equals a dropped rule included, as do
+/// the kernel's own three.
+#[tokio::test]
+async fn a_purge_removes_the_rules_the_config_owns() -> nlink::Result<()> {
+    use std::net::Ipv6Addr;
+    require_root!();
+
+    let v6 = Ipv6Addr::new(0xfd00, 0x90, 0, 0, 0, 0, 0, 0);
+    let a = NetworkConfig::new()
+        .rule(100, |r| r.from(Ipv4Addr::new(10, 90, 0, 0), 16).table(100))
+        .rule(110, |r| r.fwmark(0x10).table(200))
+        .rule(100, move |r| r.from(v6, 64).table(100));
+    let b = NetworkConfig::new().rule(100, |r| r.from(Ipv4Addr::new(10, 90, 0, 0), 16).table(100));
+    let steps = [a, b, NetworkConfig::new()];
+
+    let ns = TestNamespace::new("tr-rpurge")?;
+    // Another tool's: a copy of rule 110, one of its own, one with
+    // another protocol, and an IPv6 one.
+    ns.exec("ip", &["rule", "add", "pref", "110", "fwmark", "0x10", "table", "200"])?;
+    ns.exec("ip", &["rule", "add", "pref", "300", "from", "10.91.0.0/16", "table", "300"])?;
+    ns.exec("ip", &["rule", "add", "pref", "310", "to", "10.92.0.0/16", "table", "310", "protocol", "static"])?;
+    ns.exec("ip", &["-6", "rule", "add", "pref", "320", "from", "fd00:91::/64", "table", "320"])?;
+    // With the config's protocol and in no declaration: what a purge is for.
+    ns.exec("ip", &["rule", "add", "pref", "400", "from", "10.93.0.0/16", "table", "400", "protocol", "boot"])?;
+
+    // "pref/protocol/table" of every rule, both families.
+    let rules = |family: &str| -> Result<Vec<String>, String> {
+        let all = ip_json(&ns, &[family, "-d", "rule", "show"])?;
+        let mut out: Vec<String> = all
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let text = |k: &str| r[k].as_str().map_or_else(|| r[k].to_string(), str::to_string);
+                format!("{}/{}/{}", text("priority"), text("protocol"), text("table"))
+            })
+            .collect();
+        out.sort();
+        Ok(out)
+    };
+    let theirs_v4 = ["0/kernel/local", "110/unspec/200", "300/unspec/300", "310/static/310", "32766/kernel/main", "32767/kernel/default"];
+    let theirs_v6 = ["0/kernel/local", "320/unspec/320", "32766/kernel/main"];
+    let ours: [(&[&str], &[&str]); 3] = [
+        (&["100/boot/100", "110/boot/200"], &["100/boot/100"]),
+        (&["100/boot/100"], &[]),
+        (&[], &[]),
+    ];
+    crate::common::converge::assert_transition(&ns, &steps, true, async |i, _conn| {
+        let want = |theirs: &[&str], ours: &[&str]| {
+            let mut all: Vec<String> = theirs.iter().chain(ours).map(|s| s.to_string()).collect();
+            all.sort();
+            all
+        };
+        let (v4, v6) = (rules("-4")?, rules("-6")?);
+        if v4 != want(&theirs_v4, ours[i].0) || v6 != want(&theirs_v6, ours[i].1) {
+            return Err(format!("step {}:\n{v4:#?}\n{v6:#?}", i + 1));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// #991: `tos`, `uidrange`, `goto`, `suppress_ifgroup` and `l3mdev` can be
+/// declared. Each converges, changes A→B in place (under a purge, which
+/// removes the rule A left), and reads back through `ip -N -j -d rule`.
+/// A live rule with one could not be a declaration at all, so the diff
+/// added it again on every apply.
+#[tokio::test]
+async fn rule_selectors_a_declaration_had_no_word_for_converge() -> nlink::Result<()> {
+    use serde_json::json;
+    use std::net::Ipv6Addr;
+    require_root!();
+
+    // The config's rules of `family` as `ip` prints them, by priority, with
+    // the protocol left out.
+    fn ours(ns: &TestNamespace, family: &str) -> Result<Vec<serde_json::Value>, String> {
+        let all = ip_json(ns, &["-N", family, "-d", "rule", "show"])?;
+        Ok(all
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["protocol"] == "3")
+            .map(|r| {
+                let mut r = r.clone();
+                r.as_object_mut().unwrap().remove("protocol");
+                r
+            })
+            .collect())
+    }
+    let expect = |family: &'static str, want: serde_json::Value| {
+        move |ns: &TestNamespace| {
+            let have = serde_json::Value::Array(ours(ns, family)?);
+            if have == want { Ok(()) } else { Err(format!("the kernel has {have}, not {want}")) }
+        }
+    };
+    let rule = |f: fn(nlink::netlink::config::PolicyRuleBuilder) -> nlink::netlink::config::PolicyRuleBuilder| {
+        NetworkConfig::new().rule(100, f)
+    };
+
+    let cases = vec![
+        case("tos", vec![rule(|r| r.tos(0x10).table(100)), rule(|r| r.tos(0x08).table(100))])
+            .purging()
+            .check(expect("-4", json!([{"priority": 100, "src": "all", "tos": "0x08", "table": "100"}]))),
+        case("tos, ipv6", vec![rule(|r| r.ipv6().tos(0x20).table(100)), rule(|r| r.ipv6().tos(0x40).table(100))])
+            .purging()
+            .check(expect("-6", json!([{"priority": 100, "src": "all", "tos": "0x40", "table": "100"}]))),
+        case(
+            "uid range",
+            vec![rule(|r| r.uid_range(1000, 2000).table(100)), rule(|r| r.uid_range(1000, 3000).table(100))],
+        )
+        .purging()
+        .check(expect(
+            "-4",
+            json!([{"priority": 100, "src": "all", "uid_start": 1000, "uid_end": 3000, "table": "100"}]),
+        )),
+        case("goto", vec![rule(|r| r.goto(200)), rule(|r| r.goto(300)), rule(|r| r.table(100))])
+            .purging()
+            .check(expect("-4", json!([{"priority": 100, "src": "all", "table": "100"}]))),
+        case("goto, unresolved", vec![rule(|r| r.goto(200)), rule(|r| r.goto(300))])
+            .purging()
+            .check(expect("-4", json!([{"priority": 100, "src": "all", "goto": 300, "unresolved": null}]))),
+        case(
+            "goto, resolved",
+            vec![
+                rule(|r| r.goto(300)),
+                rule(|r| r.goto(300)).rule(300, |r| r.from(Ipv4Addr::new(10, 91, 0, 0), 16).table(100)),
+            ],
+        )
+        .purging()
+        .check(expect(
+            "-4",
+            json!([
+                {"priority": 100, "src": "all", "goto": 300},
+                {"priority": 300, "src": "10.91.0.0", "srclen": 16, "table": "100"},
+            ]),
+        )),
+        case(
+            "suppress ifgroup",
+            vec![
+                rule(|r| r.table(254).suppress_ifgroup(7)),
+                rule(|r| r.table(254).suppress_ifgroup(8).suppress_prefixlen(0)),
+            ],
+        )
+        .purging()
+        .check(expect(
+            "-4",
+            json!([{"priority": 100, "src": "all", "table": "254", "suppress_prefixlen": 0, "suppress_ifgroup": "8"}]),
+        )),
+        case("l3mdev", vec![rule(|r| r.table(100)), rule(|r| r.l3mdev())])
+            .purging()
+            .check(expect("-4", json!([{"priority": 100, "src": "all", "l3mdev": null}]))),
+        case("l3mdev to a table", vec![rule(|r| r.ipv6().l3mdev()), rule(|r| r.ipv6().table(100))])
+            .purging()
+            .check(expect("-6", json!([{"priority": 100, "src": "all", "table": "100"}]))),
+        case(
+            "all of them, beside the selectors there were",
+            vec![
+                NetworkConfig::new()
+                    .rule(100, |r| {
+                        r.from(Ipv4Addr::new(10, 91, 0, 0), 16).tos(0x10).uid_range(0, 0).fwmark(0x1).table(100)
+                    })
+                    .rule(110, |r| r.to(Ipv6Addr::new(0xfd00, 0x91, 0, 0, 0, 0, 0, 0), 64).uid_range(5, 9).goto(120)),
+            ],
+        )
+        .check(expect(
+            "-4",
+            json!([{
+                "priority": 100, "src": "10.91.0.0", "srclen": 16, "tos": "0x10", "fwmark": "0x1",
+                "uid_start": 0, "uid_end": 0, "table": "100",
+            }]),
+        )),
+    ];
+    assert_converges("tr-rsel", cases).await?;
+
+    // And through JSON.
+    let cfg = NetworkConfig::new()
+        .rule(100, |r| r.tos(0x10).uid_range(1000, 2000).suppress_ifgroup(7).table(100))
+        .rule(110, |r| r.goto(200))
+        .rule(120, |r| r.l3mdev());
+    let text = cfg.to_json_string().expect("to JSON");
+    for word in ["\"tos\":16", "\"uid-range\":[1000,2000]", "\"suppress-ifgroup\":7", "{\"goto\":200}", "\"l3mdev\""] {
+        assert!(text.contains(word), "{word} in {text}");
+    }
+    assert_eq!(NetworkConfig::from_json_str(&text).expect("from JSON").rules(), cfg.rules());
+    for (bad, why) in [
+        (NetworkConfig::new().rule(100, |r| r.goto(100)), "backward goto"),
+        (NetworkConfig::new().rule(100, |r| r.tos(0x11).table(100)), "ECN bits"),
+        (NetworkConfig::new().rule(100, |r| r.uid_range(2, 1).table(100)), "runs backwards"),
+    ] {
+        let error = bad.validate().expect_err(why).to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    Ok(())
 }
 
 /// A veth whose peer lives in another namespace, A→B→C→D (#516). Step 1

@@ -107,6 +107,10 @@ struct LinkSetArgs {
     /// Port isolation (on/off)
     #[arg(long)]
     isolated: Option<OnOff>,
+
+    /// VLAN-to-tunnel mapping (on/off)
+    #[arg(long = "vlan-tunnel")]
+    vlan_tunnel: Option<OnOff>,
 }
 
 impl LinkCmd {
@@ -163,6 +167,9 @@ impl LinkCmd {
                 }
                 if let Some(v) = args.isolated {
                     cfg.isolated = Some(v.0);
+                }
+                if let Some(v) = args.vlan_tunnel {
+                    cfg.vlan_tunnel = Some(v.0);
                 }
 
                 conn.set_bridge_port(args.dev.as_str(), cfg).await?;

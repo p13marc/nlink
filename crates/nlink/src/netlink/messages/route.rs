@@ -38,6 +38,8 @@ mod attr_ids {
     /// `MPLS_IPTUNNEL_DST`: the label stack, one big-endian entry each.
     pub const MPLS_IPTUNNEL_DST: u16 = 1;
     pub const RTA_EXPIRES: u16 = 23;
+    /// `struct rta_cacheinfo`: where a dump reports an expiry.
+    pub const RTA_CACHEINFO: u16 = 12;
     /// The nexthop object a route uses (`RTA_NH_ID`, kernel 5.3+).
     pub const RTA_NH_ID: u16 = 30;
 }
@@ -71,7 +73,7 @@ pub struct RouteMessage {
     pub(crate) table: Option<u32>,
     /// Route preference (RTA_PREF).
     pub(crate) pref: Option<u8>,
-    /// Expiration time (RTA_EXPIRES).
+    /// Seconds until the route expires (`RTA_CACHEINFO` in a dump).
     pub(crate) expires: Option<u32>,
     /// Multipath nexthops (`RTA_MULTIPATH`). Plan 202.
     /// `None` if the route is single-path; `Some(vec)` with the
@@ -232,9 +234,17 @@ impl RouteMessage {
         self.pref
     }
 
-    /// Get the expiration time.
+    /// The seconds until the kernel removes the route, rounded up; `None`
+    /// for a route that does not expire. Read from `RTA_CACHEINFO`, where
+    /// the kernel reports it for an IPv6 route (`ip -6 route … expires`).
     pub fn expires(&self) -> Option<u32> {
         self.expires
+    }
+
+    /// The TOS the route is for (`rtm_tos`, `ip route … tos`); 0 for a
+    /// route that carries every TOS. Part of an IPv4 route's key.
+    pub fn tos(&self) -> u8 {
+        self.header.rtm_tos
     }
 
     /// Realms (`RTA_FLOW`, `ip route … realm`): the destination realm in
@@ -535,6 +545,17 @@ impl FromNetlink for RouteMessage {
                 }
                 attr_ids::RTA_EXPIRES if attr_data.len() >= 4 => {
                     msg.expires = Some(u32::from_ne_bytes(attr_data[..4].try_into().unwrap()));
+                }
+                // Where the kernel reports an expiry: `rta_expires`, the
+                // third field of `struct rta_cacheinfo`, in clock ticks
+                // (`USER_HZ`, 100). `RTA_EXPIRES` is what a request sends,
+                // and no dump carries it, so an expiring route read as one
+                // with no expiry (#994).
+                attr_ids::RTA_CACHEINFO if attr_data.len() >= 12 => {
+                    let ticks = i32::from_ne_bytes(attr_data[8..12].try_into().unwrap());
+                    if ticks > 0 {
+                        msg.expires = Some((ticks as u32).div_ceil(100));
+                    }
                 }
                 attr_ids::RTA_VIA if attr_data.len() >= 2 => {
                     let family = u16::from_ne_bytes([attr_data[0], attr_data[1]]);

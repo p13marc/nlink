@@ -749,11 +749,22 @@ fn rule_config(r: &super::DeclaredRule, protocol: u8) -> crate::netlink::rule::R
     if let Some(len) = r.suppress_prefixlen {
         b = b.suppress_prefixlen(len);
     }
+    if let Some(group) = r.suppress_ifgroup {
+        b = b.suppress_ifgroup(group);
+    }
+    if let Some(tos) = r.tos {
+        b = b.tos(tos);
+    }
+    if let Some((first, last)) = r.uid_range {
+        b = b.uid_range(first, last);
+    }
     match r.action {
         super::RuleAction::Table(t) => b.table(t),
         super::RuleAction::Blackhole => b.blackhole(),
         super::RuleAction::Unreachable => b.unreachable(),
         super::RuleAction::Prohibit => b.prohibit(),
+        super::RuleAction::Goto(target) => b.goto(target),
+        super::RuleAction::L3mdev => b.l3mdev(),
     }
 }
 
@@ -817,7 +828,7 @@ async fn restore_links(conn: &Connection<Route>, r: &super::LinkRestore) -> Resu
         if follows_ports(link) {
             changes.set_address = None;
         }
-        changes.port_vlans = link.port.as_ref().and_then(|p| p.vlans.clone());
+        changes.port_vlans = link.declared_vlans().cloned();
         if !changes.is_empty() {
             modify_link(conn, &link.name, &changes, false).await?;
         }
@@ -1322,8 +1333,30 @@ pub(crate) fn link_config(
             local,
             port,
             underlay_dev,
+            ttl,
+            tos,
+            learning,
+            external,
+            vnifilter,
         } => {
             let mut config = VxlanLink::new(&link.name, *vni);
+            if let Some(ttl) = ttl {
+                config = config.ttl(*ttl);
+            }
+            if let Some(tos) = tos {
+                config = config.tos(*tos);
+            }
+            if let Some(on) = learning {
+                config = config.learning(*on);
+            }
+            if let Some(on) = external {
+                config = config.external(*on);
+            }
+            // Off is the kernel's, and a kernel before 5.18 does not
+            // know the attribute.
+            if *vnifilter == Some(true) {
+                config = config.vnifilter(true);
+            }
             // Both families: IPv6 endpoints used to be dropped here,
             // silently, because the builder had no way to write them
             // (#418).
@@ -1917,6 +1950,11 @@ async fn create_link(
             set_port_vlans(conn, &link.name, vlans).await?;
         }
     }
+    // A bridge's own VLANs (#992): the request reaches the bridge itself,
+    // which a bridge device's name tells the connection.
+    if let Some(vlans) = link.bridge.as_ref().and_then(|b| b.vlans.as_ref()) {
+        set_port_vlans(conn, &link.name, vlans).await?;
+    }
 
     match link.state {
         super::types::LinkState::Up => conn.set_link_up(&link.name).await?,
@@ -1999,7 +2037,8 @@ async fn modify_link(
     Ok(())
 }
 
-/// Make a bridge port's VLANs exactly `want` (#516), against a fresh read:
+/// Make a bridge port's VLANs, or a bridge's own, exactly `want` (#516,
+/// #992), against a fresh read:
 /// a port gets the bridge's default PVID when it joins, which no diff made
 /// before the join can know of. Adds go first, which also moves the PVID,
 /// then what is not declared goes.
@@ -2333,6 +2372,12 @@ async fn add_route(
                     crate::netlink::mpls::MplsEncap::new().labels(&route.attrs.mpls_encap),
                 );
             }
+            if let Some(tos) = route.attrs.tos {
+                config = config.tos(tos);
+            }
+            if route.attrs.realms() != 0 {
+                config = config.realms(route.attrs.realm_from.unwrap_or(0), route.attrs.realm.unwrap_or(0));
+            }
 
             // Plan 207d H3 — use NLM_F_REPLACE so a change to
             // gateway/dev/metric on the same `(dst, prefix, table)`
@@ -2384,6 +2429,9 @@ async fn add_route(
                 config = config.mpls_encap(
                     crate::netlink::mpls::MplsEncap::new().labels(&route.attrs.mpls_encap),
                 );
+            }
+            if let Some(seconds) = route.attrs.expires {
+                config = config.expires(seconds);
             }
 
             // Plan 207d H3 — use NLM_F_REPLACE so a change to
@@ -2524,9 +2572,16 @@ fn rule_delete_matches(live: &RuleMessage, rule: &super::DeclaredRule) -> bool {
         super::RuleAction::Blackhole => live.action() == A::Blackhole,
         super::RuleAction::Unreachable => live.action() == A::Unreachable,
         super::RuleAction::Prohibit => live.action() == A::Prohibit,
+        // The target is not compared.
+        super::RuleAction::Goto(_) => live.action() == A::Goto,
+        // No table is sent, so any matches; the flag is compared.
+        super::RuleAction::L3mdev => live.action() == A::ToTbl && live.l3mdev().is_some_and(|on| on != 0),
     };
     action
         && live.priority() == rule.priority
+        && rule.tos.is_none_or(|tos| tos == 0 || live.header.tos == tos)
+        && rule.uid_range.is_none_or(|want| live.uid_range().map(|r| (r.start, r.end)) == Some(want))
+        && rule.suppress_ifgroup.is_none_or(|group| live.suppress_ifgroup() == Some(group))
         && prefix(rule.from, live.source(), live.src_len())
         && prefix(rule.to, live.destination(), live.dst_len())
         && rule.iif.as_deref().is_none_or(|dev| live.iifname() == Some(dev))
@@ -2568,7 +2623,7 @@ fn first_missing(have: &[super::DeclaredRule], now: &[super::DeclaredRule]) -> O
 /// after the other rules of their priority, and are absent in between.
 ///
 /// A rule ahead that the delete would take and that a declaration cannot
-/// describe (one with a TOS, realms, a uid range) could not be put back,
+/// describe (one with realms or a tunnel id) could not be put back,
 /// so the delete is refused instead.
 async fn del_rule_alone(
     conn: &Connection<Route>,
@@ -2770,6 +2825,10 @@ async fn del_route(conn: &Connection<Route>, route: &DeclaredRoute) -> Result<bo
             // destination.
             if let Some(id) = route.attrs.nhid {
                 config = config.nexthop_group(id);
+            }
+            // And the TOS, which is part of the key (#994).
+            if let Some(tos) = route.attrs.tos {
+                config = config.tos(tos);
             }
             conn.del_route_if_exists(config).await
         }

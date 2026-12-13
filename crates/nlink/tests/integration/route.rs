@@ -586,3 +586,69 @@ async fn an_mpls_swap_route_is_added() -> Result<()> {
     assert!(shown.trim().is_empty(), "{shown}");
     Ok(())
 }
+
+/// #994: what the route builders could not say. A route with a realm, a
+/// locked MTU, a congestion control and the metrics that had no setter
+/// reads back as `ip` prints it; a route with a TOS sits next to the one
+/// with none, and a delete that names the TOS removes that one alone.
+#[tokio::test]
+async fn a_route_carries_its_tos_realm_locks_and_congestion_control() -> Result<()> {
+    nlink::require_root!();
+    nlink::require_modules!("dummy");
+    let (ns, conn) = setup_routed_ns("rt-994").await?;
+    let dst = Ipv4Addr::new(10, 94, 0, 0);
+    let gw = |last| Ipv4Addr::new(192, 168, 1, last);
+
+    conn.add_route(
+        Ipv4Route::from_addr(dst, 16).gateway(gw(2)).realms(5, 10).metrics(
+            RouteMetrics::new().mtu(1400).lock_mtu().congctl("reno").rtt(80).ssthresh(20).cwnd(30).reordering(5),
+        ),
+    )
+    .await?;
+    conn.add_route(Ipv4Route::from_addr(dst, 16).gateway(gw(3)).tos(0x10).realm(7)).await?;
+
+    let text = ns.exec("ip", &["-N", "-d", "route", "show", "10.94.0.0/16"])?;
+    let plain = text.lines().find(|l| l.contains("via 192.168.1.2")).expect("the route with no TOS");
+    for word in ["realms 5/10", "mtu lock 1400", "congctl reno", "rtt 10ms", "ssthresh 20", "cwnd 30", "reordering 5"] {
+        assert!(plain.contains(word), "`{word}` in: {plain}");
+    }
+    let with_tos = text.lines().find(|l| l.contains("via 192.168.1.3")).expect("the route with a TOS");
+    assert!(with_tos.contains("tos 0x10") && with_tos.contains("realm 7"), "{with_tos}");
+
+    // Read back through nlink, as a builder takes it.
+    let routes = conn.get_routes().await?;
+    let of = |tos: u8| {
+        routes
+            .iter()
+            .find(|r| r.destination() == Some(&IpAddr::V4(dst)) && r.tos() == tos)
+            .expect("route")
+    };
+    let metrics = of(0).metrics().expect("metrics");
+    assert_eq!(metrics.lock, Some(1 << 2), "RTAX_MTU is 2");
+    assert_eq!(metrics.congctl.as_deref(), Some("reno"));
+    assert_eq!((of(0).flow(), of(0x10).flow()), (Some(5 << 16 | 10), Some(7)));
+
+    // A delete names the TOS: the route with none stays. Then the other
+    // way round, with a second TOS route seeded next to it.
+    conn.del_route(Ipv4Route::from_addr(dst, 16).tos(0x10)).await?;
+    let left = ns.exec("ip", &["-N", "route", "show", "10.94.0.0/16"])?;
+    assert!(left.contains("via 192.168.1.2") && !left.contains("via 192.168.1.3"), "{left}");
+    conn.add_route(Ipv4Route::from_addr(dst, 16).gateway(gw(4)).tos(0x20)).await?;
+    conn.del_route(Ipv4Route::from_addr(dst, 16)).await?;
+    let left = ns.exec("ip", &["-N", "route", "show", "10.94.0.0/16"])?;
+    assert!(left.contains("tos 0x20 via 192.168.1.4") && !left.contains("via 192.168.1.2"), "{left}");
+
+    // An IPv6 route that expires.
+    conn.add_route(Ipv6Route::new("fd94::".parse().unwrap(), 64).dev("dummy0").expires(300)).await?;
+    let v6 = crate::common::converge::ip_json(&ns, &["-6", "route", "show", "fd94::/64"]).expect("ip");
+    let expires = v6[0]["expires"].as_u64().expect("expires");
+    assert!((290..=300).contains(&expires), "{v6}");
+    // And through nlink: `RTA_EXPIRES` is request-only, the dump reports
+    // the expiry in `RTA_CACHEINFO`.
+    let routes = conn.get_routes().await?;
+    let v6 = routes.iter().find(|r| r.destination() == Some(&"fd94::".parse().unwrap())).expect("the IPv6 route");
+    assert!(v6.expires().is_some_and(|s| (290..=300).contains(&s)), "{:?}", v6.expires());
+    let plain = routes.iter().find(|r| r.destination() == Some(&IpAddr::V4(dst))).expect("the IPv4 route");
+    assert_eq!(plain.expires(), None);
+    Ok(())
+}

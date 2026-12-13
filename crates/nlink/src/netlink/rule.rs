@@ -95,6 +95,11 @@ pub struct RuleBuilder {
     protocol: Option<u8>,
     invert: bool,
     suppress_prefixlen: Option<u32>,
+    suppress_ifgroup: Option<u32>,
+    tos: Option<u8>,
+    goto: Option<u32>,
+    uid_range: Option<(u32, u32)>,
+    l3mdev: bool,
     /// What a string setter could not parse. The message is not built
     /// while this is set: a selector that was dropped left a rule that
     /// matches everything (#926).
@@ -123,6 +128,11 @@ impl RuleBuilder {
             protocol: None,
             invert: false,
             suppress_prefixlen: None,
+            suppress_ifgroup: None,
+            tos: None,
+            goto: None,
+            uid_range: None,
+            l3mdev: false,
             invalid: None,
         }
     }
@@ -235,6 +245,10 @@ impl RuleBuilder {
             || self.dport.is_some()
             || self.protocol.is_some()
             || self.suppress_prefixlen.is_some()
+            || self.suppress_ifgroup.is_some()
+            || self.tos.is_some_and(|tos| tos != 0)
+            || self.uid_range.is_some()
+            || self.l3mdev
     }
 
     /// Set the IPv4 destination prefix.
@@ -323,6 +337,47 @@ impl RuleBuilder {
     /// `wg-quick` does with `table main suppress_prefixlength 0`.
     pub fn suppress_prefixlen(mut self, len: u32) -> Self {
         self.suppress_prefixlen = Some(len);
+        self
+    }
+
+    /// Ignore a table lookup whose route leaves through a device of this
+    /// group (`suppress_ifgroup`, `FRA_SUPPRESS_IFGROUP`).
+    pub fn suppress_ifgroup(mut self, group: u32) -> Self {
+        self.suppress_ifgroup = Some(group);
+        self
+    }
+
+    /// Match the packet's TOS / DS field (`ip rule add tos`, the header's
+    /// `tos`). The two ECN bits must be 0; the kernel refuses the rule
+    /// otherwise.
+    pub fn tos(mut self, tos: u8) -> Self {
+        self.tos = Some(tos);
+        self
+    }
+
+    /// Match the sending socket's owner: a uid from `first` to `last`,
+    /// both included (`ip rule add uidrange`, `FRA_UID_RANGE`).
+    pub fn uid_range(mut self, first: u32, last: u32) -> Self {
+        self.uid_range = Some((first, last));
+        self
+    }
+
+    /// Match a packet on a device that belongs to an L3 master device (a
+    /// VRF), and look that device's table up (`ip rule add l3mdev`,
+    /// `FRA_L3MDEV`). The rule names no table of its own: the kernel
+    /// refuses one beside it. With a drop action
+    /// ([`unreachable`](Self::unreachable), …) it is a selector only.
+    pub fn l3mdev(mut self) -> Self {
+        self.l3mdev = true;
+        self
+    }
+
+    /// Continue at the rule with priority `target` (`ip rule add goto`,
+    /// `FR_ACT_GOTO` with `FRA_GOTO`). The target must be after this rule;
+    /// it need not exist yet.
+    pub fn goto(mut self, target: u32) -> Self {
+        self.action = Some(FibRuleAction::Goto);
+        self.goto = Some(target);
         self
     }
 
@@ -420,6 +475,9 @@ impl RuleBuilder {
         let (action, table) = if create_flags & NLM_F_CREATE != 0 {
             let action = self.action.unwrap_or(FibRuleAction::ToTbl);
             let table = match action {
+                // The table is the L3 master device's: the kernel refuses
+                // one beside `FRA_L3MDEV`.
+                FibRuleAction::ToTbl if self.l3mdev => self.table.unwrap_or(0),
                 FibRuleAction::ToTbl => self.table.unwrap_or(254),
                 _ => self.table.unwrap_or(0),
             };
@@ -428,6 +486,7 @@ impl RuleBuilder {
             (self.action.map_or(0, |a| a as u8), self.table.unwrap_or(0))
         };
         hdr.action = action;
+        hdr.tos = self.tos.unwrap_or(0);
         if self.invert {
             hdr.flags |= FIB_RULE_INVERT;
         }
@@ -499,6 +558,26 @@ impl RuleBuilder {
 
         if let Some(len) = self.suppress_prefixlen {
             builder.append_attr_u32(FraAttr::SuppressPrefixlen as u16, len);
+        }
+
+        if let Some(group) = self.suppress_ifgroup {
+            builder.append_attr_u32(FraAttr::SuppressIfgroup as u16, group);
+        }
+
+        if let Some(target) = self.goto {
+            builder.append_attr_u32(FraAttr::Goto as u16, target);
+        }
+
+        if self.l3mdev {
+            builder.append_attr(FraAttr::L3Mdev as u16, &[1]);
+        }
+
+        // `struct fib_rule_uid_range`: two native u32s.
+        if let Some((first, last)) = self.uid_range {
+            let mut range = [0u8; 8];
+            range[..4].copy_from_slice(&first.to_ne_bytes());
+            range[4..].copy_from_slice(&last.to_ne_bytes());
+            builder.append_attr(FraAttr::UidRange as u16, &range);
         }
 
         // Add IP protocol

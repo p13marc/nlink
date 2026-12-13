@@ -190,6 +190,10 @@ pub struct BridgePortConfig {
     pub neigh_suppress: Option<bool>,
     /// Port isolation.
     pub isolated: Option<bool>,
+    /// VLAN-to-tunnel mapping (`bridge link set dev <port> vlan_tunnel
+    /// on`). The kernel refuses a VLAN tunnel on a port that does not
+    /// have it, so [`Connection::add_vlan_tunnel`] needs it first.
+    pub vlan_tunnel: Option<bool>,
 }
 
 impl BridgePortConfig {
@@ -288,6 +292,15 @@ impl BridgePortConfig {
         self
     }
 
+    /// Enable or disable VLAN-to-tunnel mapping on the port
+    /// (`IFLA_BRPORT_VLAN_TUNNEL`). A VXLAN port in `external` mode needs
+    /// it before [`Connection::add_vlan_tunnel`] maps a VLAN to a VNI
+    /// (#992).
+    pub fn vlan_tunnel(mut self, on: bool) -> Self {
+        self.vlan_tunnel = Some(on);
+        self
+    }
+
     /// Terminal no-op for builder symmetry.
     pub fn build(self) -> Self {
         self
@@ -310,6 +323,7 @@ impl BridgePortConfig {
             && self.bcast_flood.is_none()
             && self.neigh_suppress.is_none()
             && self.isolated.is_none()
+            && self.vlan_tunnel.is_none()
     }
 
     /// Write the set attributes into the `IFLA_PROTINFO` nest.
@@ -342,6 +356,7 @@ impl BridgePortConfig {
         put_bool(IFLA_BRPORT_BCAST_FLOOD, self.bcast_flood);
         put_bool(IFLA_BRPORT_NEIGH_SUPPRESS, self.neigh_suppress);
         put_bool(IFLA_BRPORT_ISOLATED, self.isolated);
+        put_bool(IFLA_BRPORT_VLAN_TUNNEL, self.vlan_tunnel);
         builder.nest_end(token);
     }
 }
@@ -1417,6 +1432,10 @@ pub struct VxlanLink {
     l3miss: Option<bool>,
     /// UDP checksum
     udp_csum: Option<bool>,
+    /// Metadata mode (`external`)
+    external: Option<bool>,
+    /// Per-VNI filtering, in metadata mode
+    vnifilter: Option<bool>,
 }
 
 /// VXLAN-specific attributes (IFLA_VXLAN_*)
@@ -1437,6 +1456,8 @@ pub(crate) mod vxlan {
     pub const IFLA_VXLAN_GROUP6: u16 = 16;
     pub const IFLA_VXLAN_LOCAL6: u16 = 17;
     pub const IFLA_VXLAN_UDP_CSUM: u16 = 18;
+    pub const IFLA_VXLAN_COLLECT_METADATA: u16 = 25;
+    pub const IFLA_VXLAN_VNIFILTER: u16 = 30;
 }
 
 impl VxlanLink {
@@ -1466,6 +1487,8 @@ impl VxlanLink {
             l2miss: None,
             l3miss: None,
             udp_csum: None,
+            external: None,
+            vnifilter: None,
         }
     }
 
@@ -1607,6 +1630,26 @@ impl VxlanLink {
         self.udp_csum = Some(enabled);
         self
     }
+
+    /// Metadata mode (`ip link add … type vxlan external`,
+    /// `IFLA_VXLAN_COLLECT_METADATA`): the VNI and the remote come with
+    /// each packet, from a route's encap, a TC `tunnel_key` action or a
+    /// bridge port's VLAN-to-VNI mapping
+    /// ([`Connection::add_vlan_tunnel`]). Such a device is created with
+    /// VNI 0, as `ip` creates it, and the kernel does not let the mode
+    /// change on a live link.
+    pub fn external(mut self, enabled: bool) -> Self {
+        self.external = Some(enabled);
+        self
+    }
+
+    /// Per-VNI filtering (`vnifilter`, `IFLA_VXLAN_VNIFILTER`, Linux
+    /// 5.18): the device takes only the VNIs added to it. Valid in
+    /// [`external`](Self::external) mode only, and fixed at creation.
+    pub fn vnifilter(mut self, enabled: bool) -> Self {
+        self.vnifilter = Some(enabled);
+        self
+    }
 }
 
 impl LinkConfig for VxlanLink {
@@ -1713,6 +1756,12 @@ impl LinkConfig for VxlanLink {
         }
         if let Some(enabled) = self.udp_csum {
             builder.append_attr_u8(vxlan::IFLA_VXLAN_UDP_CSUM, if enabled { 1 } else { 0 });
+        }
+        if let Some(enabled) = self.external {
+            builder.append_attr_u8(vxlan::IFLA_VXLAN_COLLECT_METADATA, u8::from(enabled));
+        }
+        if let Some(enabled) = self.vnifilter {
+            builder.append_attr_u8(vxlan::IFLA_VXLAN_VNIFILTER, u8::from(enabled));
         }
 
         builder.nest_end(data);

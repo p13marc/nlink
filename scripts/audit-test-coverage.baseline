@@ -285,7 +285,6 @@ crates/nlink/src/netlink/genl/wireguard/connection.rs::set_device_by_name
 crates/nlink/src/netlink/genl/wireguard/connection.rs::set_peer
 crates/nlink/src/netlink/link.rs::enslave_by_index
 crates/nlink/src/netlink/link.rs::pin_bridge_mtu_by_index
-crates/nlink/src/netlink/link.rs::set_bridge_port
 crates/nlink/src/netlink/link.rs::set_bridge_port_by_index
 crates/nlink/src/netlink/link.rs::set_link_address_by_index
 crates/nlink/src/netlink/link.rs::set_link_master_by_index

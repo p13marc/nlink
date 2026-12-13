@@ -137,7 +137,9 @@ conn.add_bridge_vlan_tagged("uplink", 20).await?;
 ## VLAN-to-VXLAN tunnel mapping
 
 If you're bridging into a VXLAN, map VLAN IDs to VNIs via
-`add_vlan_tunnel`. See [`BridgeVlanTunnelBuilder`][tunnel].
+`add_vlan_tunnel`. See [`BridgeVlanTunnelBuilder`][tunnel]. The VXLAN is
+one in `external` mode (`VxlanLink::external(true)`), and each mapped VLAN is
+a VLAN of the port first.
 
 [tunnel]: https://docs.rs/nlink/latest/nlink/netlink/bridge_vlan/struct.BridgeVlanTunnelBuilder.html
 
@@ -145,7 +147,11 @@ If you're bridging into a VXLAN, map VLAN IDs to VNIs via
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 # let conn = nlink::Connection::<nlink::Route>::new()?;
 use nlink::netlink::bridge_vlan::BridgeVlanTunnelBuilder;
+use nlink::netlink::link::BridgePortConfig;
 
+// The port takes mappings only once it has `vlan_tunnel` on; the kernel
+// answers EINVAL otherwise.
+conn.set_bridge_port("vxlan0", BridgePortConfig::new().vlan_tunnel(true)).await?;
 // VLAN 10 <-> VNI 10000 on a VXLAN port.
 conn.add_vlan_tunnel(BridgeVlanTunnelBuilder::new(10, 10000).dev("vxlan0")).await?;
 // Range: VLAN 100-109 <-> VNI 20000-20009

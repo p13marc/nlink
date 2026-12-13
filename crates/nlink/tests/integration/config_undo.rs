@@ -237,8 +237,8 @@ async fn the_undo_puts_a_recreated_link_back() -> Result<()> {
     .await
 }
 
-/// A removed bridge comes back as it was (#745): its options, MTU and
-/// address; the VLAN on it the kernel deleted with it, and that VLAN's
+/// A removed bridge comes back as it was (#745): its options, MTU,
+/// address and own VLANs; the VLAN on it the kernel deleted with it, and that VLAN's
 /// route; its ports, back in it with their port options and VLANs; and
 /// the static FDB entry in its database.
 #[tokio::test]
@@ -254,7 +254,11 @@ async fn the_undo_puts_a_removed_bridge_back() -> Result<()> {
             ports(NetworkConfig::new())
                 .link("br1", |l| {
                     l.bridge()
-                        .bridge_options(|b| b.vlan_filtering(true).stp(false).priority(4096))
+                        // Its own VLANs too (#992): the undo used to refuse
+                        // a bridge that had any but its default PVID.
+                        .bridge_options(|b| {
+                            b.vlan_filtering(true).stp(false).priority(4096).pvid(1).vlan(10).untagged(30)
+                        })
                         .mtu(1450)
                         .up()
                 })
@@ -463,7 +467,13 @@ async fn every_kind_comes_back_from_a_removal() -> Result<()> {
                         .vxlan_local(v4("10.0.0.1").into())
                         .vxlan_port(4789)
                         .vxlan_underlay_dev("lower")
+                        // Came back as the kernel's defaults before a
+                        // declaration had them (#993).
+                        .vxlan_ttl(16)
+                        .vxlan_tos(8)
+                        .vxlan_learning(false)
                 })
+                .link("vxe", |l| l.vxlan(0).vxlan_port(4790).vxlan_external(true).vxlan_vnifilter(true))
                 .link("mv0", |l| l.macvlan("lower").macvlan_mode(MacvlanMode::Private))
                 .link("mt0", |l| l.macvtap("lower").macvtap_mode(MacvlanMode::Vepa))
                 .link("iv0", |l| {

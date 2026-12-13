@@ -16,7 +16,7 @@
 //! other attributes, a bridge's options, a bridge port's options and VLANs.
 //! Each is checked against the comparison the diff runs, so a link that
 //! does not read back exactly is not put back as something else. A kind
-//! parameter no declaration has — a VXLAN's TTL, a VLAN's QoS map — comes
+//! parameter no declaration has — a VXLAN's port range, a VLAN's QoS map — comes
 //! back as the kernel's default, as it does when the apply recreates a
 //! link, and so does a MAC the kernel picked for a bridge no port gave one
 //! to: set, it would stop following the ports. What cannot be put back at
@@ -237,25 +237,6 @@ pub(super) fn capture(
 
     for l in closure {
         restore.tc.extend(tc_from_live(l.ifindex(), name_of(l.ifindex()), live, &mut why));
-        // The VLANs of a bridge itself, as against its ports'.
-        if l.kind() == Some("bridge") {
-            let default_pvid = InfoData::of(l).u16_ne(BRIDGE_VLAN_DEFAULT_PVID).unwrap_or(1);
-            let own: Vec<_> = live
-                .extras
-                .bridge_vlans
-                .iter()
-                .filter(|v| v.ifindex() == l.ifindex())
-                .filter(|v| !(v.vid() == default_pvid && v.is_pvid() && v.is_untagged()))
-                .map(|v| v.vid().to_string())
-                .collect();
-            if !own.is_empty() {
-                why.push(format!(
-                    "the VLANs of bridge {} itself ({}), which no declaration has",
-                    name_of(l.ifindex()),
-                    own.join(", ")
-                ));
-            }
-        }
     }
 
     // What is on the deleted links goes in every family; the flushed ports
@@ -330,7 +311,18 @@ fn link_from_live(
     let mut link = DeclaredLink {
         name: name.to_string(),
         link_type,
-        bridge: (l.kind() == Some("bridge")).then(|| bridge_from_live(l)),
+        bridge: (l.kind() == Some("bridge")).then(|| BridgeOptions {
+            // Its own VLANs, as against its ports' (#992).
+            vlans: Some(
+                live.extras
+                    .bridge_vlans
+                    .iter()
+                    .filter(|v| v.ifindex() == l.ifindex())
+                    .map(|v| PortVlan::new(v.vid(), v.is_pvid(), v.is_untagged()))
+                    .collect(),
+            ),
+            ..bridge_from_live(l)
+        }),
         ..existing_link_from_live(l, live, earlier, why)
     };
     if link.unaddressable_mac().is_some() || random_bridge_mac(l) {
@@ -467,6 +459,8 @@ fn bridge_from_live(l: &LinkMessage) -> BridgeOptions {
         forward_delay: time(FORWARD_DELAY),
         hello_time: time(HELLO_TIME),
         max_age: time(MAX_AGE),
+        // The caller's: they come from another dump.
+        vlans: None,
     }
 }
 
@@ -497,6 +491,7 @@ fn port_from_live(l: &LinkMessage, live: &Dumps<'_>) -> Option<PortOptions> {
         proxy_arp: flag(IFLA_BRPORT_PROXYARP),
         bpdu_guard: flag(IFLA_BRPORT_GUARD),
         root_block: flag(IFLA_BRPORT_PROTECT),
+        vlan_tunnel: flag(IFLA_BRPORT_VLAN_TUNNEL),
         cost: data.u32(IFLA_BRPORT_COST),
         priority: data.u16_ne(IFLA_BRPORT_PRIORITY),
         vlans: Some(vlans),
@@ -568,6 +563,12 @@ fn kind_from_live(l: &LinkMessage, names: &HashMap<u32, &str>) -> Result<Declare
             local: either(vxlan::IFLA_VXLAN_LOCAL, vxlan::IFLA_VXLAN_LOCAL6),
             port: data.u16_be(vxlan::IFLA_VXLAN_PORT),
             underlay_dev: dev(vxlan::IFLA_VXLAN_LINK)?,
+            ttl: data.u8(vxlan::IFLA_VXLAN_TTL),
+            tos: data.u8(vxlan::IFLA_VXLAN_TOS),
+            learning: data.u8(vxlan::IFLA_VXLAN_LEARNING).map(|v| v != 0),
+            external: data.u8(vxlan::IFLA_VXLAN_COLLECT_METADATA).map(|v| v != 0),
+            // Dumped only when it is on.
+            vnifilter: data.u8(vxlan::IFLA_VXLAN_VNIFILTER).map(|v| v != 0),
         },
         "macvlan" | "macvtap" => {
             let have = data.u32(macvlan::IFLA_MACVLAN_MODE).ok_or_else(|| missing("mode"))?;
@@ -1122,7 +1123,11 @@ mod tests {
                     .vxlan_local(v4("10.0.0.1").into())
                     .vxlan_port(4789)
                     .vxlan_underlay_dev("lower")
+                    .vxlan_ttl(16)
+                    .vxlan_tos(8)
+                    .vxlan_learning(false)
             })
+            .link("vxe", |l| l.vxlan(0).vxlan_external(true).vxlan_vnifilter(true))
             .link("vx6", |l| l.vxlan(101).vxlan_local(v6("fd00::1").into()).vxlan_port(8472))
             .link("mv0", |l| l.macvlan("lower").macvlan_mode(MacvlanMode::Private))
             .link("mt0", |l| l.macvtap("lower").macvtap_mode(MacvlanMode::Vepa))
