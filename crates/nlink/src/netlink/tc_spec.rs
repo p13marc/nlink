@@ -822,16 +822,18 @@ mod tests {
     }
 
     /// 10 gbit, a 32 KiB burst, the default mtu: a 6.12 kernel dumps
-    /// `buffer` 409 ticks and `mtu` 18, which read back as 32719 and 1440
-    /// bytes; the comparison goes through the same round trip.
+    /// `buffer` 409 ticks and `mtu` 19, which read back as 32719 and 1520
+    /// bytes; the comparison goes through the same round trip. The mtu is
+    /// the ticks nlink sent, 1514 bytes rounded up to 19 as tc 6.15 does
+    /// (#1046); it was 18, cut down.
     #[test]
     fn tbf_buckets_are_compared_after_the_kernels_tick_round_trip() {
-        let echo = live("tbf", Some(kernel_tbf_echo(1_250_000_000, 65_536, 409, 18)));
+        let echo = live("tbf", Some(kernel_tbf_echo(1_250_000_000, 65_536, 409, 19)));
         assert!(tbf(1_250_000_000, 32_768, 65_536, None, None).matches(&echo));
         assert!(!tbf(1_250_000_000, 65_536, 65_536, None, None).matches(&echo));
         // Without a limit nothing matches, so an apply refuses it (the
         // kernel's limit-0 TBF drops everything).
-        let black_hole = live("tbf", Some(kernel_tbf_echo(1_250_000_000, 0, 409, 18)));
+        let black_hole = live("tbf", Some(kernel_tbf_echo(1_250_000_000, 0, 409, 19)));
         assert!(!tbf(1_250_000_000, 32_768, 0, None, None).matches(&black_hole));
         assert!(
             tbf(1_250_000_000, 32_768, 0, None, None)

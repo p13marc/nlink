@@ -660,11 +660,15 @@ async fn police_framing_reads_as_tcs_and_converges() -> nlink::Result<()> {
         &[
             "rate 1mbit burst 32k mpu 64",
             "rate 1mbit burst 32k overhead 14 linklayer atm",
-            // 50k at 10mbit is 40960 us. tc drops the fraction of a
-            // microsecond before it counts ticks, and nlink does not, so a
-            // burst of 64k (52428.8 us) is 13 ticks apart.
             "rate 10mbit burst 50k peakrate 20mbit mtu 2k overhead 4 mpu 96 linklayer adsl",
             "rate 1mbit burst 32k drop",
+            // #1046: bursts whose ticks are not whole in floating point.
+            // 64k at 10mbit is 819199.99… ticks, which tc 6.15 rounds up
+            // to 819200 and nlink cut to 819199. (tc before 6.15 cut the
+            // time to whole microseconds first: 819187.)
+            "rate 10mbit burst 64k",
+            "rate 100mbit burst 32k",
+            "rate 3mbit burst 10000",
         ],
     )
     .await?;
