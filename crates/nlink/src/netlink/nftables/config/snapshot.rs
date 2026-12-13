@@ -316,7 +316,14 @@ impl NftablesConfig {
                 let managed = !set.flags.contains(SetFlags::ANONYMOUS)
                     && declared.sets().iter().any(|d| d.name() == set.name);
                 if set.data_type == Some(super::super::SetDataType::Verdict) && !managed {
-                    let elements = conn.list_set_elements(name, &set.name, family).await?;
+                    // Another tool can replace a rule, and the anonymous map
+                    // it carries, between the set dump and this one: a map
+                    // that is gone holds no chain.
+                    let elements = match conn.list_set_elements(name, &set.name, family).await {
+                        Ok(elements) => elements,
+                        Err(e) if e.is_not_found() => Vec::new(),
+                        Err(e) => return Err(e),
+                    };
                     snapshot
                         .elements
                         .insert((family, name.to_string(), set.name.clone()), elements);

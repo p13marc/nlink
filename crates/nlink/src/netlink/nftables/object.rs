@@ -130,17 +130,19 @@ impl ObjectConfig {
                 }
                 Self::Limit(limit)
             }
+            // `Other(6)` is TCP, as the kernel reads it back, for all three.
             Self::CtHelper(mut helper) => {
                 helper.family = helper_l3proto(helper.family, family);
+                helper.protocol = helper.protocol.number().into();
                 Self::CtHelper(helper)
             }
             Self::CtTimeout(mut timeout) => {
                 timeout.family = unless_the_tables(timeout.family);
+                timeout.protocol = timeout.protocol.number().into();
                 Self::CtTimeout(timeout)
             }
             Self::CtExpect(mut expect) => {
                 expect.family = expect.family.filter(|l3| *l3 as u8 != table_nfproto(family));
-                // `Other(6)` is TCP, as the kernel reads it back.
                 expect.protocol = expect.protocol.number().into();
                 Self::CtExpect(expect)
             }
@@ -203,7 +205,8 @@ impl CtHelperObject {
     pub fn new(helper: impl Into<String>, protocol: impl Into<IpProtocol>) -> Self {
         Self {
             helper: helper.into(),
-            protocol: protocol.into(),
+            // `Other(6)` is TCP: the form the kernel reads back.
+            protocol: protocol.into().number().into(),
             family: None,
         }
     }
@@ -314,7 +317,7 @@ impl CtTimeoutObject {
         timeouts: impl IntoIterator<Item = (u16, u32)>,
     ) -> Self {
         Self {
-            protocol: protocol.into(),
+            protocol: protocol.into().number().into(),
             family: None,
             timeouts: timeouts.into_iter().collect(),
         }
@@ -323,7 +326,7 @@ impl CtTimeoutObject {
     /// The seconds a TCP timeout gives `state`, if it is a TCP timeout
     /// that sets it.
     pub fn tcp_timeout(&self, state: TcpTimeout) -> Option<u32> {
-        (self.protocol == IpProtocol::Tcp)
+        (self.l4() == IpProtocol::Tcp)
             .then(|| self.timeouts.get(&(state as u16)).copied())
             .flatten()
     }
@@ -331,7 +334,7 @@ impl CtTimeoutObject {
     /// The seconds a UDP timeout gives `state`, if it is a UDP timeout
     /// that sets it.
     pub fn udp_timeout(&self, state: UdpTimeout) -> Option<u32> {
-        (self.protocol == IpProtocol::Udp)
+        (self.l4() == IpProtocol::Udp)
             .then(|| self.timeouts.get(&(state as u16)).copied())
             .flatten()
     }
@@ -340,7 +343,7 @@ impl CtTimeoutObject {
     /// or else its number.
     #[cfg(feature = "serde")]
     fn state_name(&self, state: u16) -> String {
-        let named = match self.protocol {
+        let named = match self.l4() {
             IpProtocol::Tcp => TcpTimeout::from_number(state).map(TcpTimeout::name),
             IpProtocol::Udp => UdpTimeout::from_number(state).map(UdpTimeout::name),
             _ => None,
@@ -354,12 +357,17 @@ impl CtTimeoutObject {
         self
     }
 
+    /// The protocol as the kernel reads it: `Other(6)` is TCP.
+    fn l4(&self) -> IpProtocol {
+        self.protocol.number().into()
+    }
+
     /// Is `current`, as the kernel reads it back with every state, this
     /// object: same protocol and family, and every declared timeout? This is
     /// how the declarative diff compares them, and how to check a change's
     /// target, which carries the declared states only, against the kernel.
     pub fn is_met_by(&self, current: &Self) -> bool {
-        self.protocol == current.protocol
+        self.l4() == current.l4()
             && self.family == current.family
             && self
                 .timeouts
@@ -372,7 +380,7 @@ impl CtTimeoutObject {
     /// create the object without it, so every apply would recreate it. It
     /// would take the other, and expire every connection it is set on.
     pub(crate) fn check(&self) -> Result<()> {
-        let last = match self.protocol {
+        let last = match self.l4() {
             IpProtocol::Tcp => TcpTimeout::Unack as u16,
             IpProtocol::Udp => UdpTimeout::Replied as u16,
             _ => u16::MAX,
@@ -591,13 +599,13 @@ impl CtExpectObject {
     /// Expect a `protocol` connection to `dport` within `timeout`, at most
     /// `size` at a time.
     pub fn new(
-        protocol: crate::netlink::netfilter::IpProtocol,
+        protocol: impl Into<crate::netlink::netfilter::IpProtocol>,
         dport: u16,
         timeout: Duration,
         size: u8,
     ) -> Self {
         Self {
-            protocol,
+            protocol: protocol.into().number().into(),
             family: None,
             dport,
             timeout,
@@ -1589,6 +1597,31 @@ mod tests {
         let owned = expected.to_vec();
         let state = parse_state(ObjectType::Synproxy as u32, &owned, Family::Ip).unwrap();
         assert_eq!(state.config(), Some(config));
+    }
+
+    /// Review of #1050: `IpProtocol::Other(6)` is TCP everywhere: what a
+    /// constructor stores, what a timeout's checks and accessors read, and
+    /// what the comparison takes, set through the public field too.
+    #[test]
+    fn a_protocol_given_by_number_is_the_named_one() {
+        let named = CtTimeoutObject::new(IpProtocol::Tcp, [(TcpTimeout::Established as u16, 600)]);
+        let numbered = CtTimeoutObject::new(IpProtocol::Other(6), [(TcpTimeout::Established as u16, 600)]);
+        assert_eq!(numbered.protocol, IpProtocol::Tcp);
+        let mut by_field = named.clone();
+        by_field.protocol = IpProtocol::Other(6);
+        assert_eq!(by_field.tcp_timeout(TcpTimeout::Established), Some(600));
+        assert!(by_field.is_met_by(&named) && named.is_met_by(&by_field));
+        let mut past = by_field.clone();
+        past.timeouts.insert(TcpTimeout::Unack as u16 + 1, 1);
+        assert!(past.check().is_err(), "a state TCP does not have is refused");
+        let echo = |c: ObjectConfig| c.echoed(Family::Ip);
+        assert_eq!(echo(ObjectConfig::CtTimeout(by_field)), echo(ObjectConfig::CtTimeout(named)));
+        let mut helper = CtHelperObject::new("ftp", 6);
+        assert_eq!(helper.protocol, IpProtocol::Tcp);
+        let named_helper = helper.clone();
+        helper.protocol = IpProtocol::Other(6);
+        assert_eq!(echo(ObjectConfig::CtHelper(helper)), echo(ObjectConfig::CtHelper(named_helper)));
+        assert_eq!(CtExpectObject::new(17u8, 5060, Duration::from_secs(30), 4).protocol, IpProtocol::Udp);
     }
 
     /// A synproxy whose flags leave out the MSS and the window scale reads
