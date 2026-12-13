@@ -1074,6 +1074,38 @@ sets are checked: `cargo test -p nlink --doc` in the `test` job and
 
 ## Active work
 
+**0.34.0 shipped 2026-12-13** (`0.34.0` tagged — bare, no `v`; both crates
+on crates.io). Narrative in `CHANGELOG.md ## [0.34.0]` +
+`docs/migration_guide/0.33.0-to-0.34.0.md`. It started from a review of the
+whole library before the release (#1019), which filed 65 bugs (#926–#989,
+#1018) and 25 small features (#990–#1014). The cycle closed all 90; it
+took 37 PRs over two days, and before the fixes it rebuilt the workflow so
+that a run of PRs is cheap:
+- **Landing:** changelog fragments and `scripts/land-pr.sh` (#1020), and
+  the migration guides on the union merge driver (#1038).
+- **Tests first:** a `known_bug!` marker for 44 of the bugs before any fix
+  (#1021), the skip ledger and the coverage ratchet (#1024).
+- **CI:** it runs the jobs a change needs (#1026), and the integration suite
+  runs under nextest, in parallel (#1028).
+- **What CI cannot run:** the cut runs the host-root tests (#1022) and the
+  tests on simulated hardware, in a VM (`scripts/sim-lane.sh`, #1060,
+  #1062).
+
+Lessons to carry:
+- **A method no test calls is where the bugs are.** Most of the 65 were in
+  public methods no integration test named. The coverage ratchet stops new
+  ones, and its baseline went from 402 functions to 324.
+- **Make the pipeline cheap before the batch.** Every PR waits for CI and a
+  review, in series, and a branch must be up to date to merge. The CI
+  changes landed before the fixes, one PR in CI at a time.
+- **A checklist item with no device is never walked.** netdevsim made the
+  release checklist's devlink-rate item walkable. Walking it found that no
+  VF's rate could ever have been set (#1061). The same lane confirmed #977
+  and #979, fixed the day before against hand-written bytes alone.
+- **A kernel buffer promises no alignment.** Reading a fixed struct by
+  reference refused or misread one at an odd offset; they are read by value
+  now (#1049).
+
 **0.33.0 shipped 2026-10-23** (`0.33.0` tagged — bare, no `v`; both crates
 on crates.io). Narrative in `CHANGELOG.md ## [0.33.0]` +
 `docs/migration_guide/0.32.0-to-0.33.0.md`. It started from
