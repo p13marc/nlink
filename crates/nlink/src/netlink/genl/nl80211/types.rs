@@ -675,6 +675,24 @@ impl ScanRequest {
     }
 }
 
+/// A channel switch: where the interface goes (#1012).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChannelSwitch {
+    /// Interface index.
+    pub ifindex: u32,
+    /// The control channel's frequency, in MHz.
+    pub frequency: Option<u32>,
+    /// The channel width. A value this nlink does not know is `None`.
+    pub width: Option<ChannelWidth>,
+    /// The first center frequency, in MHz.
+    pub center_freq1: Option<u32>,
+    /// The second center frequency (80+80), in MHz.
+    pub center_freq2: Option<u32>,
+    /// Beacons until the switch, in an announcement.
+    pub count: Option<u32>,
+}
+
 /// nl80211 multicast events.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -726,6 +744,34 @@ pub enum Nl80211Event {
         /// Country code (if available).
         country: Option<String>,
     },
+    /// The station roamed to another BSS (`NL80211_CMD_ROAM`, #1012).
+    Roam {
+        /// Interface index.
+        ifindex: u32,
+        /// The BSS it roamed to.
+        bssid: [u8; 6],
+    },
+    /// A station was added: a peer associated to an AP, or a mesh or IBSS
+    /// peer appeared (`NL80211_CMD_NEW_STATION`, #1012).
+    NewStation {
+        /// Interface index.
+        ifindex: u32,
+        /// The station's MAC address.
+        mac: [u8; 6],
+    },
+    /// A station was removed (`NL80211_CMD_DEL_STATION`, #1012).
+    DelStation {
+        /// Interface index.
+        ifindex: u32,
+        /// The station's MAC address.
+        mac: [u8; 6],
+    },
+    /// The interface moved to another channel
+    /// (`NL80211_CMD_CH_SWITCH_NOTIFY`, #1012).
+    ChannelSwitch(ChannelSwitch),
+    /// A channel switch was announced and is counting down
+    /// (`NL80211_CMD_CH_SWITCH_STARTED_NOTIFY`, #1012).
+    ChannelSwitchStarted(ChannelSwitch),
 }
 
 /// Connect request builder.

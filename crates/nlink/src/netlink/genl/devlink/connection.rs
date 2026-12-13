@@ -1250,6 +1250,46 @@ fn parse_health_reporter(bus: &str, device: &str, data: &[u8]) -> Option<HealthR
     }
 }
 
+/// The param, region and trap notifications (#1012), read by the parsers
+/// of the matching GET replies: the kernel fills a notification as it fills
+/// the reply. `None` for any other command, and for one that does not
+/// parse.
+pub(crate) fn parse_object_notification(cmd: u8, attrs: &[u8]) -> Option<DevlinkEvent> {
+    match cmd {
+        DEVLINK_CMD_PARAM_NEW | DEVLINK_CMD_PARAM_DEL => {
+            let mut bus = None;
+            let mut device = None;
+            for (attr_type, payload) in AttrIter::new(attrs) {
+                match attr_type {
+                    DEVLINK_ATTR_BUS_NAME => bus = attr_str(payload),
+                    DEVLINK_ATTR_DEV_NAME => device = attr_str(payload),
+                    _ => {}
+                }
+            }
+            let param = parse_param_response(&bus?, &device?, attrs)?;
+            Some(if cmd == DEVLINK_CMD_PARAM_NEW {
+                DevlinkEvent::NewParam(param)
+            } else {
+                DevlinkEvent::DelParam(param)
+            })
+        }
+        DEVLINK_CMD_REGION_NEW | DEVLINK_CMD_REGION_DEL => {
+            let region = parse_region(attrs)?;
+            let snapshot = AttrIter::new(attrs)
+                .find(|(t, _)| *t == DEVLINK_ATTR_REGION_SNAPSHOT_ID)
+                .and_then(|(_, p)| attr_u32(p));
+            Some(if cmd == DEVLINK_CMD_REGION_NEW {
+                DevlinkEvent::NewRegion { region, snapshot }
+            } else {
+                DevlinkEvent::DelRegion { region, snapshot }
+            })
+        }
+        DEVLINK_CMD_TRAP_NEW => parse_trap(attrs).map(DevlinkEvent::NewTrap),
+        DEVLINK_CMD_TRAP_DEL => parse_trap(attrs).map(DevlinkEvent::DelTrap),
+        _ => None,
+    }
+}
+
 fn parse_param_response(bus: &str, device: &str, data: &[u8]) -> Option<DevlinkParam> {
     if !ReplyHandle::of(data).is(bus, device) {
         return None;
@@ -1621,5 +1661,93 @@ mod request_shape_tests {
         conn.set_health_reporter("netdevsim", "netdevsim1", "dummy", Some(true), Some(false), Some(5000))
             .await
             .expect("the request is the one the kernel reads");
+    }
+}
+
+/// Param, region and trap notifications (#1012), on bytes written by hand
+/// from `include/uapi/linux/devlink.h` and `third_party/ynl-specs/devlink.yaml`
+/// (attribute ids as numbers): there is no devlink device on the test host.
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+
+    fn nla(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+        out.extend_from_slice(&kind.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+
+    /// BUS_NAME (1), DEV_NAME (2).
+    fn handle() -> Vec<u8> {
+        [nla(1, b"netdevsim\0"), nla(2, b"netdevsim1\0")].concat()
+    }
+
+    #[test]
+    fn a_param_notification_is_the_param() {
+        // PARAM (80): PARAM_NAME (81), PARAM_TYPE (83) = 3 (u32),
+        // PARAM_VALUES_LIST (84) of PARAM_VALUE (85): CMODE (87) = 0
+        // (runtime), DATA (86).
+        let value = [nla(87, &[0]), nla(86, &1500u32.to_ne_bytes())].concat();
+        let param = [
+            nla(81, b"test1\0"),
+            nla(83, &[3]),
+            nla(84 | 1 << 15, &nla(85 | 1 << 15, &value)),
+        ]
+        .concat();
+        let attrs = [handle(), nla(80 | 1 << 15, &param)].concat();
+        let Some(DevlinkEvent::NewParam(p)) = parse_object_notification(40, &attrs) else {
+            panic!("message 40 is a new param");
+        };
+        assert_eq!((p.bus.as_str(), p.device.as_str(), p.name.as_str()), ("netdevsim", "netdevsim1", "test1"));
+        assert_eq!(p.values.len(), 1);
+        assert!(matches!(p.values[0].data, ParamData::U32(1500)), "{:?}", p.values[0]);
+        assert!(matches!(parse_object_notification(41, &attrs), Some(DevlinkEvent::DelParam(_))));
+    }
+
+    #[test]
+    fn region_notifications_say_whether_they_are_about_a_snapshot() {
+        // REGION_NAME (88), REGION_SIZE (89, u64) for the region;
+        // REGION_SNAPSHOT_ID (92, u32) for a snapshot.
+        let region = [handle(), nla(88, b"dummy\0"), nla(89, &32768u64.to_ne_bytes())].concat();
+        let Some(DevlinkEvent::NewRegion { region: r, snapshot }) =
+            parse_object_notification(44, &region)
+        else {
+            panic!("message 44 is a new region");
+        };
+        assert_eq!((r.name.as_str(), r.size, snapshot), ("dummy", Some(32768), None));
+        let taken = [handle(), nla(88, b"dummy\0"), nla(92, &7u32.to_ne_bytes())].concat();
+        let Some(DevlinkEvent::DelRegion { region: r, snapshot }) =
+            parse_object_notification(45, &taken)
+        else {
+            panic!("message 45 is a deleted region or snapshot");
+        };
+        assert_eq!((r.name.as_str(), r.size, snapshot), ("dummy", None, Some(7)));
+    }
+
+    #[test]
+    fn trap_notifications_carry_the_trap_and_others_are_not_theirs() {
+        // TRAP_NAME (130), TRAP_ACTION (131) = 1 (trap), TRAP_TYPE (132) =
+        // 1 (exception), TRAP_GROUP_NAME (135).
+        let trap = [
+            handle(),
+            nla(130, b"igmp_query\0"),
+            nla(131, &[1]),
+            nla(132, &[1]),
+            nla(135, b"mc_snooping\0"),
+        ]
+        .concat();
+        let Some(DevlinkEvent::NewTrap(t)) = parse_object_notification(63, &trap) else {
+            panic!("message 63 is a new trap");
+        };
+        assert_eq!((t.name.as_str(), t.action, t.trap_type), ("igmp_query", TrapAction::Trap, TrapType::Exception));
+        assert_eq!(t.group.as_deref(), Some("mc_snooping"));
+        assert!(matches!(parse_object_notification(64, &trap), Some(DevlinkEvent::DelTrap(_))));
+        // A device notification is not one of these, and a param without a
+        // name does not parse.
+        assert!(parse_object_notification(3, &handle()).is_none());
+        assert!(parse_object_notification(40, &handle()).is_none());
     }
 }

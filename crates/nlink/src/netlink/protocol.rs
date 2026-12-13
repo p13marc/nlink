@@ -380,6 +380,8 @@ impl ProtocolState for Macsec {
 pub struct Mptcp {
     /// Resolved MPTCP PM GENL family ID.
     pub(crate) family_id: u16,
+    /// Multicast groups exposed by the family (name → kernel-assigned ID).
+    pub(crate) mcast_groups: ::std::collections::HashMap<String, u32>,
 }
 
 impl private::Sealed for Mptcp {}

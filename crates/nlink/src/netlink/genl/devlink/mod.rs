@@ -28,6 +28,7 @@
 //! ```
 
 pub mod connection;
+pub(crate) use connection::parse_object_notification;
 pub mod types;
 
 pub use types::*;
@@ -177,6 +178,20 @@ pub const DEVLINK_ATTR_PARAM_VALUE_CMODE: u16 = 87;
 pub const DEVLINK_CMD_PORT_NEW: u8 = 7;
 pub const DEVLINK_CMD_PORT_DEL: u8 = 8;
 pub const DEVLINK_CMD_FLASH_UPDATE_STATUS: u8 = 60;
+/// A parameter registered or changed (notification, #1012).
+pub const DEVLINK_CMD_PARAM_NEW: u8 = 40;
+/// A parameter unregistered (notification, #1012).
+pub const DEVLINK_CMD_PARAM_DEL: u8 = 41;
+/// A region or one of its snapshots created (notification, #1012).
+pub const DEVLINK_CMD_REGION_NEW: u8 = 44;
+/// A region or one of its snapshots deleted (notification, #1012).
+pub const DEVLINK_CMD_REGION_DEL: u8 = 45;
+/// A trap registered or changed (notification, #1012).
+pub const DEVLINK_CMD_TRAP_NEW: u8 = 63;
+/// A trap unregistered (notification, #1012).
+pub const DEVLINK_CMD_TRAP_DEL: u8 = 64;
+/// A region snapshot's id (u32), in a snapshot's notification.
+pub const DEVLINK_ATTR_REGION_SNAPSHOT_ID: u16 = 92;
 
 // Rate + port-function attributes (Plan 153.2). Values from
 // include/uapi/linux/devlink.h — stable ABI, must not drift.

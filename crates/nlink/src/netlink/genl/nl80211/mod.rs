@@ -68,6 +68,20 @@ pub const NL80211_CMD_NEW_SCAN_RESULTS: u8 = 34;
 pub const NL80211_CMD_SCAN_ABORTED: u8 = 35;
 pub const NL80211_CMD_GET_SURVEY: u8 = 50;
 pub const NL80211_CMD_CONNECT: u8 = 46;
+/// The station roamed to another BSS (notification, #1012).
+pub const NL80211_CMD_ROAM: u8 = 47;
+/// A channel switch completed (notification, #1012).
+pub const NL80211_CMD_CH_SWITCH_NOTIFY: u8 = 88;
+/// A channel switch was announced (notification, #1012).
+pub const NL80211_CMD_CH_SWITCH_STARTED_NOTIFY: u8 = 110;
+/// The channel width (u32, `enum nl80211_chan_width`).
+pub const NL80211_ATTR_CHANNEL_WIDTH: u16 = 159;
+/// The first center frequency, in MHz (u32).
+pub const NL80211_ATTR_CENTER_FREQ1: u16 = 160;
+/// The second center frequency, for 80+80, in MHz (u32).
+pub const NL80211_ATTR_CENTER_FREQ2: u16 = 161;
+/// Beacons until a channel switch (u32).
+pub const NL80211_ATTR_CH_SWITCH_COUNT: u16 = 183;
 pub const NL80211_CMD_DISCONNECT: u8 = 48;
 pub const NL80211_CMD_SET_POWER_SAVE: u8 = 61;
 pub const NL80211_CMD_GET_POWER_SAVE: u8 = 62;

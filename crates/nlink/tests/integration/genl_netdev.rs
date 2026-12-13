@@ -192,3 +192,75 @@ async fn queue_statistics_are_the_drivers() -> nlink::Result<()> {
     }
     Ok(())
 }
+
+/// #1012: page pools and NAPI tuning. A pool is listed only when its
+/// driver names its netdev, which veth's do not (`page_pool_params.dev`,
+/// not `.netdev`), and the host's NIC lists none either: every pool the
+/// dump does list for the device must be on one of its NAPI instances and
+/// read back by id. A missing pool is not found. Counters need
+/// `CONFIG_PAGE_POOL_STATS`, and `napi-set` Linux 6.13; without them each
+/// is `is_not_supported()`, and with them they answer.
+#[tokio::test]
+async fn page_pools_and_napi_tuning_answer_as_the_kernel_has_them() -> nlink::Result<()> {
+    use nlink::netlink::genl::netdev::NetdevNapiSetRequest;
+
+    require_root!();
+    nlink::require_module!("veth");
+    if !has_netdev_family().await {
+        return Ok(());
+    }
+    let (ns, netdev, ve0) = veth_ns("gnl-pp").await?;
+    let ethtool: Connection<Ethtool> = Connection::new_in_async(ns.name()).await?;
+    ethtool.set_features("ve0", |f| f.enable("rx-gro")).await?;
+    let napis: Vec<u32> =
+        all(netdev.dump_napis(ve0).await?).await?.iter().filter_map(|n| n.id).collect();
+    assert!(!napis.is_empty(), "GRO on: NAPI instances");
+
+    let pools = all(netdev.dump_page_pools().await?).await?;
+    for pool in pools.iter().filter(|p| p.ifindex == Some(ve0)) {
+        let id = pool.id.expect("a pool has an id");
+        assert!(pool.napi_id.is_some_and(|n| napis.iter().any(|&m| u64::from(m) == n)), "{pool:?}");
+        assert_eq!(netdev.get_page_pool(id).await?.ifindex, Some(ve0));
+    }
+    let missing = netdev.get_page_pool(0xffff_fffe).await.expect_err("no such pool");
+    assert!(missing.is_not_found(), "{missing}");
+    match netdev.get_page_pool_stats(0xffff_fffe).await {
+        Err(e) if e.is_not_supported() => {
+            eprintln!("page pool statistics: kernel built without CONFIG_PAGE_POOL_STATS");
+            let dump = match netdev.dump_page_pool_stats().await {
+                Ok(stream) => all(stream).await,
+                Err(e) => Err(e),
+            };
+            assert!(dump.is_err_and(|e| e.is_not_supported()), "the dump too");
+        }
+        other => {
+            assert!(other.is_err_and(|e| e.is_not_found()), "no such pool");
+            for stats in all(netdev.dump_page_pool_stats().await?).await? {
+                let id = stats.info.and_then(|i| i.id).expect("each names its pool");
+                assert!(pools.iter().any(|p| p.id == Some(id)), "pool {id} is listed");
+            }
+        }
+    }
+
+    let napi = napis[0];
+    let set = netdev
+        .set_napi(NetdevNapiSetRequest {
+            id: Some(napi),
+            defer_hard_irqs: Some(2),
+            gro_flush_timeout: Some(200_000),
+            ..Default::default()
+        })
+        .await;
+    match set {
+        Err(e) if e.is_not_supported() => {
+            eprintln!("napi-set: kernel < 6.13");
+            assert_eq!(netdev.get_napi(napi).await?.defer_hard_irqs, None);
+        }
+        other => {
+            other?;
+            let read = netdev.get_napi(napi).await?;
+            assert_eq!((read.defer_hard_irqs, read.gro_flush_timeout), (Some(2), Some(200_000)));
+        }
+    }
+    Ok(())
+}

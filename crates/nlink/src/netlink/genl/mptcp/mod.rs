@@ -39,7 +39,10 @@
 //! ```
 
 mod connection;
+pub(crate) mod events;
 mod types;
+
+pub use events::{MPTCP_PM_EV_GRP_NAME, MptcpConnectionInfo, MptcpEvent, MptcpSubflowInfo};
 
 pub use types::{
     MptcpAddress, MptcpAnnounceBuilder, MptcpEndpoint, MptcpEndpointBuilder, MptcpFlags,

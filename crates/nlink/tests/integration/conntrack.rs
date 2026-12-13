@@ -747,3 +747,196 @@ async fn ct_subscribe_observes_destroy_event_on_del() -> nlink::Result<()> {
         }
     }
 }
+
+/// A namespace pair whose `b` side tracks connections: a rule that reads
+/// the conntrack state is what registers the hooks in a namespace.
+async fn tracked_pair(prefix: &str, net: u8) -> nlink::Result<crate::common::topo::NsPair> {
+    let pair = crate::common::topo::NsPair::new(prefix, net).await?;
+    pair.b.exec("nft", &["add", "table", "inet", "t"])?;
+    pair.b.exec(
+        "nft",
+        &["add", "chain", "inet", "t", "in", "{ type filter hook input priority 0; }"],
+    )?;
+    pair.b.exec("nft", &["add", "rule", "inet", "t", "in", "ct", "state", "new", "counter"])?;
+    Ok(pair)
+}
+
+/// #1008: the first packet of a flow arrives as `New` and its reply as
+/// `Update`. Both were `New`: the kernel sends `IPCTNL_MSG_CT_NEW` for
+/// each, and only the header flags say which it is.
+#[tokio::test]
+async fn a_flows_first_packet_is_new_and_its_reply_an_update() -> nlink::Result<()> {
+    use std::net::UdpSocket;
+
+    use crate::common::{events::expect_event_without, traffic::in_ns};
+
+    nlink::require_root!();
+    nlink::require_modules!("nf_conntrack", "nf_conntrack_netlink", "nf_tables", "nft_ct", "veth");
+    let pair = tracked_pair("ct-upd", 71).await?;
+    let (a_addr, b_addr) = (pair.a_addr, pair.b_addr);
+    let nf: Connection<Netfilter> = nlink::Connection::new_in(pair.b.name())?;
+    nf.subscribe(&[ConntrackGroup::New, ConntrackGroup::Update, ConntrackGroup::Destroy])?;
+    let mut events = nf.events().await;
+
+    let server = in_ns(&pair.b, move || UdpSocket::bind((b_addr, 5300))).expect("bind in b");
+    let client = in_ns(&pair.a, move || UdpSocket::bind((a_addr, 5301))).expect("bind in a");
+    client.send_to(b"ping", (b_addr, 5300)).expect("send");
+
+    let ours = |e: &nlink::netlink::netfilter::ConntrackEntry| {
+        e.proto == IpProtocol::Udp && e.orig.dst_port == Some(5300) && e.orig.src_port == Some(5301)
+    };
+    let seen_reply = |e: &nlink::netlink::netfilter::ConntrackEntry| {
+        e.status.is_some_and(|s| s & ConntrackStatus::SEEN_REPLY.bits() != 0)
+    };
+    let new = expect_event_without(
+        &mut events,
+        Duration::from_secs(5),
+        "the flow's first packet as New",
+        |e| matches!(e, ConntrackEvent::New(entry) if ours(entry)),
+        |e| matches!(e, ConntrackEvent::Update(entry) if ours(entry)),
+    )
+    .await?;
+    let ConntrackEvent::New(entry) = new else { unreachable!() };
+    assert!(!seen_reply(&entry), "the first packet has no reply yet: {entry:?}");
+
+    let mut buf = [0u8; 16];
+    server.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    let (_, from) = server.recv_from(&mut buf).expect("the datagram arrives in b");
+    server.send_to(b"pong", from).expect("reply");
+
+    let update = expect_event_without(
+        &mut events,
+        Duration::from_secs(5),
+        "the flow's reply as Update",
+        |e| matches!(e, ConntrackEvent::Update(entry) if ours(entry)),
+        // One flow, one New.
+        |e| matches!(e, ConntrackEvent::New(entry) if ours(entry)),
+    )
+    .await?;
+    let ConntrackEvent::Update(entry) = update else { unreachable!() };
+    assert!(seen_reply(&entry), "the update is the reply being seen: {entry:?}");
+    Ok(())
+}
+
+/// #1008: with `nf_conntrack_timestamp` on, an entry says when its flow
+/// started and its destroy event when it ended; and every dumped entry
+/// carries the kernel's reference count. Neither was read.
+#[tokio::test]
+async fn an_entry_carries_its_timestamps_and_use_count() -> nlink::Result<()> {
+    use std::{net::UdpSocket, time::SystemTime};
+
+    use crate::common::{events::expect_event, traffic::in_ns};
+
+    nlink::require_root!();
+    nlink::require_modules!("nf_conntrack", "nf_conntrack_netlink", "nf_tables", "nft_ct", "veth");
+    let pair = tracked_pair("ct-ts", 72).await?;
+    let on = in_ns(&pair.b, || nlink::netlink::sysctl::set("net.netfilter.nf_conntrack_timestamp", "1"));
+    if let Err(e) = on {
+        eprintln!("Skipping test: sysctl 'net.netfilter.nf_conntrack_timestamp' not writable ({e})");
+        return Ok(());
+    }
+    let (a_addr, b_addr) = (pair.a_addr, pair.b_addr);
+    let nf: Connection<Netfilter> = nlink::Connection::new_in(pair.b.name())?;
+    let watch: Connection<Netfilter> = nlink::Connection::new_in(pair.b.name())?;
+    watch.subscribe(&[ConntrackGroup::Destroy])?;
+    let mut events = watch.events().await;
+
+    let before = SystemTime::now() - Duration::from_secs(1);
+    let _server = in_ns(&pair.b, move || UdpSocket::bind((b_addr, 5310))).expect("bind in b");
+    let client = in_ns(&pair.a, move || UdpSocket::bind((a_addr, 5311))).expect("bind in a");
+    client.send_to(b"ping", (b_addr, 5310)).expect("send");
+
+    let ours = |e: &nlink::netlink::netfilter::ConntrackEntry| e.orig.dst_port == Some(5310);
+    let mut entry = None;
+    for _ in 0..50 {
+        entry = nf.get_conntrack().await?.into_iter().find(ours);
+        if entry.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let entry = entry.expect("the flow has an entry in b");
+    let stamp = entry.timestamp.expect("an entry made with timestamps on has one");
+    assert!(
+        stamp.start >= before && stamp.start <= SystemTime::now() + Duration::from_secs(1),
+        "it started just now: {stamp:?}"
+    );
+    assert_eq!(stamp.stop, None, "a live flow has not ended");
+    assert!(entry.use_count.is_some_and(|n| n >= 1), "{entry:?}");
+
+    nf.del_conntrack_entry(&entry).await?;
+    let gone = expect_event(&mut events, Duration::from_secs(5), "the flow's Destroy", |e| {
+        matches!(e, ConntrackEvent::Destroy(entry) if ours(entry))
+    })
+    .await?;
+    let ConntrackEvent::Destroy(gone) = gone else { unreachable!() };
+    let ended = gone.timestamp.expect("the destroy event has the timestamps");
+    assert_eq!(ended.start, stamp.start);
+    assert!(ended.stop.is_some_and(|stop| stop >= stamp.start), "{ended:?}");
+    Ok(())
+}
+
+/// #1008: labels and a helper are written on create, read back, and a
+/// label change arrives as an update.
+#[tokio::test]
+async fn an_entrys_labels_and_helper_are_written_and_read() -> nlink::Result<()> {
+    use nlink::netlink::netfilter::ConntrackLabels;
+
+    use crate::common::events::expect_event;
+
+    nlink::require_root!();
+    nlink::require_modules!("nf_conntrack", "nf_conntrack_netlink", "nf_tables", "nft_ct", "nf_conntrack_ftp");
+    let ns = TestNamespace::new("ct-labels")?;
+    let nf = nf_in_ns(&ns)?;
+    let entry = |port: u16| {
+        ConntrackBuilder::new_v4(IpProtocol::Tcp)
+            .orig(ConntrackTuple::v4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)).ports(40000, port))
+            .status(ConntrackStatus::CONFIRMED)
+            .timeout(Duration::from_secs(120))
+            .tcp_state(TcpConntrackState::Established)
+    };
+
+    // The kernel sends an entry's events only if someone was listening
+    // when the entry was made.
+    let watch = nf_in_ns(&ns)?;
+    watch.subscribe(&[ConntrackGroup::New, ConntrackGroup::Update])?;
+    let mut events = watch.events().await;
+
+    // The kernel keeps labels only where a rule sets them. Elsewhere a
+    // create takes the request and drops the labels, and an update is
+    // refused.
+    let labels = ConntrackLabels::new().with(3).with(70);
+    nf.add_conntrack(entry(22).labels(labels)).await?;
+    let unlabelled = nf.get_conntrack().await?;
+    assert_eq!(unlabelled.len(), 1);
+    assert_eq!(unlabelled[0].labels, None, "no rule sets a label yet");
+    let refused = nf.update_conntrack(entry(22).labels(labels)).await;
+    assert!(refused.is_err(), "an update cannot drop them quietly: {refused:?}");
+    ns.exec("nft", &["add", "table", "inet", "t"])?;
+    ns.exec("nft", &["add", "chain", "inet", "t", "c"])?;
+    ns.exec("nft", &["add", "rule", "inet", "t", "c", "ct", "label", "set", "127"])?;
+
+    nf.add_conntrack(entry(21).labels(labels).helper("ftp")).await?;
+    nf.add_conntrack(entry(80)).await?;
+    let all = nf.get_conntrack().await?;
+    let ftp = all.iter().find(|e| e.orig.dst_port == Some(21)).expect("the ftp entry");
+    assert_eq!(ftp.labels, Some(labels), "{ftp:?}");
+    assert_eq!(ftp.labels.map(|l| l.bits()), Some(vec![3, 70]));
+    assert_eq!(ftp.helper.as_deref(), Some("ftp"));
+    let plain = all.iter().find(|e| e.orig.dst_port == Some(80)).expect("the plain entry");
+    assert_eq!((plain.labels.filter(|l| !l.is_empty()), plain.helper.as_deref()), (None, None));
+
+    // A label change is an update, and replaces the set.
+    let relabelled = ConntrackLabels::new().with(5);
+    nf.update_conntrack(entry(80).labels(relabelled)).await?;
+    let update = expect_event(&mut events, Duration::from_secs(5), "the label change as Update", |e| {
+        matches!(e, ConntrackEvent::Update(entry) if entry.orig.dst_port == Some(80))
+    })
+    .await?;
+    let ConntrackEvent::Update(update) = update else { unreachable!() };
+    assert_eq!(update.labels, Some(relabelled), "{update:?}");
+    let all = nf.get_conntrack().await?;
+    let ftp = all.iter().find(|e| e.orig.dst_port == Some(21)).expect("the ftp entry");
+    assert_eq!(ftp.labels, Some(labels), "the other entry keeps its labels");
+    Ok(())
+}

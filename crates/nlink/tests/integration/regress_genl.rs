@@ -215,6 +215,205 @@ async fn a_userspace_path_manager_announces_removes_and_opens_and_closes_a_subfl
     Ok(())
 }
 
+/// #1011: the same story as typed events, on both ends and in order:
+/// created, established, announced, removed, subflow established and
+/// closed, closed. Each is checked against the line `ip mptcp monitor`
+/// printed for it. There was no way to read the group: a path manager
+/// could send the four commands and never learn the token they take.
+#[tokio::test]
+async fn mptcp_events_arrive_typed_and_in_order() -> nlink::Result<()> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+
+    use nlink::netlink::addr::Ipv4Address;
+    use nlink::netlink::genl::mptcp::{MptcpAddress, MptcpAnnounceBuilder, MptcpEvent, MptcpSubflowBuilder};
+
+    use crate::common::events::expect_event;
+
+    require_root!();
+    nlink::require_modules!("veth");
+    let pair = crate::common::topo::NsPair::new("rg-mptcpev", 176).await?;
+    let userspace = crate::common::traffic::in_ns(&pair.a, || nlink::netlink::sysctl::set("net.mptcp.pm_type", "1"));
+    if let Err(e) = userspace {
+        eprintln!("Skipping test: sysctl 'net.mptcp.pm_type' not writable ({e})");
+        return Ok(());
+    }
+    let second = Ipv4Addr::new(10, 176, 0, 3);
+    pair.a
+        .connection()?
+        .add_address(Ipv4Address::with_index(pair.a_ifindex, second, 24))
+        .await?;
+
+    // Listeners first: nlink's on each end, and ip's next to them.
+    let watch_here: Connection<Mptcp> = Connection::new_in_async(pair.a.name()).await?;
+    watch_here.subscribe()?;
+    let mut here = watch_here.events().await;
+    let watch_there: Connection<Mptcp> = Connection::new_in_async(pair.b.name()).await?;
+    watch_there.subscribe()?;
+    let mut there = watch_there.events().await;
+    let mut ip_here = MptcpMonitor::start(&pair.a)?;
+    let mut ip_there = MptcpMonitor::start(&pair.b)?;
+    let within = Duration::from_secs(5);
+    // A word of a monitor line, as `key=value`.
+    let word = |line: &str, key: &str| -> String {
+        line.split_whitespace()
+            .find_map(|w| w.strip_prefix(key).and_then(|w| w.strip_prefix('=')))
+            .unwrap_or_else(|| panic!("the monitor line has {key}=: {line}"))
+            .to_string()
+    };
+
+    let listener = TcpListener::from(mptcp_socket(&pair.b));
+    let port = bind_and_listen(&listener, SocketAddrV4::new(pair.b_addr, 0)).port();
+    let accepting = std::thread::spawn(move || -> std::io::Result<(TcpListener, TcpStream)> {
+        let (mut peer, _) = listener.accept()?;
+        let mut byte = [0u8; 1];
+        peer.read_exact(&mut byte)?;
+        peer.write_all(b"y")?;
+        Ok((listener, peer))
+    });
+    let mut stream = TcpStream::from(mptcp_socket(&pair.a));
+    connect_to(&stream, SocketAddrV4::new(pair.b_addr, port));
+    stream.write_all(b"x")?;
+    let mut byte = [0u8; 1];
+    stream.read_exact(&mut byte)?;
+    let server = accepting.join().expect("the server thread ran")?;
+    let token = mptcp_token(&stream);
+    let local = stream.local_addr()?;
+    let remote = SocketAddr::from((pair.b_addr, port));
+
+    // The client's end: created, then established, with the token the
+    // socket itself reports and the addresses it has. Nothing comes
+    // between: the next event is the one expected.
+    let created = expect_event(&mut here, within, "the connection is created", |_: &MptcpEvent| true).await?;
+    let MptcpEvent::Created(info) = &created else {
+        panic!("the first event is Created: {created:?}");
+    };
+    assert_eq!((info.token, info.local, info.remote), (token, local, remote));
+    assert_eq!(info.server_side, Some(false));
+    let established = expect_event(&mut here, within, "the connection is established", |_: &MptcpEvent| true).await?;
+    let MptcpEvent::Established(info) = &established else {
+        panic!("the second event is Established: {established:?}");
+    };
+    assert_eq!((info.token, info.local, info.remote), (token, local, remote));
+    // The monitor prints the event's name right-aligned in brackets, so
+    // ` CLOSED]` is the connection's close and not a subflow's.
+    let line = ip_here.expect("ip sees it created", &[" CREATED]", &format!("token={token:08x}")]);
+    assert_eq!(
+        (word(&line, "saddr4"), word(&line, "sport"), word(&line, "dport")),
+        (local.ip().to_string(), local.port().to_string(), port.to_string()),
+        "{line}"
+    );
+    ip_here.expect("ip sees it established", &[" ESTABLISHED]", &format!("token={token:08x}")]);
+
+    // The server's end: its listener first, then a connection with its
+    // own token that says it was accepted.
+    let listening = expect_event(&mut there, within, "the server listens", |_: &MptcpEvent| true).await?;
+    // Not checked against the monitor: CI's iproute2 (6.1) predates the
+    // listener events, which came with Linux 6.2.
+    assert_eq!(listening, MptcpEvent::ListenerCreated { addr: remote });
+    let created = expect_event(&mut there, within, "the server's connection is created", |_: &MptcpEvent| true).await?;
+    let MptcpEvent::Created(info) = &created else {
+        panic!("the server's second event is Created: {created:?}");
+    };
+    assert_eq!((info.local, info.remote, info.server_side), (remote, local, Some(true)));
+    let their_token = info.token;
+    assert_eq!(their_token, mptcp_token(&server.1), "the token the accepted socket reports");
+    let established = expect_event(&mut there, within, "the server's connection is established", |_: &MptcpEvent| true).await?;
+    assert!(
+        matches!(&established, MptcpEvent::Established(info) if info.token == their_token),
+        "{established:?}"
+    );
+
+    let mptcp: Connection<Mptcp> = Connection::new_in_async(pair.a.name()).await?;
+
+    // Announce the second address as id 3: the peer hears it, and hears
+    // it taken back.
+    mptcp
+        .announce_addr(MptcpAnnounceBuilder::new(token).addr_id(3).address(IpAddr::V4(second)))
+        .await?;
+    let announced = expect_event(&mut there, within, "the announcement", |_: &MptcpEvent| true).await?;
+    let MptcpEvent::Announced { token: of, rem_id, addr, port: announced_port } = &announced else {
+        panic!("the server's fourth event is Announced: {announced:?}");
+    };
+    assert_eq!((*of, *rem_id, *addr), (their_token, 3, IpAddr::V4(second)));
+    let line = ip_there.expect("ip sees the announcement", &["ANNOUNCED", "remid=3"]);
+    assert_eq!(announced_port.map(|p| p.to_string()), Some(word(&line, "dport")), "{line}");
+    mptcp.del_addr(token, 3).await?;
+    let removed = expect_event(&mut there, within, "the removal", |_: &MptcpEvent| true).await?;
+    assert_eq!(removed, MptcpEvent::Removed { token: their_token, rem_id: 3 });
+    ip_there.expect("ip sees the removal", &["REMOVED", "remid=3"]);
+
+    // A second subflow, from the second address: established on both
+    // ends, each from its own side.
+    let target = MptcpAddress::with_port(IpAddr::V4(pair.b_addr), port);
+    mptcp
+        .create_subflow(
+            MptcpSubflowBuilder::new(token)
+                .local_addr(IpAddr::V4(second))
+                .local_id(2)
+                .remote_addr(target.clone()),
+        )
+        .await?;
+    let opened = expect_event(&mut here, within, "the subflow is established", |_: &MptcpEvent| true).await?;
+    let MptcpEvent::SubflowEstablished(subflow) = &opened else {
+        panic!("the client's third event is SubflowEstablished: {opened:?}");
+    };
+    assert_eq!((subflow.token, subflow.local.ip(), subflow.remote), (token, IpAddr::V4(second), remote));
+    assert_eq!((subflow.loc_id, subflow.backup, subflow.error), (2, false, None));
+    let line = ip_here.expect("ip sees the subflow", &["SF_ESTABLISHED", &format!("token={token:08x}")]);
+    assert_eq!(
+        (word(&line, "saddr4"), word(&line, "sport"), word(&line, "locid")),
+        (second.to_string(), subflow.local.port().to_string(), "2".to_string()),
+        "{line}"
+    );
+    let subflow_local = subflow.local;
+    let joined = expect_event(&mut there, within, "the server has the subflow", |_: &MptcpEvent| true).await?;
+    assert!(
+        matches!(&joined, MptcpEvent::SubflowEstablished(s)
+            if s.token == their_token && s.local == remote && s.remote == subflow_local),
+        "{joined:?}"
+    );
+
+    // Close it: closed on both ends.
+    mptcp
+        .destroy_subflow(
+            MptcpSubflowBuilder::new(token)
+                .local_addr(MptcpAddress::with_port(IpAddr::V4(second), subflow_local.port()))
+                .remote_addr(target),
+        )
+        .await?;
+    let closed = expect_event(&mut here, within, "the subflow is closed", |_: &MptcpEvent| true).await?;
+    assert!(
+        matches!(&closed, MptcpEvent::SubflowClosed(s) if s.token == token && s.local == subflow_local && s.remote == remote),
+        "{closed:?}"
+    );
+    ip_here.expect("ip sees the subflow closed", &["SF_CLOSED]", &format!("sport={}", subflow_local.port())]);
+    let closed = expect_event(&mut there, within, "the server's subflow is closed", |_: &MptcpEvent| true).await?;
+    assert!(
+        matches!(&closed, MptcpEvent::SubflowClosed(s) if s.token == their_token && s.remote == subflow_local),
+        "{closed:?}"
+    );
+
+    // The connection goes: each end's last event is its Closed. The
+    // first subflow's own close may come before it.
+    drop(stream);
+    drop(server);
+    let is_closed = |of: u32| move |e: &MptcpEvent| *e == MptcpEvent::Closed { token: of };
+    expect_event(&mut here, within, "the client's connection is closed", is_closed(token)).await?;
+    let listener_closed = MptcpEvent::ListenerClosed { addr: remote };
+    let last = expect_event(&mut there, within, "the server's connection or listener is closed", |e: &MptcpEvent| {
+        *e == (MptcpEvent::Closed { token: their_token }) || *e == listener_closed
+    })
+    .await?;
+    let other = expect_event(&mut there, within, "the other of the two", |e: &MptcpEvent| {
+        *e != last && (*e == (MptcpEvent::Closed { token: their_token }) || *e == listener_closed)
+    })
+    .await?;
+    assert_ne!(last, other);
+    ip_here.expect("ip sees it closed", &[" CLOSED]", &format!("token={token:08x}")]);
+    Ok(())
+}
+
 /// bind(2) and listen(2) on a socket made elsewhere; the address it got.
 fn bind_and_listen(listener: &std::net::TcpListener, addr: std::net::SocketAddrV4) -> std::net::SocketAddrV4 {
     use std::os::fd::AsRawFd;
@@ -312,5 +511,54 @@ async fn ethtool_changes_arrive_as_the_events_of_their_kind() -> nlink::Result<(
     // What `ethtool` itself reads now.
     let by_ethtool = ns.exec("ethtool", &["-l", "ve0"])?;
     assert!(by_ethtool.contains("RX:\t\t2") && by_ethtool.contains("TX:\t\t2"), "{by_ethtool}");
+    Ok(())
+}
+
+/// #1012: an ethtool request for an interface named by index sends the
+/// index (`ETHTOOL_A_HEADER_DEV_INDEX`). It was turned into a name with an
+/// `RTM_GETLINK` first: a request more, and a rename in between read
+/// another device or none.
+#[tokio::test]
+async fn an_ethtool_request_by_index_sends_the_index() -> nlink::Result<()> {
+    use nlink::netlink::AttrIter;
+    use nlink::netlink::link::DummyLink;
+    use nlink::replay::{Frame, Recorder};
+
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-ethidx")?;
+    let route = ns.connection()?;
+    route.add_link(DummyLink::new("ei0")).await?;
+    let index = route.get_link_by_name("ei0").await?.expect("ei0 exists").ifindex();
+
+    let recorder = Recorder::new();
+    let ethtool: Connection<Ethtool> = recorder.connection_async_in(ns.netns()).await?;
+    let features = ethtool.get_features(index).await?;
+    assert_eq!(features.ifname.as_deref(), Some("ei0"));
+    // The request's header (attribute 1, after the netlink and generic
+    // netlink headers) holds the index and nothing else.
+    let fixture = recorder.fixture();
+    let sent = fixture
+        .frames()
+        .iter()
+        .filter_map(|f| match f {
+            Frame::Sent(bytes) => Some(bytes),
+            _ => None,
+        })
+        .next_back()
+        .expect("a request was sent");
+    let (_, header) = AttrIter::new(&sent[20..])
+        .find(|(kind, _)| kind & 0x3FFF == 1)
+        .expect("the request has a header");
+    let named: Vec<(u16, Vec<u8>)> = AttrIter::new(header).map(|(k, v)| (k, v.to_vec())).collect();
+    assert_eq!(named, vec![(1, index.to_ne_bytes().to_vec())], "DEV_INDEX alone, no DEV_NAME");
+
+    // Renamed between two calls, the device is still the one asked for.
+    route.set_link_name_by_index(index, "ei1").await?;
+    assert_eq!(ethtool.get_features(index).await?.ifname.as_deref(), Some("ei1"));
+    // An index with no device: the kernel's ENODEV, which still reads as
+    // not found.
+    let missing = ethtool.get_features(index + 1000).await.expect_err("no such device");
+    assert!(missing.is_no_device() && missing.is_not_found(), "{missing}");
     Ok(())
 }

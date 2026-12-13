@@ -29,6 +29,7 @@
 //! ```
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -90,6 +91,8 @@ const XFRMA_POLICY_TYPE: u16 = 16;
 const XFRMA_ALG_AEAD: u16 = 18;
 const XFRMA_ALG_AUTH_TRUNC: u16 = 20;
 const XFRMA_MARK: u16 = 21;
+const XFRMA_REPLAY_ESN_VAL: u16 = 23;
+const XFRMA_SA_EXTRA_FLAGS: u16 = 24;
 // Plan 221: OFFLOAD_DEV was hardcoded to 26 (which is XFRMA_ADDRESS_FILTER); every
 // Plan 153.1 offload(...) call was emitting an 8-byte xfrm_user_offload under the
 // address-filter attr ID. Corrected to the kernel UAPI value 28.
@@ -98,6 +101,20 @@ const XFRMA_IF_ID: u16 = 31;
 /// `XFRMA_SA_PCPU` — the CPU a per-CPU SA serves (u32, RFC 9611, kernel
 /// 6.13+, #166).
 const XFRMA_SA_PCPU: u16 = 35;
+
+// SA flags (`xfrm_usersa_info.flags`)
+const XFRM_STATE_NOECN: u8 = 1;
+const XFRM_STATE_DECAP_DSCP: u8 = 2;
+const XFRM_STATE_NOPMTUDISC: u8 = 4;
+const XFRM_STATE_WILDRECV: u8 = 8;
+const XFRM_STATE_ICMP: u8 = 16;
+const XFRM_STATE_AF_UNSPEC: u8 = 32;
+const XFRM_STATE_ALIGN4: u8 = 64;
+const XFRM_STATE_ESN: u8 = 128;
+
+// Extra SA flags (`XFRMA_SA_EXTRA_FLAGS`)
+const XFRM_SA_XFLAG_DONT_ENCAP_DSCP: u32 = 1;
+const XFRM_SA_XFLAG_OSEQ_MAY_WRAP: u32 = 2;
 
 // XFRM modes
 const XFRM_MODE_TRANSPORT: u8 = 0;
@@ -315,6 +332,171 @@ pub struct XfrmLifetimeCfg {
     pub soft_use_expires_seconds: u64,
     /// Hard use expiry (seconds).
     pub hard_use_expires_seconds: u64,
+}
+
+impl XfrmLifetimeCfg {
+    /// No limit of any kind: what an SA gets when none is set. The byte
+    /// and packet limits are `u64::MAX` (the kernel's `XFRM_INF`), the
+    /// expiries 0, which is "never".
+    pub const fn infinite() -> Self {
+        Self {
+            soft_byte_limit: u64::MAX,
+            hard_byte_limit: u64::MAX,
+            soft_packet_limit: u64::MAX,
+            hard_packet_limit: u64::MAX,
+            soft_add_expires_seconds: 0,
+            hard_add_expires_seconds: 0,
+            soft_use_expires_seconds: 0,
+            hard_use_expires_seconds: 0,
+        }
+    }
+}
+
+/// The flags of an SA (`xfrm_usersa_info.flags`, `ip xfrm state … flag`),
+/// for [`XfrmSaBuilder::flags`] and from
+/// [`SecurityAssociation::state_flags`] (#1009).
+///
+/// ```
+/// use nlink::netlink::xfrm::XfrmSaFlags;
+///
+/// let flags = XfrmSaFlags::NOPMTUDISC | XfrmSaFlags::AF_UNSPEC;
+/// assert!(flags.contains(XfrmSaFlags::AF_UNSPEC) && !flags.contains(XfrmSaFlags::ESN));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct XfrmSaFlags(u8);
+
+impl XfrmSaFlags {
+    /// `noecn`: do not copy ECN bits between the outer and inner header.
+    pub const NOECN: Self = Self(XFRM_STATE_NOECN);
+    /// `decap-dscp`: copy the outer DSCP to the inner header on decap.
+    pub const DECAP_DSCP: Self = Self(XFRM_STATE_DECAP_DSCP);
+    /// `nopmtudisc`: do not set DF on the outer header.
+    pub const NOPMTUDISC: Self = Self(XFRM_STATE_NOPMTUDISC);
+    /// `wildrecv`: accept packets to any destination address.
+    pub const WILDRECV: Self = Self(XFRM_STATE_WILDRECV);
+    /// `icmp`: pass ICMP errors that concern the inner flow.
+    pub const ICMP: Self = Self(XFRM_STATE_ICMP);
+    /// `af-unspec`: the tunnel may carry the other address family.
+    pub const AF_UNSPEC: Self = Self(XFRM_STATE_AF_UNSPEC);
+    /// `align4`: pad the ESP payload to 4 bytes.
+    pub const ALIGN4: Self = Self(XFRM_STATE_ALIGN4);
+    /// `esn`: extended (64-bit) sequence numbers. Set it through
+    /// [`XfrmSaBuilder::esn`], which also sends the replay state the
+    /// kernel requires with it.
+    pub const ESN: Self = Self(XFRM_STATE_ESN);
+
+    /// No flag.
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// From the kernel's byte.
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// The kernel's byte.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Whether every flag of `other` is set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl std::ops::BitOr for XfrmSaFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+/// The extra flags of an SA (`XFRMA_SA_EXTRA_FLAGS`,
+/// `ip xfrm state … extra-flag`) (#1009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct XfrmSaExtraFlags(u32);
+
+impl XfrmSaExtraFlags {
+    /// `dont-encap-dscp`: do not copy the inner DSCP to the outer header.
+    pub const DONT_ENCAP_DSCP: Self = Self(XFRM_SA_XFLAG_DONT_ENCAP_DSCP);
+    /// `oseq-may-wrap`: let the output sequence number wrap.
+    pub const OSEQ_MAY_WRAP: Self = Self(XFRM_SA_XFLAG_OSEQ_MAY_WRAP);
+
+    /// No flag.
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// From the kernel's word.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// The kernel's word.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether every flag of `other` is set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl std::ops::BitOr for XfrmSaExtraFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+/// The replay state of an SA with extended sequence numbers
+/// (`XFRMA_REPLAY_ESN_VAL`, `struct xfrm_replay_state_esn`) (#1009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct XfrmReplayEsn {
+    /// The anti-replay window, in packets.
+    pub replay_window: u32,
+    /// The highest sequence number received: low and high half.
+    pub seq: u32,
+    /// See [`seq`](Self::seq).
+    pub seq_hi: u32,
+    /// The last sequence number sent: low and high half.
+    pub oseq: u32,
+    /// See [`oseq`](Self::oseq).
+    pub oseq_hi: u32,
+    /// The length of the window's bitmap, in 32-bit words.
+    pub bmp_len: u32,
+}
+
+impl XfrmReplayEsn {
+    /// The fixed part of `struct xfrm_replay_state_esn`: six `u32`s, in
+    /// host byte order, ahead of the bitmap.
+    const HEADER: usize = 24;
+
+    fn parse(data: &[u8]) -> Option<Self> {
+        let word = |i: usize| data.get(i * 4..i * 4 + 4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
+        Some(Self {
+            bmp_len: word(0)?,
+            oseq: word(1)?,
+            seq: word(2)?,
+            oseq_hi: word(3)?,
+            seq_hi: word(4)?,
+            replay_window: word(5)?,
+        })
+    }
+
+    /// A fresh state for a window of `replay_window` packets: the header
+    /// and a zeroed bitmap of as many words as the window needs.
+    fn fresh(replay_window: u32) -> Vec<u8> {
+        let bmp_len = replay_window.div_ceil(32);
+        let mut out = vec![0u8; Self::HEADER + bmp_len as usize * 4];
+        out[..4].copy_from_slice(&bmp_len.to_ne_bytes());
+        out[20..24].copy_from_slice(&replay_window.to_ne_bytes());
+        out
+    }
 }
 
 /// XFRM lifetime current values.
@@ -858,8 +1040,21 @@ pub struct SecurityAssociation {
     pub packets: u64,
     /// Replay window size.
     pub replay_window: u8,
-    /// Flags.
+    /// Flags: the kernel's byte. [`state_flags`](Self::state_flags) is
+    /// the typed form.
     pub flags: u8,
+    /// The soft and hard limits the SA was given.
+    pub lifetime: XfrmLifetimeCfg,
+    /// When the SA was added, in seconds since the epoch.
+    pub add_time: u64,
+    /// When it was first used, in seconds since the epoch; 0 if never.
+    pub use_time: u64,
+    /// The replay state of an SA with extended sequence numbers
+    /// (`XFRMA_REPLAY_ESN_VAL`).
+    pub replay_esn: Option<XfrmReplayEsn>,
+    /// The extra flags (`XFRMA_SA_EXTRA_FLAGS`); the kernel reports them
+    /// only when one is set.
+    pub extra_flags: Option<XfrmSaExtraFlags>,
 }
 
 /// A Security Policy (SP).
@@ -889,6 +1084,11 @@ pub struct SecurityPolicy {
 }
 
 impl SecurityAssociation {
+    /// The SA's flags, typed.
+    pub fn state_flags(&self) -> XfrmSaFlags {
+        XfrmSaFlags::from_bits(self.flags)
+    }
+
     /// What names this SA to the kernel, for [`Connection::get_sa`] and
     /// [`Connection::del_sa`]: its addresses, SPI and protocol, and its
     /// mark. `None` for an SA of an address family nlink does not read.
@@ -1025,6 +1225,9 @@ pub struct XfrmSaBuilder {
     if_id: Option<u32>,
     pcpu: Option<u32>,
     offload: Option<XfrmUserOffload>,
+    lifetime: XfrmLifetimeCfg,
+    esn_window: Option<u32>,
+    extra_flags: Option<XfrmSaExtraFlags>,
 }
 
 impl XfrmSaBuilder {
@@ -1051,7 +1254,77 @@ impl XfrmSaBuilder {
             if_id: None,
             pcpu: None,
             offload: None,
+            lifetime: XfrmLifetimeCfg::infinite(),
+            esn_window: None,
+            extra_flags: None,
         }
+    }
+
+    /// Set the SA's flags (`ip xfrm state … flag nopmtudisc af-unspec`).
+    /// They replace any set before; [`esn`](Self::esn) adds its own.
+    pub fn flags(mut self, flags: XfrmSaFlags) -> Self {
+        // ESN only through `esn()`, which also sends the replay state the
+        // kernel requires with it (EINVAL without).
+        self.flags = (flags.bits() & !XFRM_STATE_ESN) | (self.flags & XFRM_STATE_ESN);
+        self
+    }
+
+    /// Set the extra flags (`ip xfrm state … extra-flag dont-encap-dscp`).
+    pub fn extra_flags(mut self, flags: XfrmSaExtraFlags) -> Self {
+        self.extra_flags = Some(flags);
+        self
+    }
+
+    /// Extended (64-bit) sequence numbers with an anti-replay window of
+    /// `replay_window` packets (`flag esn replay-window 64`). Sets the
+    /// `esn` flag and sends the fresh replay state the kernel requires
+    /// with it; the window may be up to 4096. An inbound SA needs a
+    /// window above 0.
+    pub fn esn(mut self, replay_window: u32) -> Self {
+        self.flags |= XFRM_STATE_ESN;
+        self.esn_window = Some(replay_window);
+        self
+    }
+
+    /// All of the SA's lifetime limits at once. Start from
+    /// [`XfrmLifetimeCfg::infinite`]: a zeroed byte or packet limit
+    /// expires the SA at once.
+    pub fn lifetime(mut self, lifetime: XfrmLifetimeCfg) -> Self {
+        self.lifetime = lifetime;
+        self
+    }
+
+    /// Byte limits (`limit byte-soft … byte-hard …`): at the soft one the
+    /// kernel sends an expire event so the SA can be rekeyed, at the hard
+    /// one it deletes the SA.
+    pub fn byte_limit(mut self, soft: u64, hard: u64) -> Self {
+        self.lifetime.soft_byte_limit = soft;
+        self.lifetime.hard_byte_limit = hard;
+        self
+    }
+
+    /// Packet limits (`limit packet-soft … packet-hard …`).
+    pub fn packet_limit(mut self, soft: u64, hard: u64) -> Self {
+        self.lifetime.soft_packet_limit = soft;
+        self.lifetime.hard_packet_limit = hard;
+        self
+    }
+
+    /// Expiry counted from when the SA is added
+    /// (`limit time-soft … time-hard …`), in whole seconds. Zero is
+    /// "never".
+    pub fn add_expires(mut self, soft: Duration, hard: Duration) -> Self {
+        self.lifetime.soft_add_expires_seconds = soft.as_secs();
+        self.lifetime.hard_add_expires_seconds = hard.as_secs();
+        self
+    }
+
+    /// Expiry counted from the SA's first use
+    /// (`limit time-use-soft … time-use-hard …`), in whole seconds.
+    pub fn use_expires(mut self, soft: Duration, hard: Duration) -> Self {
+        self.lifetime.soft_use_expires_seconds = soft.as_secs();
+        self.lifetime.hard_use_expires_seconds = hard.as_secs();
+        self
     }
 
     /// Request hardware offload of this SA to the given device
@@ -1224,23 +1497,16 @@ impl XfrmSaBuilder {
                 _pad: [0; 3],
             },
             saddr,
-            lft: XfrmLifetimeCfg {
-                soft_byte_limit: u64::MAX,
-                hard_byte_limit: u64::MAX,
-                soft_packet_limit: u64::MAX,
-                hard_packet_limit: u64::MAX,
-                soft_add_expires_seconds: 0,
-                hard_add_expires_seconds: 0,
-                soft_use_expires_seconds: 0,
-                hard_use_expires_seconds: 0,
-            },
+            lft: self.lifetime,
             curlft: XfrmLifetimeCur::default(),
             stats: XfrmStats::default(),
             seq: 0,
             reqid: self.reqid,
             family,
             mode: self.mode.number(),
-            replay_window: self.replay_window,
+            // With ESN the window is in the replay state; this byte is 0,
+            // as `ip xfrm` sends it.
+            replay_window: if self.esn_window.is_some() { 0 } else { self.replay_window },
             flags: self.flags,
             _pad: [0; 7],
         }
@@ -1276,6 +1542,12 @@ impl XfrmSaBuilder {
         }
         if let Some(cpu) = self.pcpu {
             b.append_attr_u32(XFRMA_SA_PCPU, cpu);
+        }
+        if let Some(window) = self.esn_window {
+            b.append_attr(XFRMA_REPLAY_ESN_VAL, &XfrmReplayEsn::fresh(window));
+        }
+        if let Some(flags) = self.extra_flags {
+            b.append_attr_u32(XFRMA_SA_EXTRA_FLAGS, flags.bits());
         }
         if let Some(off) = &self.offload {
             // XFRMA_OFFLOAD_DEV carries `struct xfrm_user_offload`
@@ -2344,6 +2616,11 @@ pub(crate) fn parse_sa_payload(msg_data: &[u8]) -> Option<SecurityAssociation> {
         packets: info.curlft.packets,
         replay_window: info.replay_window,
         flags: info.flags,
+        lifetime: info.lft,
+        add_time: info.curlft.add_time,
+        use_time: info.curlft.use_time,
+        replay_esn: None,
+        extra_flags: None,
     };
 
     let attr_start = std::mem::size_of::<XfrmUsersaInfo>();
@@ -2379,6 +2656,17 @@ pub(crate) fn parse_sa_payload(msg_data: &[u8]) -> Option<SecurityAssociation> {
                     {
                         sa.mark = Some(*mark);
                     }
+                }
+                XFRMA_REPLAY_ESN_VAL => {
+                    sa.replay_esn = XfrmReplayEsn::parse(attr_data);
+                }
+                XFRMA_SA_EXTRA_FLAGS if attr_data.len() >= 4 => {
+                    sa.extra_flags = Some(XfrmSaExtraFlags::from_bits(u32::from_ne_bytes([
+                        attr_data[0],
+                        attr_data[1],
+                        attr_data[2],
+                        attr_data[3],
+                    ])));
                 }
                 XFRMA_SA_PCPU if attr_data.len() >= 4 => {
                     sa.pcpu = Some(u32::from_ne_bytes([
@@ -2936,6 +3224,47 @@ mod tests {
     // ==========================================================
 
     use super::{Connection, Xfrm};
+
+    /// #1009: an ESN SA carries the flag, a zero window byte and a fresh
+    /// `xfrm_replay_state_esn` whose bitmap has a word per 32 packets of
+    /// window; the limits go into `xfrm_lifetime_cfg`, which was all
+    /// infinite for every SA.
+    #[test]
+    fn an_esn_sa_carries_its_replay_state_and_its_limits() {
+        let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+        let sa = XfrmSaBuilder::new(v4(10, 0, 0, 1), v4(10, 0, 0, 2), 0x100, IpsecProtocol::Esp)
+            .flags(XfrmSaFlags::NOPMTUDISC)
+            .esn(70)
+            .flags(XfrmSaFlags::AF_UNSPEC)
+            .byte_limit(1000, 2000)
+            .add_expires(Duration::from_secs(30), Duration::from_millis(60_900));
+        let info = sa.build_usersa_info();
+        assert_eq!(info.flags, XFRM_STATE_AF_UNSPEC | XFRM_STATE_ESN, "esn survives a later flags()");
+        let no_state = XfrmSaBuilder::new(v4(10, 0, 0, 1), v4(10, 0, 0, 2), 0x100, IpsecProtocol::Esp)
+            .flags(XfrmSaFlags::ESN | XfrmSaFlags::NOECN);
+        assert_eq!(no_state.build_usersa_info().flags, XFRM_STATE_NOECN, "ESN only through esn()");
+        assert_eq!(info.replay_window, 0);
+        let lft = info.lft;
+        assert_eq!((lft.soft_byte_limit, lft.hard_byte_limit, lft.soft_packet_limit), (1000, 2000, u64::MAX));
+        assert_eq!((lft.soft_add_expires_seconds, lft.hard_add_expires_seconds), (30, 60));
+
+        // bmp_len 3 (70 packets), oseq, seq, oseq_hi, seq_hi, the window,
+        // then three zeroed words.
+        let mut want = Vec::new();
+        for word in [3u32, 0, 0, 0, 0, 70, 0, 0, 0] {
+            want.extend_from_slice(&word.to_ne_bytes());
+        }
+        assert_eq!(XfrmReplayEsn::fresh(70), want);
+        let read = XfrmReplayEsn::parse(&want).expect("a replay state");
+        assert_eq!((read.bmp_len, read.replay_window), (3, 70));
+        assert_eq!(XfrmReplayEsn::parse(&want[..20]), None, "cut short");
+
+        let plain = XfrmSaBuilder::new(v4(10, 0, 0, 1), v4(10, 0, 0, 2), 0x100, IpsecProtocol::Esp);
+        let info = plain.build_usersa_info();
+        assert_eq!((info.flags, info.replay_window), (0, 32));
+        let lft = info.lft;
+        assert_eq!(lft.as_bytes(), XfrmLifetimeCfg::infinite().as_bytes());
+    }
 
     /// Build an `add_sa` request via XfrmSaBuilder + MessageBuilder
     /// and return the full netlink frame (header + body + attrs).

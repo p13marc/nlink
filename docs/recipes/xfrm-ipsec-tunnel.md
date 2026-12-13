@@ -217,6 +217,37 @@ test fixtures they're an acceptable lab-only shortcut.
 `.replay_window(N)` if your deployment needs a wider window
 (WAN links, jittery paths).
 
+### Lifetimes, ESN and flags
+
+An SA made with the builder alone never expires and counts its packets
+in 32 bits, which wrap after 2^32 packets: at 10 Gbit/s that is minutes.
+A real SA sets limits, so the kernel asks for a rekey (the soft limit: an
+`Expire` event) before it deletes the SA (the hard one), and extended
+sequence numbers:
+
+```rust,no_run
+# fn example(site_addr: std::net::IpAddr, peer_addr: std::net::IpAddr, key: &[u8]) {
+use std::time::Duration;
+
+use nlink::netlink::xfrm::{IpsecProtocol, XfrmMode, XfrmSaBuilder, XfrmSaFlags};
+
+let sa = XfrmSaBuilder::new(site_addr, peer_addr, 0x1000, IpsecProtocol::Esp)
+    .mode(XfrmMode::Tunnel)
+    .aead_aes_gcm(key, 128)
+    // 64-bit sequence numbers, with a 64-packet anti-replay window.
+    .esn(64)
+    .flags(XfrmSaFlags::NOPMTUDISC)
+    // Rekey after 50 minutes or 4 GiB, whichever comes first.
+    .add_expires(Duration::from_secs(3000), Duration::from_secs(3600))
+    .byte_limit(4 << 30, 5 << 30);
+# let _ = sa;
+# }
+```
+
+`get_security_associations` reads them back: `sa.lifetime`,
+`sa.state_flags()`, `sa.replay_esn`, and `sa.add_time` / `sa.use_time`.
+`update_sa` changes the limits of an existing SA in place.
+
 ### MTU
 
 ESP encap adds ~30-50 bytes per packet (header + IV + ICV +

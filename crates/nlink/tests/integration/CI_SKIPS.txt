@@ -18,6 +18,7 @@
 cycle_0_19_backfill::wg_private_key_readback_round_trips	host root
 events::an_event_says_which_group_and_namespace_it_came_from	host root
 genl_netdev::queue_statistics_are_the_drivers	host root
+link::macsec_xpn_sas_carry_their_salt_ssci_and_64_bit_packet_number	host root
 link::the_macsec_genl_api_reads_and_writes_the_sci_as_the_kernel_does	host root
 namespace_spawn::namespace_spec_path_gets_the_etc_overlay_and_pid_does_not	host root
 namespace_spawn::spawn_as_runs_as_the_user_inside_the_namespace	host root

@@ -37,6 +37,8 @@ pub enum NetdevCmd {
     QstatsGet = 12,
     /// `NETDEV_CMD_BIND_RX`.
     BindRx = 13,
+    /// `NETDEV_CMD_NAPI_SET` — tune a NAPI instance (Linux 6.13).
+    NapiSet = 14,
 }
 
 /// `NETDEV_A_DEV_*`.
@@ -88,6 +90,66 @@ pub enum NetdevNapiAttr {
     Irq = 3,
     /// `NETDEV_A_NAPI_PID` — the NAPI kthread's pid, when threaded (u32).
     Pid = 4,
+    /// `NETDEV_A_NAPI_DEFER_HARD_IRQS` (u32, Linux 6.13).
+    DeferHardIrqs = 5,
+    /// `NETDEV_A_NAPI_GRO_FLUSH_TIMEOUT` — nanoseconds (uint, Linux 6.13).
+    GroFlushTimeout = 6,
+    /// `NETDEV_A_NAPI_IRQ_SUSPEND_TIMEOUT` — nanoseconds (uint, Linux 6.13).
+    IrqSuspendTimeout = 7,
+}
+
+/// `NETDEV_A_PAGE_POOL_*`. The counters and the id are `uint`s: 4 bytes
+/// on the wire when the value fits, 8 when it does not.
+#[derive(GenlAttribute, Debug, Clone, Copy, PartialEq, Eq)]
+#[genl_attribute(repr = "u16")]
+#[non_exhaustive]
+pub enum NetdevPagePoolAttr {
+    /// `NETDEV_A_PAGE_POOL_ID` (uint).
+    Id = 1,
+    /// `NETDEV_A_PAGE_POOL_IFINDEX` (u32).
+    Ifindex = 2,
+    /// `NETDEV_A_PAGE_POOL_NAPI_ID` (uint).
+    NapiId = 3,
+    /// `NETDEV_A_PAGE_POOL_INFLIGHT` (uint).
+    Inflight = 4,
+    /// `NETDEV_A_PAGE_POOL_INFLIGHT_MEM` (uint).
+    InflightMem = 5,
+    /// `NETDEV_A_PAGE_POOL_DETACH_TIME` (uint).
+    DetachTime = 6,
+    /// `NETDEV_A_PAGE_POOL_DMABUF` (u32).
+    Dmabuf = 7,
+}
+
+/// `NETDEV_A_PAGE_POOL_STATS_*`. The counters are `uint`s.
+#[derive(GenlAttribute, Debug, Clone, Copy, PartialEq, Eq)]
+#[genl_attribute(repr = "u16")]
+#[non_exhaustive]
+pub enum NetdevPagePoolStatsAttr {
+    /// `NETDEV_A_PAGE_POOL_STATS_INFO` — the pool, a nest of
+    /// [`NetdevPagePoolAttr::Id`] and `Ifindex`.
+    Info = 1,
+    /// `NETDEV_A_PAGE_POOL_STATS_ALLOC_FAST`.
+    AllocFast = 8,
+    /// `NETDEV_A_PAGE_POOL_STATS_ALLOC_SLOW`.
+    AllocSlow = 9,
+    /// `NETDEV_A_PAGE_POOL_STATS_ALLOC_SLOW_HIGH_ORDER`.
+    AllocSlowHighOrder = 10,
+    /// `NETDEV_A_PAGE_POOL_STATS_ALLOC_EMPTY`.
+    AllocEmpty = 11,
+    /// `NETDEV_A_PAGE_POOL_STATS_ALLOC_REFILL`.
+    AllocRefill = 12,
+    /// `NETDEV_A_PAGE_POOL_STATS_ALLOC_WAIVE`.
+    AllocWaive = 13,
+    /// `NETDEV_A_PAGE_POOL_STATS_RECYCLE_CACHED`.
+    RecycleCached = 14,
+    /// `NETDEV_A_PAGE_POOL_STATS_RECYCLE_CACHE_FULL`.
+    RecycleCacheFull = 15,
+    /// `NETDEV_A_PAGE_POOL_STATS_RECYCLE_RING`.
+    RecycleRing = 16,
+    /// `NETDEV_A_PAGE_POOL_STATS_RECYCLE_RING_FULL`.
+    RecycleRingFull = 17,
+    /// `NETDEV_A_PAGE_POOL_STATS_RECYCLE_RELEASED_REFCNT`.
+    RecycleReleasedRefcnt = 18,
 }
 
 /// `NETDEV_A_QSTATS_*`. The counters are `uint`s: 4 bytes on the wire

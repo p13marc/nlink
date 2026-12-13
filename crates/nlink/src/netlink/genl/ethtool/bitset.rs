@@ -230,6 +230,12 @@ impl EthtoolBitset {
             .collect()
     }
 
+    /// Every bit in the set by index, with its value: what a compact set
+    /// (no names) still says.
+    pub(crate) fn bits(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.values.iter().map(|(&index, &value)| (index, value))
+    }
+
     /// Get all bit names (set or not).
     pub fn all_names(&self) -> Vec<&str> {
         self.names.values().map(|s| s.as_str()).collect()

@@ -67,6 +67,50 @@ async fn netlink_sockets_are_listed_with_their_port_ids_and_groups() -> nlink::R
         "the socket that asked is listed as a sock_diag one: {sockets:?}"
     );
 
+    // #1010: the flags. nlink caps the ACKs of every connection, so all
+    // three say so, and no socket is memory-mapped.
+    use nlink::sockdiag::{FilterKind, NetlinkFilter, NetlinkSocketFlags, SocketFilter, SocketInfo};
+    for socket in [quiet, listening, own].into_iter().flatten() {
+        let flags = socket.flags.expect("the default query asks for the flags");
+        assert!(flags.contains(NetlinkSocketFlags::CAP_ACK), "{socket:?}");
+        assert!(!flags.contains(NetlinkSocketFlags::LISTEN_ALL_NSID), "{socket:?}");
+        assert_eq!((socket.rx_ring, socket.tx_ring), (None, None));
+    }
+    // A→B: one of them stops capping, and only that one reads back so.
+    plain.socket().set_cap_ack(false)?;
+    let again = diag.query_netlink_sockets().await?;
+    let capped = |port: u32| {
+        again
+            .iter()
+            .find(|s| s.protocol_name() == "route" && s.portid == port)
+            .and_then(|s| s.flags)
+            .map(|flags| flags.contains(NetlinkSocketFlags::CAP_ACK))
+    };
+    assert_eq!(
+        (capped(plain.socket().pid()), capped(subscribed.socket().pid())),
+        (Some(false), Some(true))
+    );
+    // The memory counters, when asked for: every socket has a receive
+    // buffer.
+    let with_memory = diag.query(&SocketFilter::netlink().show_meminfo().build()).await?;
+    assert!(
+        !with_memory.is_empty()
+            && with_memory.iter().all(|s| {
+                matches!(s, SocketInfo::Netlink(s) if s.mem_info.as_ref().is_some_and(|m| m.rcvbuf > Some(0)))
+            }),
+        "{with_memory:?}"
+    );
+    // Not asked for, not sent.
+    let without = SocketFilter {
+        kind: FilterKind::Netlink(NetlinkFilter { show_flags: false, ..Default::default() }),
+    };
+    let unflagged = diag.query(&without).await?;
+    assert!(
+        !unflagged.is_empty()
+            && unflagged.iter().all(|s| matches!(s, SocketInfo::Netlink(s) if s.flags.is_none())),
+        "{unflagged:?}"
+    );
+
     // Through the untyped query a netlink socket has no uid: its port id
     // is not one.
     let filter = nlink::sockdiag::SocketFilter::netlink().build();

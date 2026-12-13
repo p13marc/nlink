@@ -1429,10 +1429,11 @@ let conn = Connection::<Macsec>::new_async().await?;
 let device = conn.get_device("macsec0").await?;
 println!("SCI: {:016x}, cipher: {:?}", device.sci, device.cipher);
 
-// Add TX SA
+// Add TX SA. The kernel refuses an SA without a key id.
 let key = [0u8; 16]; // 128-bit key
 conn.add_tx_sa("macsec0",
     MacsecSaBuilder::new(0, &key)
+        .key_id([1; 16])
         .packet_number(1)
         .active(true)
 ).await?;
@@ -1442,9 +1443,43 @@ let peer_sci = 0x001122334455_0001u64;
 conn.add_rx_sc("macsec0", peer_sci).await?;
 conn.add_rx_sa("macsec0", peer_sci,
     MacsecSaBuilder::new(0, &key)
+        .key_id([2; 16])
         .packet_number(1)
         .active(true)
 ).await?;
+# Ok(())
+# }
+```
+
+Extended packet numbering (XPN, 64-bit packet numbers) is a cipher suite,
+chosen when the link is created: the kernel will not change it later. Each
+SA of such a link carries its SSCI and salt, and its packet number goes as
+64 bits whatever its value; one above `u32::MAX` without `xpn` is refused
+before anything is sent.
+
+```rust,no_run
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+use nlink::netlink::{Connection, Macsec, Route};
+use nlink::netlink::genl::macsec::{MacsecCipherSuite, MacsecSaBuilder};
+use nlink::netlink::link::MacsecLink;
+
+let route = Connection::<Route>::new()?;
+route.add_link(
+    MacsecLink::new("macsec1", "eth0").cipher_suite(MacsecCipherSuite::GcmAesXpn128),
+).await?;
+
+let conn = Connection::<Macsec>::new_async().await?;
+let key = [0u8; 16];
+let salt = [0x5a; 12];
+conn.add_tx_sa("macsec1",
+    MacsecSaBuilder::new(0, &key)
+        .key_id([1; 16])
+        .xpn(1, salt)          // SSCI 1
+        .packet_number(1 << 40)
+        .active(true)
+).await?;
+let sa = &conn.get_device("macsec1").await?.tx_sc.unwrap().sas[0];
+assert_eq!(sa.ssci, Some(1));
 # Ok(())
 # }
 ```
@@ -1491,6 +1526,31 @@ conn.set_limits(
         .subflows(4)
         .add_addr_accepted(4)
 ).await?;
+# Ok(())
+# }
+```
+
+The path manager's events come on their own connection (#1011): connections
+created, established and closed, addresses announced and removed, subflows
+opened and closed. A userspace path manager (`net.mptcp.pm_type = 1`) takes
+the token from them:
+
+```rust,no_run
+# async fn example() -> nlink::Result<()> {
+use nlink::netlink::genl::mptcp::{MptcpAnnounceBuilder, MptcpEvent};
+use nlink::netlink::{Connection, Mptcp};
+use tokio_stream::StreamExt;
+
+let watcher = Connection::<Mptcp>::new_async().await?;
+watcher.subscribe()?;
+let pm = Connection::<Mptcp>::new_async().await?;
+let mut events = watcher.events().await;
+while let Some(event) = events.next().await {
+    if let MptcpEvent::Established(c) = event? {
+        pm.announce_addr(MptcpAnnounceBuilder::new(c.token).addr_id(2).address(std::net::IpAddr::from([10, 0, 0, 2])))
+            .await?;
+    }
+}
 # Ok(())
 # }
 ```

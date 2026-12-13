@@ -315,8 +315,8 @@ while tokio::time::Instant::now() < deadline {
         }
         Ok(Some(Err(e))) => return Err(e),
         Ok(None) | Err(_) => break,
-        // `ConntrackEvent` is `#[non_exhaustive]`; `Update` is not
-        // matched above either.
+        // `ConntrackEvent` is `#[non_exhaustive]`; this subscription
+        // does not ask for `Update` either.
         Ok(Some(Ok(_))) => {}
     }
 }
@@ -334,16 +334,23 @@ that deliver `ConntrackEntry`-shaped messages. It skips `ExpNew` /
 explicitly — events will buffer in the kernel multicast queue but
 won't surface as `ConntrackEvent` until the expect parser lands.
 
-### `New` covers updates too
+### `New` and `Update`
 
-The kernel uses `IPCTNL_MSG_CT_NEW` for both creation *and* update
-notifications. A subscriber to both `ConntrackGroup::New` and
-`ConntrackGroup::Update` gets `ConntrackEvent::New` for everything —
-the message itself doesn't carry "this is a true creation" vs
-"this is an update" metadata that the parser can lift out without
-ambiguity. To monitor only updates, subscribe to
-`ConntrackGroup::Update` in isolation; every event then *is* an
-update.
+The kernel uses `IPCTNL_MSG_CT_NEW` for a new entry and for a change to
+one. The header flags tell them apart: ctnetlink sets
+`NLM_F_CREATE | NLM_F_EXCL` on the event for a new entry and neither on
+an update. So a subscriber to `ConntrackGroup::New` and
+`ConntrackGroup::Update` gets a flow's first packet as
+`ConntrackEvent::New` and its reply, a state change, or a mark, label or
+helper change as `ConntrackEvent::Update`. (Until 0.34 both arrived as
+`New`.) The kernel sends an entry's events only if a listener existed
+when the entry was made.
+
+An entry also carries its labels (`entry.labels`), its helper's name,
+the kernel's reference count and, with the
+`net.netfilter.nf_conntrack_timestamp` sysctl on, when the flow started;
+a `Destroy` event then says when it ended. `ConntrackBuilder::labels` and
+`ConntrackBuilder::helper` write the first two on a create or an update.
 
 `ConntrackEvent::Destroy` is unambiguous — it always corresponds to
 `IPCTNL_MSG_CT_DELETE`.
