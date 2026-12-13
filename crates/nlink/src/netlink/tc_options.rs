@@ -74,6 +74,10 @@ pub enum QdiscOptions {
     FqPie(FqPieOptions),
     /// cake - Common Applications Kept Enhanced
     Cake(CakeOptions),
+    /// codel - Controlled Delay (#1000)
+    Codel(CodelOptions),
+    /// fq - Fair Queue, the pacing scheduler (#1000)
+    Fq(FqOptions),
     /// Unknown qdisc type (contains raw options)
     Unknown(Vec<u8>),
 }
@@ -1117,6 +1121,172 @@ impl CakeOptions {
     }
 }
 
+/// codel qdisc options (#1000), as `codel_dump` reports them.
+#[derive(Debug, Clone, Default)]
+pub struct CodelOptions {
+    /// Target delay in microseconds, as the kernel reports it: a time it
+    /// keeps in 1.024 µs units, so 5 ms reads 4999.
+    pub target_us: u32,
+    /// Interval in microseconds, quantised like the target.
+    pub interval_us: u32,
+    /// Queue limit in packets.
+    pub limit: u32,
+    /// ECN marking enabled.
+    pub ecn: bool,
+    /// CE threshold in microseconds; `None` when there is none.
+    pub ce_threshold_us: Option<u32>,
+}
+
+impl CodelOptions {
+    /// The target delay.
+    pub fn target(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(u64::from(self.target_us))
+    }
+
+    /// The interval.
+    pub fn interval(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(u64::from(self.interval_us))
+    }
+
+    /// The CE threshold, when there is one.
+    pub fn ce_threshold(&self) -> Option<std::time::Duration> {
+        self.ce_threshold_us
+            .map(|us| std::time::Duration::from_micros(u64::from(us)))
+    }
+}
+
+/// fq qdisc options (#1000), as `fq_dump` reports them. The band
+/// priomap and weights, which `FqConfig` does not carry, are not read.
+#[derive(Debug, Clone, Default)]
+pub struct FqOptions {
+    /// Queue limit in packets.
+    pub limit: u32,
+    /// Per-flow limit in packets.
+    pub flow_limit: u32,
+    /// Quantum in bytes.
+    pub quantum: u32,
+    /// A new flow's quantum in bytes.
+    pub initial_quantum: u32,
+    /// The most a flow may send, in bytes per second; `u32::MAX` is no
+    /// limit. [`maxrate`](Self::maxrate) reads it.
+    pub flow_max_rate: u32,
+    /// The rate under which a flow is not paced, in bytes per second.
+    pub low_rate_threshold: u32,
+    /// The flow refill delay in microseconds. The kernel keeps jiffies:
+    /// 30 ms reads 32000 at `HZ=250`.
+    pub refill_delay_us: u32,
+    /// The mask on an orphaned packet's hash.
+    pub orphan_mask: u32,
+    /// CE threshold in microseconds; `None` when there is none.
+    pub ce_threshold_us: Option<u32>,
+    /// Pacing enabled.
+    pub pacing: bool,
+    /// log2 of the flow table's buckets.
+    pub buckets_log: u32,
+    /// The pacing timer's slack in nanoseconds.
+    pub timer_slack_ns: u32,
+    /// How far ahead a departure time may be, in microseconds.
+    pub horizon_us: u32,
+    /// Beyond the horizon, drop (`true`) or cap (`false`).
+    pub horizon_drop: bool,
+}
+
+impl FqOptions {
+    /// The most a flow may send, or `None` when it is not limited.
+    pub fn maxrate(&self) -> Option<crate::util::Rate> {
+        (self.flow_max_rate != u32::MAX)
+            .then(|| crate::util::Rate::bytes_per_sec(u64::from(self.flow_max_rate)))
+    }
+
+    /// The flow table's size in buckets.
+    pub fn buckets(&self) -> u32 {
+        1u32.checked_shl(self.buckets_log).unwrap_or(u32::MAX)
+    }
+
+    /// The flow refill delay.
+    pub fn refill_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(u64::from(self.refill_delay_us))
+    }
+
+    /// The CE threshold, when there is one.
+    pub fn ce_threshold(&self) -> Option<std::time::Duration> {
+        self.ce_threshold_us
+            .map(|us| std::time::Duration::from_micros(u64::from(us)))
+    }
+
+    /// The horizon.
+    pub fn horizon(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(u64::from(self.horizon_us))
+    }
+
+    /// The pacing timer's slack.
+    pub fn timer_slack(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(u64::from(self.timer_slack_ns))
+    }
+}
+
+/// A native-endian `u32` attribute payload; a longer one is read by its
+/// prefix.
+fn attr_u32(payload: &[u8]) -> Option<u32> {
+    payload
+        .get(..4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_ne_bytes)
+}
+
+fn parse_codel_options(data: &[u8]) -> CodelOptions {
+    use super::types::tc::qdisc::codel::*;
+    let mut opts = CodelOptions::default();
+    for (attr_type, payload) in crate::netlink::attr::AttrIter::new(data) {
+        let Some(v) = attr_u32(payload) else { continue };
+        match attr_type & 0x3FFF {
+            TCA_CODEL_TARGET => opts.target_us = v,
+            TCA_CODEL_LIMIT => opts.limit = v,
+            TCA_CODEL_INTERVAL => opts.interval_us = v,
+            TCA_CODEL_ECN => opts.ecn = v != 0,
+            TCA_CODEL_CE_THRESHOLD => opts.ce_threshold_us = Some(v),
+            _ => {}
+        }
+    }
+    opts
+}
+
+fn parse_fq_options(data: &[u8]) -> FqOptions {
+    use super::types::tc::qdisc::fq::*;
+    // What `fq_init` has where a kernel older than the attribute reports
+    // nothing: no rate limit, no CE threshold.
+    let mut opts = FqOptions {
+        flow_max_rate: u32::MAX,
+        ..FqOptions::default()
+    };
+    for (attr_type, payload) in crate::netlink::attr::AttrIter::new(data) {
+        let attr_type = attr_type & 0x3FFF;
+        if attr_type == TCA_FQ_HORIZON_DROP {
+            opts.horizon_drop = payload.first().is_some_and(|b| *b != 0);
+            continue;
+        }
+        let Some(v) = attr_u32(payload) else { continue };
+        match attr_type {
+            TCA_FQ_PLIMIT => opts.limit = v,
+            TCA_FQ_FLOW_PLIMIT => opts.flow_limit = v,
+            TCA_FQ_QUANTUM => opts.quantum = v,
+            TCA_FQ_INITIAL_QUANTUM => opts.initial_quantum = v,
+            TCA_FQ_RATE_ENABLE => opts.pacing = v != 0,
+            TCA_FQ_FLOW_MAX_RATE => opts.flow_max_rate = v,
+            TCA_FQ_BUCKETS_LOG => opts.buckets_log = v,
+            TCA_FQ_FLOW_REFILL_DELAY => opts.refill_delay_us = v,
+            TCA_FQ_ORPHAN_MASK => opts.orphan_mask = v,
+            TCA_FQ_LOW_RATE_THRESHOLD => opts.low_rate_threshold = v,
+            // `~0U` is the kernel's "no threshold".
+            TCA_FQ_CE_THRESHOLD => opts.ce_threshold_us = (v != u32::MAX).then_some(v),
+            TCA_FQ_TIMER_SLACK => opts.timer_slack_ns = v,
+            TCA_FQ_HORIZON => opts.horizon_us = v,
+            _ => {}
+        }
+    }
+    opts
+}
+
 /// Parse qdisc options from a TcMessage.
 ///
 /// Returns `None` if the message has no kind or no options.
@@ -1133,6 +1303,8 @@ pub fn parse_qdisc_options(msg: &TcMessage) -> Option<QdiscOptions> {
         "sfq" => QdiscOptions::Sfq(parse_sfq_options(data)),
         "fq_pie" => QdiscOptions::FqPie(parse_fq_pie_options(data)),
         "cake" => QdiscOptions::Cake(parse_cake_options(data)),
+        "codel" => QdiscOptions::Codel(parse_codel_options(data)),
+        "fq" => QdiscOptions::Fq(parse_fq_options(data)),
         _ => QdiscOptions::Unknown(data.clone()),
     })
 }

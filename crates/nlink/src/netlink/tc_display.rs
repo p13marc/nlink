@@ -24,8 +24,8 @@ use std::fmt::{self, Display, Formatter, Write as _};
 use std::time::Duration;
 
 use super::tc_options::{
-    CakeOptions, FqCodelOptions, FqPieOptions, HtbOptions, NetemLossModel, NetemOptions,
-    PrioOptions, QdiscOptions, SfqOptions, TbfOptions,
+    CakeOptions, CodelOptions, FqCodelOptions, FqOptions, FqPieOptions, HtbOptions,
+    NetemLossModel, NetemOptions, PrioOptions, QdiscOptions, SfqOptions, TbfOptions,
 };
 use crate::util::{Percent, Rate};
 
@@ -122,6 +122,8 @@ impl Display for QdiscOptions {
             Self::Sfq(o) => o.fmt(f),
             Self::FqPie(o) => o.fmt(f),
             Self::Cake(o) => o.fmt(f),
+            Self::Codel(o) => o.fmt(f),
+            Self::Fq(o) => o.fmt(f),
             Self::Unknown(_) => Ok(()),
         }
     }
@@ -271,6 +273,57 @@ impl Display for FqCodelOptions {
         {
             w.pair("drop_batch", batch);
         }
+        w.fmt(f)
+    }
+}
+
+impl Display for CodelOptions {
+    /// codel as tc(8) takes it (#1000). Times are those that land on the
+    /// kernel's 1.024 µs units, as for fq_codel.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let codel = |us| micros(quantised_us(us, 10));
+        let mut w = Words::new();
+        w.pair("limit", self.limit);
+        w.pair("target", codel(self.target_us));
+        w.pair("interval", codel(self.interval_us));
+        if let Some(ce) = self.ce_threshold_us {
+            w.pair("ce_threshold", codel(ce));
+        }
+        w.push(if self.ecn { "ecn" } else { "noecn" });
+        w.fmt(f)
+    }
+}
+
+impl Display for FqOptions {
+    /// fq as tc(8) takes it (#1000). `refill_delay` is kept in jiffies and
+    /// reported exactly; the bands' priomap and weights are not printed.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut w = Words::new();
+        w.pair("limit", self.limit);
+        w.pair("flow_limit", self.flow_limit);
+        w.pair("buckets", self.buckets());
+        w.pair("orphan_mask", self.orphan_mask);
+        w.pair("quantum", self.quantum);
+        w.pair("initial_quantum", self.initial_quantum);
+        if let Some(rate) = self.maxrate() {
+            w.pair("maxrate", rate);
+        }
+        w.pair(
+            "low_rate_threshold",
+            Rate::bytes_per_sec(u64::from(self.low_rate_threshold)),
+        );
+        w.pair("refill_delay", micros(self.refill_delay_us));
+        if let Some(ce) = self.ce_threshold_us {
+            w.pair("ce_threshold", micros(ce));
+        }
+        w.pair("timer_slack", time(self.timer_slack()));
+        w.pair("horizon", micros(self.horizon_us));
+        w.push(if self.horizon_drop {
+            "horizon_drop"
+        } else {
+            "horizon_cap"
+        });
+        w.push(if self.pacing { "pacing" } else { "nopacing" });
         w.fmt(f)
     }
 }

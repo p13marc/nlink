@@ -461,6 +461,42 @@ pub(crate) fn codel_declared_us(echoed: u32) -> u32 {
     if codel_round_trip_us(us) == echoed { us } else { echoed }
 }
 
+/// What the kernel reports for `us` sent to a time it keeps in psched
+/// ticks (64 ns): fq_pie's target is `PSCHED_NS2TICKS` in and
+/// `PSCHED_TICKS2NS` out, so 5001 µs reads 5000 (#1000).
+pub(crate) fn psched_round_trip_us(us: u32) -> u32 {
+    const PSCHED_SHIFT: u32 = 6;
+    let ticks = (u64::from(us) * 1_000) >> PSCHED_SHIFT;
+    u32::try_from((ticks << PSCHED_SHIFT) / 1_000).unwrap_or(u32::MAX)
+}
+
+/// The microseconds to send for a psched-tick time the kernel reports as
+/// `reported`, so that it is reported the same again.
+pub(crate) fn psched_declared_us(reported: u32) -> u32 {
+    (reported..=reported.saturating_add(1))
+        .find(|&us| psched_round_trip_us(us) == reported)
+        .unwrap_or(reported)
+}
+
+/// The tick rates a kernel is built with (`CONFIG_HZ`).
+const KERNEL_HZ: [u64; 4] = [100, 250, 300, 1000];
+
+/// Whether `live` microseconds is what a kernel reports for `declared`
+/// sent to a time it keeps in jiffies: `usecs_to_jiffies` rounds up and
+/// `jiffies_to_usecs` reports the jiffies, so 30 ms reads 32000 at
+/// `HZ=250` and 30000 at 100 or 1000 (#1000).
+///
+/// Nothing a process can read says what `HZ` is, so this accepts the
+/// report of any of the four a kernel is built with. The cost: a live
+/// value that is a slower clock's rounding of `declared` (at most 10 ms
+/// more) counts as `declared` on a faster one.
+pub(crate) fn jiffies_reports(declared: u32, live: u32) -> bool {
+    KERNEL_HZ.iter().any(|&hz| {
+        let jiffies = (u64::from(declared) * hz).div_ceil(1_000_000);
+        jiffies * 1_000_000 / hz == u64::from(live)
+    })
+}
+
 /// Split a netlink attribute blob into `(type, payload)` pairs.
 ///
 /// Shares the walk guards of the crate's other chain walkers: an entry

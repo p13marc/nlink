@@ -1613,7 +1613,7 @@ impl FqCodelConfig {
 ///     .ecn(true)
 ///     .build();
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct CodelConfig {
     /// Target queue delay.
     pub target: Option<Duration>,
@@ -1779,7 +1779,7 @@ impl QdiscConfig for CodelConfig {
 ///     .maxrate(Rate::mbit(100))
 ///     .build();
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct FqConfig {
     /// Total packet limit across the queue.
     pub limit: Option<crate::util::Packets>,
@@ -4689,7 +4689,7 @@ impl QdiscConfig for PieConfig {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FqPieConfig {
     /// Queue limit in packets.
     pub limit: Option<crate::util::Packets>,
@@ -6612,6 +6612,56 @@ pub enum CakeAckFilter {
     Aggressive,
 }
 
+/// The kernel's number for each cake mode and back, for comparing a
+/// config with a live qdisc and reading one back (#1000).
+macro_rules! cake_kernel_values {
+    ($ty:ident { $($variant:ident => $value:ident),* $(,)? }) => {
+        impl $ty {
+            pub(crate) fn to_kernel(self) -> u32 {
+                use super::types::tc::qdisc::cake::*;
+                match self {
+                    $(Self::$variant => $value,)*
+                }
+            }
+
+            pub(crate) fn from_kernel(value: u32) -> Option<Self> {
+                use super::types::tc::qdisc::cake::*;
+                match value {
+                    $($value => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+cake_kernel_values!(CakeDiffserv {
+    Diffserv3 => CAKE_DIFFSERV_DIFFSERV3,
+    Diffserv4 => CAKE_DIFFSERV_DIFFSERV4,
+    Diffserv8 => CAKE_DIFFSERV_DIFFSERV8,
+    Besteffort => CAKE_DIFFSERV_BESTEFFORT,
+    Precedence => CAKE_DIFFSERV_PRECEDENCE,
+});
+cake_kernel_values!(CakeFlowMode {
+    Flowblind => CAKE_FLOW_NONE,
+    Srchost => CAKE_FLOW_SRC_IP,
+    Dsthost => CAKE_FLOW_DST_IP,
+    Hosts => CAKE_FLOW_HOSTS,
+    Flows => CAKE_FLOW_FLOWS,
+    DualSrchost => CAKE_FLOW_DUAL_SRC,
+    DualDsthost => CAKE_FLOW_DUAL_DST,
+    Triple => CAKE_FLOW_TRIPLE,
+});
+cake_kernel_values!(CakeAtmMode {
+    None => CAKE_ATM_NONE,
+    Atm => CAKE_ATM_ATM,
+    Ptm => CAKE_ATM_PTM,
+});
+cake_kernel_values!(CakeAckFilter {
+    Disabled => CAKE_ACK_NONE,
+    Filter => CAKE_ACK_FILTER,
+    Aggressive => CAKE_ACK_AGGRESSIVE,
+});
+
 /// CAKE (Common Applications Kept Enhanced) qdisc configuration.
 ///
 /// The most-used modern AQM qdisc on real-world deployments —
@@ -6647,7 +6697,7 @@ pub enum CakeAckFilter {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CakeConfig {
     /// Bandwidth shaping limit. `None` = unlimited (let cake autorate).
     pub bandwidth: Option<crate::util::Rate>,
@@ -7204,43 +7254,16 @@ impl CakeConfig {
         }
         let diffserv = self.diffserv_mode.or(change.then_some(CakeDiffserv::Diffserv3));
         if let Some(mode) = diffserv {
-            let v = match mode {
-                CakeDiffserv::Diffserv3 => CAKE_DIFFSERV_DIFFSERV3,
-                CakeDiffserv::Diffserv4 => CAKE_DIFFSERV_DIFFSERV4,
-                CakeDiffserv::Diffserv8 => CAKE_DIFFSERV_DIFFSERV8,
-                CakeDiffserv::Besteffort => CAKE_DIFFSERV_BESTEFFORT,
-                CakeDiffserv::Precedence => CAKE_DIFFSERV_PRECEDENCE,
-            };
-            builder.append_attr_u32(TCA_CAKE_DIFFSERV_MODE, v);
+            builder.append_attr_u32(TCA_CAKE_DIFFSERV_MODE, mode.to_kernel());
         }
         if let Some(mode) = self.flow_mode.or(change.then_some(CakeFlowMode::Triple)) {
-            let v = match mode {
-                CakeFlowMode::Flowblind => CAKE_FLOW_NONE,
-                CakeFlowMode::Srchost => CAKE_FLOW_SRC_IP,
-                CakeFlowMode::Dsthost => CAKE_FLOW_DST_IP,
-                CakeFlowMode::Hosts => CAKE_FLOW_HOSTS,
-                CakeFlowMode::Flows => CAKE_FLOW_FLOWS,
-                CakeFlowMode::DualSrchost => CAKE_FLOW_DUAL_SRC,
-                CakeFlowMode::DualDsthost => CAKE_FLOW_DUAL_DST,
-                CakeFlowMode::Triple => CAKE_FLOW_TRIPLE,
-            };
-            builder.append_attr_u32(TCA_CAKE_FLOW_MODE, v);
+            builder.append_attr_u32(TCA_CAKE_FLOW_MODE, mode.to_kernel());
         }
         if let Some(mode) = self.atm_mode.or(change.then_some(CakeAtmMode::None)) {
-            let v = match mode {
-                CakeAtmMode::None => CAKE_ATM_NONE,
-                CakeAtmMode::Atm => CAKE_ATM_ATM,
-                CakeAtmMode::Ptm => CAKE_ATM_PTM,
-            };
-            builder.append_attr_u32(TCA_CAKE_ATM, v);
+            builder.append_attr_u32(TCA_CAKE_ATM, mode.to_kernel());
         }
         if let Some(mode) = self.ack_filter.or(change.then_some(CakeAckFilter::Disabled)) {
-            let v = match mode {
-                CakeAckFilter::Disabled => CAKE_ACK_NONE,
-                CakeAckFilter::Filter => CAKE_ACK_FILTER,
-                CakeAckFilter::Aggressive => CAKE_ACK_AGGRESSIVE,
-            };
-            builder.append_attr_u32(TCA_CAKE_ACK_FILTER, v);
+            builder.append_attr_u32(TCA_CAKE_ACK_FILTER, mode.to_kernel());
         }
         // The flags are sent whether on or off: `cake_change` keeps one it
         // is not sent, so a replace could never turn one off, and

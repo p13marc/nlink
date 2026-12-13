@@ -11,7 +11,7 @@ use nlink::{
     netlink::{
         link::DummyLink,
         tc::{
-            CakeConfig, FqCodelConfig, FqPieConfig, HtbQdiscConfig, NetemConfig, PrioConfig,
+            CakeConfig, CodelConfig, FqCodelConfig, FqConfig, FqPieConfig, HtbQdiscConfig, NetemConfig, PrioConfig,
             SfqConfig, TbfConfig,
         },
         tc_options::QdiscOptions,
@@ -56,6 +56,8 @@ async fn add_parsed(conn: &Connection<Route>, dev: &str, kind: &str, p: &[&str])
         "prio" => conn.add_qdisc(dev, PrioConfig::parse_params(p)?).await,
         "sfq" => conn.add_qdisc(dev, SfqConfig::parse_params(p)?).await,
         "cake" => conn.add_qdisc(dev, CakeConfig::parse_params(p)?).await,
+        "codel" => conn.add_qdisc(dev, CodelConfig::parse_params(p)?).await,
+        "fq" => conn.add_qdisc(dev, FqConfig::parse_params(p)?).await,
         other => panic!("no case for {other}"),
     }
 }
@@ -122,7 +124,9 @@ async fn qdisc_text_reinstalls_the_same_qdisc() -> Result<()> {
         "sch_htb",
         "sch_prio",
         "sch_sfq",
-        "sch_cake"
+        "sch_cake",
+        "sch_codel",
+        "sch_fq"
     );
 
     let (ns, conn) = setup("tc-display").await?;
@@ -273,6 +277,22 @@ async fn qdisc_text_reinstalls_the_same_qdisc() -> Result<()> {
             ],
         ),
         ("cake", &[]),
+        // #1000: codel and fq read back and print too.
+        (
+            "codel",
+            &["limit", "500", "target", "3ms", "interval", "50ms", "ecn", "ce_threshold", "2ms"],
+        ),
+        ("codel", &[]),
+        (
+            "fq",
+            &[
+                "limit", "5000", "flow_limit", "50", "quantum", "3000", "initial_quantum", "15000",
+                "maxrate", "10mbit", "low_rate_threshold", "100kbit", "refill_delay", "30ms",
+                "orphan_mask", "511", "ce_threshold", "3ms", "nopacing", "buckets", "2048",
+                "horizon", "5s", "horizon_cap", "timer_slack", "20us",
+            ],
+        ),
+        ("fq", &[]),
     ];
 
     for &(kind, tokens) in cases {

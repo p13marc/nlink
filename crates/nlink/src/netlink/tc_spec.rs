@@ -23,8 +23,9 @@ use super::{
     messages::TcMessage,
     psched,
     tc::{
-        ClsactConfig, DrrConfig, FqCodelConfig, HfscConfig, HtbQdiscConfig, InPlace,
-        IngressConfig, NetemConfig, PrioConfig, QdiscConfig, QfqConfig, SfqConfig, TbfConfig,
+        CakeConfig, ClsactConfig, CodelConfig, DrrConfig, FqCodelConfig, FqConfig, FqPieConfig,
+        HfscConfig, HtbQdiscConfig, InPlace, IngressConfig, NetemConfig, PrioConfig, QdiscConfig,
+        QfqConfig, SfqConfig, TbfConfig,
     },
     tc_handle::TcHandle,
 };
@@ -66,6 +67,19 @@ pub enum QdiscSpec {
     Drr(DrrConfig),
     /// QFQ, which has no parameters of its own.
     Qfq(QfqConfig),
+    /// codel (#1000). As for fq_codel, only what the config sets is sent
+    /// and compared; the kernel keeps the rest.
+    Codel(CodelConfig),
+    /// fq, the pacing scheduler (#1000). Only what the config sets is sent
+    /// and compared.
+    Fq(FqConfig),
+    /// fq_pie (#1000). Only what the config sets is sent and compared,
+    /// and its three flags, which are always sent.
+    FqPie(FqPieConfig),
+    /// cake (#1000). Every parameter is compared: one the config leaves
+    /// unset is the kernel's default for it, which a change to a live cake
+    /// sends (#957).
+    Cake(CakeConfig),
     /// The ingress hook.
     Ingress,
     /// The clsact hooks.
@@ -94,8 +108,81 @@ from_config!(
     PrioConfig => Prio,
     HfscConfig => Hfsc,
     DrrConfig => Drr,
-    QfqConfig => Qfq
+    QfqConfig => Qfq,
+    CodelConfig => Codel,
+    FqConfig => Fq,
+    FqPieConfig => FqPie,
+    CakeConfig => Cake
 );
+
+/// `ilog2` rounded up, as tc(8) and `FqConfig` turn `buckets` into
+/// `TCA_FQ_BUCKETS_LOG`.
+fn fq_buckets_log(buckets: u32) -> u32 {
+    u32::BITS - buckets.saturating_sub(1).leading_zeros()
+}
+
+/// What a live cake reports for `cfg`: its values where it sets them,
+/// `cake_init`'s where it does not (as `CakeConfig::write_change_options`
+/// sends them, #957). The bandwidth is not compared under
+/// `autorate-ingress`, which rewrites it from the traffic.
+fn cake_matches(cfg: &CakeConfig, live: &crate::netlink::tc_options::CakeOptions) -> bool {
+    use crate::netlink::tc::{CakeAckFilter, CakeAtmMode, CakeDiffserv, CakeFlowMode};
+    let us = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
+    // `cake_change` keeps a time of 0 as 1.
+    let rtt = cfg.rtt.map_or(100_000, |d| us(d).max(1));
+    let target = cfg
+        .target
+        .map(|d| us(d).max(1))
+        .or_else(|| cfg.rtt.map(|d| (us(d) / 20).max(1)))
+        .unwrap_or(5_000);
+    (cfg.autorate || live.bandwidth_bps == cfg.bandwidth.map_or(0, |r| r.as_bytes_per_sec()))
+        && live.rtt_us == rtt
+        && live.target_us == target
+        // With no overhead a cake is in raw mode; `raw` after an overhead
+        // keeps the overhead and is raw too.
+        && live.overhead == cfg.overhead.unwrap_or(0)
+        && live.raw == (cfg.raw || cfg.overhead.is_none())
+        && live.mpu == cfg.mpu.unwrap_or(0)
+        && live.memory_limit == cfg.memory_limit.map_or(0, |m| m.as_u32_saturating())
+        && live.fwmark == cfg.fwmark.unwrap_or(0)
+        && live.diffserv_mode == cfg.diffserv_mode.unwrap_or(CakeDiffserv::Diffserv3).to_kernel()
+        && live.flow_mode == cfg.flow_mode.unwrap_or(CakeFlowMode::Triple).to_kernel()
+        && live.atm_mode == cfg.atm_mode.unwrap_or(CakeAtmMode::None).to_kernel()
+        && live.ack_filter == cfg.ack_filter.unwrap_or(CakeAckFilter::Disabled).to_kernel()
+        && live.autorate == cfg.autorate
+        && live.nat == cfg.nat
+        && live.wash == cfg.wash
+        && live.ingress == cfg.ingress
+        && live.split_gso == cfg.split_gso
+}
+
+/// The config a live cake is; `None` for a mode this version has no name
+/// for.
+fn cake_from_live(o: &crate::netlink::tc_options::CakeOptions) -> Option<CakeConfig> {
+    use crate::netlink::tc::{CakeAckFilter, CakeAtmMode, CakeDiffserv, CakeFlowMode};
+    use crate::util::{Bytes, Rate};
+    let us = |v: u32| Duration::from_micros(u64::from(v));
+    Some(CakeConfig {
+        bandwidth: Some(Rate::bytes_per_sec(o.bandwidth_bps)),
+        rtt: Some(us(o.rtt_us)),
+        target: Some(us(o.target_us)),
+        // Raw mode with no overhead is a cake that was never given one.
+        overhead: (!o.raw || o.overhead != 0).then_some(o.overhead),
+        mpu: Some(o.mpu),
+        memory_limit: Some(Bytes::new(u64::from(o.memory_limit))),
+        fwmark: Some(o.fwmark),
+        diffserv_mode: Some(CakeDiffserv::from_kernel(o.diffserv_mode)?),
+        flow_mode: Some(CakeFlowMode::from_kernel(o.flow_mode)?),
+        atm_mode: Some(CakeAtmMode::from_kernel(o.atm_mode)?),
+        ack_filter: Some(CakeAckFilter::from_kernel(o.ack_filter)?),
+        autorate: o.autorate,
+        nat: o.nat,
+        raw: o.raw && o.overhead != 0,
+        wash: o.wash,
+        ingress: o.ingress,
+        split_gso: o.split_gso,
+    })
+}
 
 /// A live HFSC qdisc's default class: `hfsc_dump_qdisc()` reports its
 /// `tc_hfsc_qopt` as the bare `TCA_OPTIONS` payload.
@@ -147,6 +234,10 @@ impl QdiscSpec {
             Self::Hfsc(c) => Some(c),
             Self::Drr(c) => Some(c),
             Self::Qfq(c) => Some(c),
+            Self::Codel(c) => Some(c),
+            Self::Fq(c) => Some(c),
+            Self::FqPie(c) => Some(c),
+            Self::Cake(c) => Some(c),
             Self::Ingress => Some(&IngressConfig),
             Self::Clsact => Some(&ClsactConfig),
             Self::KernelDefault => None,
@@ -238,6 +329,51 @@ impl QdiscSpec {
                 bands: o.bands,
                 priomap: o.priomap,
             }),
+            (_, Some(O::Codel(o))) => Self::Codel(CodelConfig {
+                target: Some(us(o.target_us)),
+                interval: Some(us(o.interval_us)),
+                limit: Some(Packets::new(o.limit)),
+                ecn: Some(o.ecn),
+                ce_threshold: o.ce_threshold_us.map(us),
+            }),
+            (_, Some(O::Fq(o))) => {
+                let plain = |v: u32| Duration::from_micros(u64::from(v));
+                Self::Fq(FqConfig {
+                    limit: Some(Packets::new(o.limit)),
+                    flow_limit: Some(Packets::new(o.flow_limit)),
+                    quantum: Some(o.quantum),
+                    initial_quantum: Some(o.initial_quantum),
+                    maxrate: o.maxrate(),
+                    low_rate_threshold: Some(Rate::bytes_per_sec(u64::from(o.low_rate_threshold))),
+                    refill_delay: Some(plain(o.refill_delay_us)),
+                    orphan_mask: Some(o.orphan_mask),
+                    ce_threshold: o.ce_threshold_us.map(plain),
+                    pacing: Some(o.pacing),
+                    buckets: Some(o.buckets()),
+                    horizon: Some(plain(o.horizon_us)),
+                    horizon_drop: Some(o.horizon_drop),
+                    timer_slack: Some(o.timer_slack()),
+                })
+            }
+            (_, Some(O::FqPie(o))) => {
+                use crate::netlink::tc_recipe_internals::psched_declared_us;
+                let plain = |v: u32| Duration::from_micros(u64::from(v));
+                Self::FqPie(FqPieConfig {
+                    limit: Some(Packets::new(o.limit)),
+                    flows: Some(o.flows),
+                    target: Some(plain(psched_declared_us(o.target_us))),
+                    tupdate: Some(plain(o.tupdate_us)),
+                    alpha: Some(o.alpha),
+                    beta: Some(o.beta),
+                    quantum: Some(Bytes::new(u64::from(o.quantum))),
+                    memory_limit: Some(Bytes::new(u64::from(o.memory_limit))),
+                    ecn_prob: Some(crate::util::Percent::new(f64::from(o.ecn_prob_percent))),
+                    ecn: o.ecn,
+                    bytemode: o.bytemode,
+                    dq_rate_estimator: o.dq_rate_estimator,
+                })
+            }
+            (_, Some(O::Cake(o))) => Self::Cake(cake_from_live(&o)?),
             _ => return None,
         })
     }
@@ -353,6 +489,86 @@ impl QdiscSpec {
             (Self::Prio(cfg), Some(QdiscOptions::Prio(live))) => {
                 live.bands == cfg.bands && live.priomap == cfg.effective_priomap()
             }
+            (Self::Codel(cfg), Some(QdiscOptions::Codel(live))) => {
+                // The times are kept in 1.024 µs units, as fq_codel's.
+                let us = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
+                cfg.limit.is_none_or(|l| live.limit == l.as_u32())
+                    && cfg
+                        .target
+                        .is_none_or(|t| codel_round_trip_us(us(t)) == live.target_us)
+                    && cfg
+                        .interval
+                        .is_none_or(|i| codel_round_trip_us(us(i)) == live.interval_us)
+                    && cfg.ecn.is_none_or(|e| live.ecn == e)
+                    && cfg
+                        .ce_threshold
+                        .is_none_or(|t| live.ce_threshold_us == Some(codel_round_trip_us(us(t))))
+            }
+            (Self::Fq(cfg), Some(QdiscOptions::Fq(live))) => {
+                use crate::netlink::tc_recipe_internals::jiffies_reports;
+                // As `FqConfig::write_options` sends them: times in µs, the
+                // slack in ns, rates in bytes per second, all in 32 bits.
+                // The refill delay is kept in jiffies; the rest come back
+                // as sent.
+                let us = |d: Duration| d.as_micros() as u32;
+                let rate = |r: crate::util::Rate| r.as_u32_bytes_per_sec_saturating();
+                cfg.limit.is_none_or(|l| live.limit == l.as_u32())
+                    && cfg.flow_limit.is_none_or(|l| live.flow_limit == l.as_u32())
+                    && cfg.quantum.is_none_or(|q| live.quantum == q)
+                    && cfg.initial_quantum.is_none_or(|q| live.initial_quantum == q)
+                    && cfg.maxrate.is_none_or(|r| live.flow_max_rate == rate(r))
+                    && cfg
+                        .low_rate_threshold
+                        .is_none_or(|r| live.low_rate_threshold == rate(r))
+                    && cfg
+                        .refill_delay
+                        .is_none_or(|d| jiffies_reports(us(d), live.refill_delay_us))
+                    && cfg.orphan_mask.is_none_or(|m| live.orphan_mask == m)
+                    && cfg
+                        .ce_threshold
+                        .is_none_or(|t| live.ce_threshold_us == Some(us(t)))
+                    && cfg.pacing.is_none_or(|p| live.pacing == p)
+                    && cfg
+                        .buckets
+                        .filter(|b| *b != 0)
+                        .is_none_or(|b| live.buckets_log == fq_buckets_log(b))
+                    && cfg.timer_slack.is_none_or(|s| {
+                        live.timer_slack_ns == u32::try_from(s.as_nanos()).unwrap_or(u32::MAX)
+                    })
+                    && cfg.horizon.is_none_or(|h| {
+                        live.horizon_us == u32::try_from(h.as_micros()).unwrap_or(u32::MAX)
+                    })
+                    && cfg.horizon_drop.is_none_or(|d| live.horizon_drop == d)
+            }
+            (Self::FqPie(cfg), Some(QdiscOptions::FqPie(live))) => {
+                use crate::netlink::tc_recipe_internals::{jiffies_reports, psched_round_trip_us};
+                // The target is kept in psched ticks and the update interval
+                // in jiffies; the three flags are always sent.
+                let us = |d: Duration| d.as_micros() as u32;
+                cfg.limit.is_none_or(|l| live.limit == l.as_u32())
+                    && cfg.flows.is_none_or(|f| live.flows == f)
+                    && cfg
+                        .target
+                        .is_none_or(|t| psched_round_trip_us(us(t)) == live.target_us)
+                    && cfg
+                        .tupdate
+                        .is_none_or(|t| jiffies_reports(us(t), live.tupdate_us))
+                    && cfg.alpha.is_none_or(|a| live.alpha == a)
+                    && cfg.beta.is_none_or(|b| live.beta == b)
+                    && cfg
+                        .quantum
+                        .is_none_or(|q| live.quantum == q.as_u32_saturating())
+                    && cfg
+                        .memory_limit
+                        .is_none_or(|m| live.memory_limit == m.as_u32_saturating())
+                    && cfg
+                        .ecn_prob
+                        .is_none_or(|p| f64::from(live.ecn_prob_percent) == p.as_percent())
+                    && live.ecn == cfg.ecn
+                    && live.bytemode == cfg.bytemode
+                    && live.dq_rate_estimator == cfg.dq_rate_estimator
+            }
+            (Self::Cake(cfg), Some(QdiscOptions::Cake(live))) => cake_matches(cfg, &live),
             (Self::Hfsc(cfg), _) => hfsc_defcls(live) == Some(cfg.default_class),
             (Self::Drr(_) | Self::Qfq(_) | Self::Ingress | Self::Clsact, _) => true,
             // No parser for this kind, or no options reported: compare the
@@ -724,6 +940,278 @@ mod tests {
         // One the kernel would refuse is refused here.
         let empty = r#"{"netem":{"delay":"10ms","jitter":"2ms","distribution":[]}}"#;
         assert!(serde_json::from_str::<QdiscSpec>(empty).is_err());
+    }
+
+    /// #1000: codel, fq, fq_pie and cake with every field set survive
+    /// JSON, in the units tc writes, and what they write matches the
+    /// schema; a misspelt field is refused.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn the_new_kinds_survive_json_with_every_field_set() {
+        use crate::netlink::tc::{CakeAckFilter, CakeAtmMode, CakeDiffserv, CakeFlowMode};
+        use crate::util::Packets;
+        let ms = Duration::from_millis;
+        let specs: [QdiscSpec; 6] = [
+            CodelConfig::new()
+                .limit(Packets::new(500))
+                .target(ms(3))
+                .interval(ms(50))
+                .ecn(false)
+                .ce_threshold(ms(2))
+                .into(),
+            FqConfig::new()
+                .limit(Packets::new(5000))
+                .flow_limit(Packets::new(50))
+                .quantum(3000)
+                .initial_quantum(15000)
+                .maxrate(Rate::mbit(10))
+                .low_rate_threshold(Rate::kbit(100))
+                .refill_delay(ms(30))
+                .orphan_mask(511)
+                .ce_threshold(ms(3))
+                .pacing(false)
+                .buckets(2048)
+                .horizon(Duration::from_secs(5))
+                .horizon_drop(false)
+                .timer_slack(Duration::from_micros(20))
+                .into(),
+            FqPieConfig::new()
+                .limit(Packets::new(5000))
+                .flows(512)
+                .target(ms(10))
+                .tupdate(ms(30))
+                .alpha(3)
+                .beta(21)
+                .quantum(Bytes::new(3000))
+                .memory_limit(Bytes::mib(16))
+                .ecn_prob(Percent::new(20.0))
+                .ecn(true)
+                .bytemode(true)
+                .dq_rate_estimator(true)
+                .into(),
+            CakeConfig::new()
+                .bandwidth(Rate::mbit(10))
+                .rtt(ms(50))
+                .target(ms(4))
+                .overhead(-4)
+                .mpu(64)
+                .memory_limit(Bytes::mib(4))
+                .fwmark(0xff)
+                .diffserv_mode(CakeDiffserv::Diffserv4)
+                .flow_mode(CakeFlowMode::Triple)
+                .atm_mode(CakeAtmMode::Ptm)
+                .ack_filter(CakeAckFilter::Aggressive)
+                .autorate(true)
+                .nat(true)
+                .raw(true)
+                .wash(true)
+                .ingress(true)
+                .split_gso(false)
+                .into(),
+            CakeConfig::new().into(),
+            FqPieConfig::new().into(),
+        ];
+        for spec in &specs {
+            let json = serde_json::to_string(spec).unwrap();
+            let back: QdiscSpec = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert_eq!(&back, spec, "{json}");
+            #[cfg(feature = "schemars")]
+            crate::netlink::config::schema_check::assert_matches_schema(
+                spec,
+                crate::netlink::config::draft07_schema::<QdiscSpec>(),
+            );
+        }
+        // Modes are tc-cake(8)'s words, and units are tc's.
+        let json = serde_json::to_string(&specs[3]).unwrap();
+        for word in [
+            r#""bandwidth":"10mbit""#,
+            r#""rtt":"50ms""#,
+            r#""diffserv":"diffserv4""#,
+            r#""flow_mode":"triple-isolate""#,
+            r#""atm":"ptm""#,
+            r#""ack_filter":"ack-filter-aggressive""#,
+            r#""split_gso":false"#,
+        ] {
+            assert!(json.contains(word), "no {word} in {json}");
+        }
+        assert_eq!(serde_json::to_string(&specs[4]).unwrap(), r#"{"cake":{}}"#);
+        for bad in [
+            r#"{"cake":{"bandwith":"10mbit"}}"#,
+            r#"{"cake":{"flow_mode":"triple"}}"#,
+            r#"{"fq":{"max_rate":"10mbit"}}"#,
+            r#"{"codel":{"flows":4}}"#,
+            r#"{"fq_pie":{"ecn_prob":"120%"}}"#,
+        ] {
+            assert!(serde_json::from_str::<QdiscSpec>(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    /// #1000: what a live cake, fq_pie, fq or codel reports reads back as
+    /// a spec that matches it, in states tc cannot make as well: a cake
+    /// raw over an overhead, times off the kernel's units, a jiffy count
+    /// of any tick rate.
+    #[test]
+    fn the_new_kinds_read_back_as_specs_that_match() {
+        use crate::netlink::tc_options::CakeOptions;
+        use crate::netlink::tc_recipe_internals::{jiffies_reports, psched_round_trip_us};
+        // The comparisons take the parsed options, so build those.
+        let raw_over = CakeOptions {
+            raw: true,
+            overhead: 18,
+            rtt_us: 100_000,
+            target_us: 5_000,
+            flow_mode: 7,
+            split_gso: true,
+            ..CakeOptions::default()
+        };
+        let cfg = cake_from_live(&raw_over).expect("known modes");
+        assert_eq!((cfg.overhead, cfg.raw), (Some(18), true));
+        assert!(cake_matches(&cfg, &raw_over), "{cfg:?}");
+        let never_given = CakeOptions { overhead: 0, ..raw_over.clone() };
+        let cfg = cake_from_live(&never_given).expect("known modes");
+        assert_eq!((cfg.overhead, cfg.raw), (None, false));
+        assert!(cake_matches(&cfg, &never_given));
+        assert!(cake_matches(&CakeConfig::new(), &never_given), "an empty config is the kernel's cake");
+        // One parameter off is not a match, whichever it is.
+        for off in [
+            CakeOptions { mpu: 1, ..never_given.clone() },
+            CakeOptions { memory_limit: 1, ..never_given.clone() },
+            CakeOptions { fwmark: 1, ..never_given.clone() },
+            CakeOptions { bandwidth_bps: 1, ..never_given.clone() },
+            CakeOptions { rtt_us: 99_999, ..never_given.clone() },
+            CakeOptions { target_us: 4_999, ..never_given.clone() },
+            CakeOptions { diffserv_mode: 1, ..never_given.clone() },
+            CakeOptions { flow_mode: 0, ..never_given.clone() },
+            CakeOptions { atm_mode: 1, ..never_given.clone() },
+            CakeOptions { ack_filter: 1, ..never_given.clone() },
+            CakeOptions { nat: true, ..never_given.clone() },
+            CakeOptions { wash: true, ..never_given.clone() },
+            CakeOptions { ingress: true, ..never_given.clone() },
+            CakeOptions { autorate: true, ..never_given.clone() },
+            CakeOptions { split_gso: false, ..never_given.clone() },
+            CakeOptions { raw: false, ..never_given.clone() },
+        ] {
+            assert!(!cake_matches(&CakeConfig::new(), &off), "{off:?} matched an empty config");
+        }
+        // Under autorate-ingress the kernel rewrites the bandwidth.
+        let autorate = CakeOptions { autorate: true, bandwidth_bps: 123_456, ..never_given.clone() };
+        assert!(cake_matches(&CakeConfig::new().autorate(true), &autorate));
+        // A mode this version has no name for is not read back as another.
+        assert!(cake_from_live(&CakeOptions { flow_mode: 99, ..never_given }).is_none());
+
+        // A tick is 64 ns: every microsecond count comes back as itself or
+        // one less, and what is read back is sent as the same again.
+        for us in [1, 7, 5_000, 5_001, 7_001, 15_000, 123_457] {
+            let reported = psched_round_trip_us(us);
+            assert!(reported == us || reported + 1 == us, "{us} -> {reported}");
+            let declared = crate::netlink::tc_recipe_internals::psched_declared_us(reported);
+            assert_eq!(psched_round_trip_us(declared), reported, "{us}");
+        }
+        // 31 ms in jiffies: itself at 1000 Hz, 32 ms at 250, 33.333 ms at
+        // 300 and 40 ms at 100; never less than was asked, or another count.
+        for (live, same) in [
+            (31_000, true),
+            (32_000, true),
+            (33_333, true),
+            (40_000, true),
+            (30_000, false),
+            (36_000, false),
+        ] {
+            assert_eq!(jiffies_reports(31_000, live), same, "{live}");
+        }
+        assert_eq!(fq_buckets_log(2048), 11);
+        assert_eq!(fq_buckets_log(1500), 11);
+        assert_eq!(fq_buckets_log(1), 0);
+        // codel, fq and fq_pie as the kernel dumps them, at values that do
+        // not land on its units: each reads back as a spec that matches.
+        use crate::netlink::types::tc::qdisc::{codel::*, fq::*, fq_pie::*};
+        let at_1 = |kind: &str, options: Vec<u8>| {
+            let mut m = live(kind, Some(options));
+            m.header.tcm_handle = TcHandle::major_only(1).as_raw();
+            m
+        };
+        let attrs = |pairs: &[(u16, u32)]| -> Vec<u8> {
+            pairs.iter().flat_map(|&(t, v)| attr_u32(t, v)).collect()
+        };
+        let echoes = [
+            at_1(
+                "codel",
+                attrs(&[
+                    (TCA_CODEL_TARGET, 2_999),
+                    (TCA_CODEL_INTERVAL, 49_999),
+                    (TCA_CODEL_LIMIT, 500),
+                    (TCA_CODEL_ECN, 1),
+                    (TCA_CODEL_CE_THRESHOLD, 1_999),
+                ]),
+            ),
+            at_1(
+                "fq",
+                attrs(&[
+                    (TCA_FQ_PLIMIT, 5_000),
+                    (TCA_FQ_FLOW_PLIMIT, 50),
+                    (TCA_FQ_QUANTUM, 3_000),
+                    (TCA_FQ_INITIAL_QUANTUM, 15_000),
+                    (TCA_FQ_RATE_ENABLE, 0),
+                    (TCA_FQ_FLOW_MAX_RATE, 1_250_000),
+                    (TCA_FQ_BUCKETS_LOG, 11),
+                    (TCA_FQ_FLOW_REFILL_DELAY, 33_333),
+                    (TCA_FQ_ORPHAN_MASK, 511),
+                    (TCA_FQ_LOW_RATE_THRESHOLD, 12_500),
+                    (TCA_FQ_CE_THRESHOLD, 3_000),
+                    (TCA_FQ_TIMER_SLACK, 20_000),
+                    (TCA_FQ_HORIZON, 5_000_000),
+                ]),
+            ),
+            // No rate limit and no CE threshold, as a new fq has them.
+            at_1(
+                "fq",
+                attrs(&[
+                    (TCA_FQ_FLOW_MAX_RATE, u32::MAX),
+                    (TCA_FQ_CE_THRESHOLD, u32::MAX),
+                    (TCA_FQ_BUCKETS_LOG, 10),
+                    (TCA_FQ_QUANTUM, 3_028),
+                ]),
+            ),
+            at_1(
+                "fq_pie",
+                attrs(&[
+                    (TCA_FQ_PIE_LIMIT, 5_000),
+                    (TCA_FQ_PIE_FLOWS, 512),
+                    (TCA_FQ_PIE_TARGET, 7_000),
+                    (TCA_FQ_PIE_TUPDATE, 33_333),
+                    (TCA_FQ_PIE_ALPHA, 3),
+                    (TCA_FQ_PIE_BETA, 21),
+                    (TCA_FQ_PIE_QUANTUM, 3_000),
+                    (TCA_FQ_PIE_MEMORY_LIMIT, 1 << 24),
+                    (TCA_FQ_PIE_ECN_PROB, 20),
+                    (TCA_FQ_PIE_ECN, 1),
+                    (TCA_FQ_PIE_BYTEMODE, 0),
+                    (TCA_FQ_PIE_DQ_RATE_ESTIMATOR, 1),
+                ]),
+            ),
+        ];
+        for echo in &echoes {
+            let spec = QdiscSpec::from_live(echo).unwrap_or_else(|| panic!("{:?} reads back", echo.kind()));
+            assert!(spec.matches(echo), "{spec:?} does not match the qdisc it was read from");
+        }
+        // The unlimited fq's spec sets no rate, where a `u32::MAX` rate
+        // would not survive JSON.
+        let Some(QdiscSpec::Fq(open)) = QdiscSpec::from_live(&echoes[2]) else { panic!("an fq") };
+        assert_eq!((open.maxrate, open.ce_threshold), (None, None));
+        // A parameter the spec sets and the kernel has otherwise is seen.
+        let fq = |f: fn(FqConfig) -> FqConfig| QdiscSpec::from(f(FqConfig::new()));
+        assert!(fq(|c| c.refill_delay(Duration::from_millis(31))).matches(&echoes[1]));
+        for differs in [
+            fq(|c| c.refill_delay(Duration::from_millis(50))),
+            fq(|c| c.maxrate(Rate::mbit(11))),
+            fq(|c| c.buckets(1024)),
+            fq(|c| c.pacing(true)),
+            fq(|c| c.horizon_drop(true)),
+            fq(|c| c.timer_slack(Duration::from_micros(21))),
+            fq(|c| c.ce_threshold(Duration::from_millis(4))),
+        ] {
+            assert!(!differs.matches(&echoes[1]), "{differs:?} matched");
+        }
     }
 
     /// #959: the spec read back from a live qdisc matches that qdisc, as
