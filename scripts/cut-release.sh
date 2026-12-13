@@ -7,7 +7,9 @@
 #   1. Pre-flight: tools, `fj` signed in, clean tree, master == origin/master,
 #      workspace version == X.Y.Z, no tag yet, something to release (changelog.d/
 #      fragments or a non-empty [Unreleased]), the
-#      migration guide for a minor release, README in sync.
+#      migration guide for a minor release, README in sync, and the tests CI
+#      skips for want of host root, run here as host root
+#      (scripts/host-root-tests.sh, #1022).
 #   2. Release branch `release/X.Y.Z` with one commit `X.Y.Z`: the changelog.d/
 #      fragments folded into CHANGELOG [Unreleased] (scripts/changelog.py), then
 #      [Unreleased] promoted to [X.Y.Z] - date (a fresh empty [Unreleased]
@@ -195,6 +197,15 @@ preflight() {
         echo
         echo "$known"
         confirm "release $VERSION with these known bugs open"
+    fi
+
+    # The tests the privileged lane skips because it is a rootless
+    # container: the WireGuard declarative layer, the /etc overlay, police
+    # rates, BPF. Nothing in CI runs them, so the cut does (#1022).
+    if [[ -x scripts/host-root-tests.sh ]]; then
+        step "Host-root tests (CI_SKIPS.txt, as host root)"
+        scripts/host-root-tests.sh \
+            || fail "scripts/host-root-tests.sh: a test CI never runs failed, skipped or could not run as host root"
     fi
 
     echo "Pre-flight: cutting $VERSION (previous release ${prev:-none})."

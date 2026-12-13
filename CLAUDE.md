@@ -191,7 +191,10 @@ and is not listed fails the job, and so does a listed test that ran. A new
 test that cannot run there (it needs host root, or a module the runner's
 kernel lacks) adds its line, `<test><TAB><message>`, in the same pull
 request; `--print-ledger` prints the lines a log needs. The report also
-lists the `known_bug!` markers still present.
+lists the `known_bug!` markers still present. The `host root` lines are
+run by `scripts/host-root-tests.sh`, as host root with
+`NLINK_TEST_STRICT_HOST_ROOT=1`, and `cut-release.sh` runs it before every
+cut (#1022); run it too before landing a change those tests cover.
 
 **A public async fn has an integration test.**
 `scripts/audit_test_coverage.py` (in the `audits` job) fails on a
@@ -1375,8 +1378,9 @@ flow the 0.27–0.29 cuts used, on this Forgejo forge with `fj`:
 1. Pre-flight: `fj` signed in, clean tree on an up-to-date master, workspace
    version == X.Y.Z, no tag yet, fragments or a non-empty `[Unreleased]`, the migration
    guide for a minor release (and its row in the guides' README), README in
-   sync. It lists the `known_bug!` markers still open and asks before going
-   on with any.
+   sync. It runs the tests CI skips for want of host root
+   (`scripts/host-root-tests.sh`, about 80 s, needs `sudo`). It lists the
+   `known_bug!` markers still open and asks before going on with any.
 2. A `release/X.Y.Z` branch with one commit `X.Y.Z`: the `changelog.d/`
    fragments folded into `[Unreleased]`, that promoted to `[X.Y.Z] - date`,
    plus the CLAUDE.md "Active work" update, made while the script waits.

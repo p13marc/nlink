@@ -10,8 +10,9 @@
 #                WireGuard device, loading BPF; and a test that opens
 #                /dev/net/tun, which the container may not have
 #   module ovpn  needs Linux 6.16
-# A local run as host root covers the first group. Nothing in CI does:
-# every line here is a test this lane does not run.
+# scripts/host-root-tests.sh runs the first group as host root, and
+# scripts/cut-release.sh runs it before every cut (#1022). Nothing in CI
+# does: every line here is a test this lane does not run.
 #
 # A container whose /proc/sys is read-only (rootless podman on a dev host)
 # skips eight more, as `read-only /proc/sys`. The runner's is writable.
