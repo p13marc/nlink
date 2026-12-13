@@ -734,6 +734,68 @@ impl Connection<Devlink> {
             .collect())
     }
 
+    /// List trap groups across all devlink devices (`devlink trap group
+    /// show`, #1012).
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_trap_groups"))]
+    pub async fn get_trap_groups(&self) -> Result<Vec<DevlinkTrapGroup>> {
+        let responses = self.devlink_dump(DEVLINK_CMD_TRAP_GROUP_GET).await?;
+        Ok(responses
+            .iter()
+            .filter(|p| p.len() >= GENL_HDRLEN)
+            .filter_map(|p| parse_trap_group(&p[GENL_HDRLEN..]))
+            .collect())
+    }
+
+    /// A device's trap group by name; `None` if the device has none of
+    /// that name. A device the kernel does not know is an error.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_trap_group"))]
+    pub async fn get_trap_group(
+        &self,
+        bus: &str,
+        device: &str,
+        name: &str,
+    ) -> Result<Option<DevlinkTrapGroup>> {
+        let responses = self
+            .devlink_dump_with_device(DEVLINK_CMD_TRAP_GROUP_GET, bus, device)
+            .await?;
+        Ok(responses
+            .iter()
+            .filter(|p| p.len() >= GENL_HDRLEN)
+            .filter_map(|p| parse_trap_group(&p[GENL_HDRLEN..]))
+            .find(|g| g.bus == bus && g.device == device && g.name == name))
+    }
+
+    /// List trap policers across all devlink devices (`devlink trap
+    /// policer show`, #1012).
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_trap_policers"))]
+    pub async fn get_trap_policers(&self) -> Result<Vec<DevlinkTrapPolicer>> {
+        let responses = self.devlink_dump(DEVLINK_CMD_TRAP_POLICER_GET).await?;
+        Ok(responses
+            .iter()
+            .filter(|p| p.len() >= GENL_HDRLEN)
+            .filter_map(|p| parse_trap_policer(&p[GENL_HDRLEN..]))
+            .collect())
+    }
+
+    /// A device's trap policer by id; `None` if the device has none of
+    /// that id. A device the kernel does not know is an error.
+    #[tracing::instrument(level = "debug", skip_all, fields(method = "get_trap_policer"))]
+    pub async fn get_trap_policer(
+        &self,
+        bus: &str,
+        device: &str,
+        id: u32,
+    ) -> Result<Option<DevlinkTrapPolicer>> {
+        let responses = self
+            .devlink_dump_with_device(DEVLINK_CMD_TRAP_POLICER_GET, bus, device)
+            .await?;
+        Ok(responses
+            .iter()
+            .filter(|p| p.len() >= GENL_HDRLEN)
+            .filter_map(|p| parse_trap_policer(&p[GENL_HDRLEN..]))
+            .find(|p| p.bus == bus && p.device == device && p.id == id))
+    }
+
     /// List address regions across all devlink devices.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_regions"))]
     pub async fn get_regions(&self) -> Result<Vec<DevlinkRegion>> {
@@ -831,6 +893,75 @@ fn parse_shared_buffer(data: &[u8]) -> Option<SharedBuffer> {
         egress_pools: egr_pools,
         ingress_tcs: ing_tcs,
         egress_tcs: egr_tcs,
+    })
+}
+
+/// `DEVLINK_ATTR_STATS`: (rx packets, rx bytes, rx dropped), each as the
+/// kernel put it. Attribute 0 is a counter here, not padding.
+fn parse_trap_stats(data: &[u8]) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let mut stats = (None, None, None);
+    for (attr_type, payload) in AttrIter::new(data) {
+        match attr_type {
+            DEVLINK_ATTR_STATS_RX_PACKETS => stats.0 = attr_u64(payload),
+            DEVLINK_ATTR_STATS_RX_BYTES => stats.1 = attr_u64(payload),
+            DEVLINK_ATTR_STATS_RX_DROPPED => stats.2 = attr_u64(payload),
+            _ => {}
+        }
+    }
+    stats
+}
+
+/// A `TRAP_GROUP_GET` reply, or a `TRAP_GROUP_NEW`/`DEL` notification.
+fn parse_trap_group(data: &[u8]) -> Option<DevlinkTrapGroup> {
+    let (mut bus, mut device, mut name) = (None, None, None);
+    let mut generic = false;
+    let mut policer = None;
+    let (mut rx_packets, mut rx_bytes) = (None, None);
+    for (attr_type, payload) in AttrIter::new(data) {
+        match attr_type {
+            DEVLINK_ATTR_BUS_NAME => bus = attr_str(payload),
+            DEVLINK_ATTR_DEV_NAME => device = attr_str(payload),
+            DEVLINK_ATTR_TRAP_GROUP_NAME => name = attr_str(payload),
+            DEVLINK_ATTR_TRAP_GENERIC => generic = true,
+            DEVLINK_ATTR_TRAP_POLICER_ID => policer = attr_u32(payload),
+            DEVLINK_ATTR_STATS => (rx_packets, rx_bytes, _) = parse_trap_stats(payload),
+            _ => {}
+        }
+    }
+    Some(DevlinkTrapGroup {
+        bus: bus?,
+        device: device?,
+        name: name?,
+        generic,
+        policer,
+        rx_packets,
+        rx_bytes,
+    })
+}
+
+/// A `TRAP_POLICER_GET` reply, or a `TRAP_POLICER_NEW`/`DEL`
+/// notification.
+fn parse_trap_policer(data: &[u8]) -> Option<DevlinkTrapPolicer> {
+    let (mut bus, mut device, mut id) = (None, None, None);
+    let (mut rate, mut burst, mut dropped) = (None, None, None);
+    for (attr_type, payload) in AttrIter::new(data) {
+        match attr_type {
+            DEVLINK_ATTR_BUS_NAME => bus = attr_str(payload),
+            DEVLINK_ATTR_DEV_NAME => device = attr_str(payload),
+            DEVLINK_ATTR_TRAP_POLICER_ID => id = attr_u32(payload),
+            DEVLINK_ATTR_TRAP_POLICER_RATE => rate = attr_u64(payload),
+            DEVLINK_ATTR_TRAP_POLICER_BURST => burst = attr_u64(payload),
+            DEVLINK_ATTR_STATS => (_, _, dropped) = parse_trap_stats(payload),
+            _ => {}
+        }
+    }
+    Some(DevlinkTrapPolicer {
+        bus: bus?,
+        device: device?,
+        id: id?,
+        rate,
+        burst,
+        dropped,
     })
 }
 
@@ -1250,7 +1381,8 @@ fn parse_health_reporter(bus: &str, device: &str, data: &[u8]) -> Option<HealthR
     }
 }
 
-/// The param, region and trap notifications (#1012), read by the parsers
+/// The param, region, trap, trap group and trap policer notifications
+/// (#1012), read by the parsers
 /// of the matching GET replies: the kernel fills a notification as it fills
 /// the reply. `None` for any other command, and for one that does not
 /// parse.
@@ -1286,6 +1418,10 @@ pub(crate) fn parse_object_notification(cmd: u8, attrs: &[u8]) -> Option<Devlink
         }
         DEVLINK_CMD_TRAP_NEW => parse_trap(attrs).map(DevlinkEvent::NewTrap),
         DEVLINK_CMD_TRAP_DEL => parse_trap(attrs).map(DevlinkEvent::DelTrap),
+        DEVLINK_CMD_TRAP_GROUP_NEW => parse_trap_group(attrs).map(DevlinkEvent::NewTrapGroup),
+        DEVLINK_CMD_TRAP_GROUP_DEL => parse_trap_group(attrs).map(DevlinkEvent::DelTrapGroup),
+        DEVLINK_CMD_TRAP_POLICER_NEW => parse_trap_policer(attrs).map(DevlinkEvent::NewTrapPolicer),
+        DEVLINK_CMD_TRAP_POLICER_DEL => parse_trap_policer(attrs).map(DevlinkEvent::DelTrapPolicer),
         _ => None,
     }
 }
@@ -1785,5 +1921,68 @@ mod notification_tests {
         // name does not parse.
         assert!(parse_object_notification(3, &handle()).is_none());
         assert!(parse_object_notification(40, &handle()).is_none());
+    }
+
+    /// Ids from devlink.h's enums, as numbers: TRAP_GROUP_NEW 67, DEL 68,
+    /// TRAP_POLICER_NEW 71, DEL 72; TRAP_GENERIC (133, flag),
+    /// TRAP_GROUP_NAME (135), TRAP_POLICER_ID (142, u32), RATE (143, u64),
+    /// BURST (144, u64), STATS (129, nest) of STATS_RX_PACKETS (0),
+    /// RX_BYTES (1), RX_DROPPED (2), each u64.
+    #[test]
+    fn trap_group_notifications_carry_the_group_its_policer_and_counters() {
+        let stats = [nla(0, &12u64.to_ne_bytes()), nla(1, &3456u64.to_ne_bytes())].concat();
+        let group = [
+            handle(),
+            nla(135, b"l2_drops\0"),
+            nla(133, &[]),
+            nla(142, &1u32.to_ne_bytes()),
+            nla(129 | 1 << 15, &stats),
+        ]
+        .concat();
+        let Some(DevlinkEvent::NewTrapGroup(g)) = parse_object_notification(67, &group) else {
+            panic!("message 67 is a new trap group");
+        };
+        assert_eq!(
+            (g.bus.as_str(), g.device.as_str(), g.name.as_str()),
+            ("netdevsim", "netdevsim1", "l2_drops")
+        );
+        assert!(g.generic);
+        assert_eq!((g.policer, g.rx_packets, g.rx_bytes), (Some(1), Some(12), Some(3456)));
+        let Some(DevlinkEvent::DelTrapGroup(d)) = parse_object_notification(68, &group) else {
+            panic!("message 68 is a deleted trap group");
+        };
+        assert_eq!(d, g);
+        // A group with no policer, no flag and no counters.
+        let bare = [handle(), nla(135, b"acl_drops\0")].concat();
+        let Some(DevlinkEvent::NewTrapGroup(b)) = parse_object_notification(67, &bare) else {
+            panic!("a bare group parses");
+        };
+        assert_eq!((b.generic, b.policer, b.rx_packets, b.rx_bytes), (false, None, None, None));
+        // A group without its name does not.
+        assert!(parse_object_notification(67, &handle()).is_none());
+    }
+
+    #[test]
+    fn trap_policer_notifications_carry_the_rate_burst_and_drops() {
+        let policer = [
+            handle(),
+            nla(142, &3u32.to_ne_bytes()),
+            nla(143, &1000u64.to_ne_bytes()),
+            nla(144, &128u64.to_ne_bytes()),
+            nla(129 | 1 << 15, &nla(2, &77u64.to_ne_bytes())),
+        ]
+        .concat();
+        let Some(DevlinkEvent::NewTrapPolicer(p)) = parse_object_notification(71, &policer) else {
+            panic!("message 71 is a new trap policer");
+        };
+        assert_eq!((p.id, p.rate, p.burst, p.dropped), (3, Some(1000), Some(128), Some(77)));
+        assert!(matches!(
+            parse_object_notification(72, &policer),
+            Some(DevlinkEvent::DelTrapPolicer(d)) if d == p
+        ));
+        // A policer without its id does not parse.
+        assert!(parse_object_notification(71, &handle()).is_none());
+        // Neither is a trap's notification (63/64) or a group's.
+        assert!(!matches!(parse_object_notification(67, &policer), Some(DevlinkEvent::NewTrapPolicer(_))));
     }
 }

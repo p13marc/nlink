@@ -228,6 +228,23 @@ EthtoolRssAttr = ETHTOOL_A_RSS
 EthtoolStatsAttr = ETHTOOL_A_STATS
 EthtoolStatsGrpAttr = ETHTOOL_A_STATS_GRP
 EthtoolWolAttr = ETHTOOL_A_WOL
+EthtoolMmAttr = ETHTOOL_A_MM
+EthtoolMmStatAttr = ETHTOOL_A_MM_STAT
+EthtoolCableTestAttr = ETHTOOL_A_CABLE_TEST
+EthtoolCableTestNtfAttr = ETHTOOL_A_CABLE_TEST_NTF
+EthtoolCableNestAttr = ETHTOOL_A_CABLE_NEST
+EthtoolCableResultAttr = ETHTOOL_A_CABLE_RESULT
+EthtoolCableFaultLengthAttr = ETHTOOL_A_CABLE_FAULT_LENGTH
+EthtoolCableTestTdrAttr = ETHTOOL_A_CABLE_TEST_TDR
+EthtoolCableTestTdrCfgAttr = ETHTOOL_A_CABLE_TEST_TDR_CFG
+EthtoolCableTestTdrNtfAttr = ETHTOOL_A_CABLE_TEST_TDR_NTF
+EthtoolCableTdrNestAttr = ETHTOOL_A_CABLE_TDR_NEST
+EthtoolCableStepAttr = ETHTOOL_A_CABLE_STEP
+EthtoolCableAmplitudeAttr = ETHTOOL_A_CABLE_AMPLITUDE
+    Mv -> =ETHTOOL_A_CABLE_AMPLITUDE_mV
+EthtoolCablePulseAttr = ETHTOOL_A_CABLE_PULSE
+    Mv -> =ETHTOOL_A_CABLE_PULSE_mV
+EthtoolModuleFwFlashAttr = ETHTOOL_A_MODULE_FW_FLASH
 
 # ------------------------------------------------------------------- wireguard
 WgCmd = WG_CMD

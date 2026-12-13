@@ -68,6 +68,10 @@ pub const DEVLINK_CMD_SB_GET: u8 = 11;
 pub const DEVLINK_CMD_RESOURCE_DUMP: u8 = 36;
 pub const DEVLINK_CMD_REGION_GET: u8 = 42;
 pub const DEVLINK_CMD_TRAP_GET: u8 = 61;
+/// Trap groups: a dump of every device's, or one by name (#1012).
+pub const DEVLINK_CMD_TRAP_GROUP_GET: u8 = 65;
+/// Trap policers: a dump of every device's, or one by id (#1012).
+pub const DEVLINK_CMD_TRAP_POLICER_GET: u8 = 69;
 
 // Shared-buffer attributes (`DEVLINK_ATTR_SB_*`).
 pub const DEVLINK_ATTR_SB_INDEX: u16 = 11;
@@ -98,6 +102,20 @@ pub const DEVLINK_ATTR_TRAP_ACTION: u16 = 131;
 pub const DEVLINK_ATTR_TRAP_TYPE: u16 = 132;
 pub const DEVLINK_ATTR_TRAP_GENERIC: u16 = 133;
 pub const DEVLINK_ATTR_TRAP_GROUP_NAME: u16 = 135;
+/// A trap group's policer, or a policer's own id (u32).
+pub const DEVLINK_ATTR_TRAP_POLICER_ID: u16 = 142;
+/// A policer's rate, in packets per second (u64).
+pub const DEVLINK_ATTR_TRAP_POLICER_RATE: u16 = 143;
+/// A policer's burst, in packets (u64).
+pub const DEVLINK_ATTR_TRAP_POLICER_BURST: u16 = 144;
+/// A trap group's or policer's counters (nest of `DEVLINK_ATTR_STATS_*`).
+pub const DEVLINK_ATTR_STATS: u16 = 129;
+/// Packets a trap group handed to the CPU (u64), in `DEVLINK_ATTR_STATS`.
+pub const DEVLINK_ATTR_STATS_RX_PACKETS: u16 = 0;
+/// Bytes a trap group handed to the CPU (u64), in `DEVLINK_ATTR_STATS`.
+pub const DEVLINK_ATTR_STATS_RX_BYTES: u16 = 1;
+/// Packets a policer dropped (u64), in `DEVLINK_ATTR_STATS`.
+pub const DEVLINK_ATTR_STATS_RX_DROPPED: u16 = 2;
 
 // Trap actions (`DEVLINK_TRAP_ACTION_*`).
 pub const DEVLINK_TRAP_ACTION_DROP: u8 = 0;
@@ -190,6 +208,14 @@ pub const DEVLINK_CMD_REGION_DEL: u8 = 45;
 pub const DEVLINK_CMD_TRAP_NEW: u8 = 63;
 /// A trap unregistered (notification, #1012).
 pub const DEVLINK_CMD_TRAP_DEL: u8 = 64;
+/// A trap group registered or changed (notification, #1012).
+pub const DEVLINK_CMD_TRAP_GROUP_NEW: u8 = 67;
+/// A trap group unregistered (notification, #1012).
+pub const DEVLINK_CMD_TRAP_GROUP_DEL: u8 = 68;
+/// A trap policer registered or changed (notification, #1012).
+pub const DEVLINK_CMD_TRAP_POLICER_NEW: u8 = 71;
+/// A trap policer unregistered (notification, #1012).
+pub const DEVLINK_CMD_TRAP_POLICER_DEL: u8 = 72;
 /// A region snapshot's id (u32), in a snapshot's notification.
 pub const DEVLINK_ATTR_REGION_SNAPSHOT_ID: u16 = 92;
 

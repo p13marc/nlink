@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use nlink::netlink::genl::ethtool::EthtoolEvent;
-use nlink::netlink::{Connection, Ethtool, Mptcp};
+use nlink::netlink::{Connection, Devlink, Ethtool, Mptcp};
 
 use crate::common::TestNamespace;
 use crate::common::known_bug::said;
@@ -560,5 +560,75 @@ async fn an_ethtool_request_by_index_sends_the_index() -> nlink::Result<()> {
     // not found.
     let missing = ethtool.get_features(index + 1000).await.expect_err("no such device");
     assert!(missing.is_no_device() && missing.is_not_found(), "{missing}");
+    Ok(())
+}
+
+/// #1012: trap groups and policers, listed and looked up, in a namespace
+/// with no devlink device (no host or CI kernel here has netdevsim). A
+/// dump is empty; a lookup on a device the kernel does not know is the
+/// kernel's error for it, not an empty answer.
+#[tokio::test]
+async fn devlink_trap_groups_and_policers_read_where_there_is_no_device() -> nlink::Result<()> {
+    nlink::require_root!();
+    let ns = TestNamespace::new("dl-traps")?;
+    let devlink: Connection<Devlink> = Connection::new_in_async(ns.name()).await?;
+    assert!(devlink.get_trap_groups().await?.is_empty(), "no device, no trap group");
+    assert!(devlink.get_trap_policers().await?.is_empty(), "no device, no policer");
+    // ENODEV, as `devlink trap group show netdevsim/netdevsim1` answers.
+    let group = devlink.get_trap_group("netdevsim", "netdevsim1", "l2_drops").await;
+    assert!(group.as_ref().is_err_and(|e| e.is_no_device()), "{group:?}");
+    let policer = devlink.get_trap_policer("netdevsim", "netdevsim1", 1).await;
+    assert!(policer.as_ref().is_err_and(|e| e.is_no_device()), "{policer:?}");
+    Ok(())
+}
+
+/// #1012: MAC merge and cable tests on a device that has neither. veth has
+/// no `get_mm`/`set_mm` and no PHY, so each request is the kernel's
+/// `EOPNOTSUPP`, by index and by name. That alone would also be the answer
+/// to a request with the wrong attribute ids, so the kernel's checks that
+/// run before it asks the device are made to refuse a value each: the
+/// policy names the attribute's range, and the TDR config is read.
+#[tokio::test]
+async fn ethtool_mac_merge_and_cable_tests_are_refused_where_unsupported() -> nlink::Result<()> {
+    use nlink::netlink::genl::ethtool::CablePair;
+    require_root!();
+    nlink::require_modules!("veth");
+    let ns = TestNamespace::new("rg-ethmm")?;
+    ns.exec("ip", &["link", "add", "ve0", "type", "veth", "peer", "name", "ve1"])?;
+    let ethtool: Connection<Ethtool> = Connection::new_in_async(ns.name()).await?;
+    let index = ns.connection()?.get_link_by_name("ve0").await?.expect("ve0 exists").ifindex();
+    let unsupported = |what: &str, r: nlink::Result<()>| {
+        assert!(r.as_ref().is_err_and(|e| e.is_not_supported()), "{what}: {r:?}");
+    };
+    unsupported("get_mm", ethtool.get_mm(index).await.map(drop));
+    unsupported("get_mm_by_name", ethtool.get_mm_by_name("ve0").await.map(drop));
+    unsupported("set_mm", ethtool.set_mm(index, |m| m.tx_enabled(true).verify_time(10)).await);
+    unsupported(
+        "set_mm_by_name",
+        ethtool
+            .set_mm_by_name("ve0", |m| m.pmac_enabled(false).verify_enabled(true).tx_min_frag_size(124))
+            .await,
+    );
+    unsupported("cable_test", ethtool.cable_test(index).await);
+    unsupported("cable_test_tdr", ethtool.cable_test_tdr("ve0", |t| t).await);
+    unsupported(
+        "cable_test_tdr with a config",
+        ethtool.cable_test_tdr(index, |t| t.first_cm(100).last_cm(500).step_cm(100).pair(CablePair::B)).await,
+    );
+
+    // ERANGE from the policy, which names the attribute's range.
+    let refused = |what: &str, r: nlink::Result<()>, errno: i32, says: &str| {
+        let e = r.expect_err(what);
+        assert_eq!(e.errno(), Some(errno), "{what}: {e:?}");
+        assert!(e.ext_ack().is_some_and(|m| m.contains(says)), "{what}: {e:?}");
+    };
+    refused("verify_time 0", ethtool.set_mm(index, |m| m.verify_time(0)).await, 34, "1..=128");
+    refused("tx_min_frag_size 59", ethtool.set_mm(index, |m| m.tx_min_frag_size(59)).await, 34, "60..=252");
+    refused(
+        "first after last",
+        ethtool.cable_test_tdr(index, |t| t.first_cm(500).last_cm(100)).await,
+        22,
+        "first/last",
+    );
     Ok(())
 }
