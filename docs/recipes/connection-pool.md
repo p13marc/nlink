@@ -131,6 +131,14 @@ let dumps = pools.iter().enumerate().map(|(i, pool)| {
   [`PooledConnection::invalidate`] to drop instead of returning
   to the pool. The "rebuild on next acquire" feature is on the
   0.17 roadmap.
+- **A dirtied connection is replaced (0.34)**. A guard dropped after
+  its borrower joined or left a multicast group (`subscribe`,
+  `unsubscribe`, …), or with a dump it did not read to the end (a
+  `DumpStream` dropped early), closes its connection, and the pool
+  builds another the next time one is asked for and none is idle. The
+  next borrower never gets a socket that is still receiving someone
+  else's notifications. Keep event subscriptions on a connection of
+  your own: a pool is for requests.
 - **Pool of size 0 is clamped to 1**. A pool of 0 would deadlock
   on first acquire; the builder silently clamps.
 - **Drop semantics**: dropping the last `Arc<ConnectionPool>`

@@ -89,6 +89,12 @@ pub struct NetlinkSocket {
     pid: u32,
     /// Protocol this socket uses.
     protocol: Protocol,
+    /// The multicast groups this socket has joined, in the order it
+    /// joined them, and how many times the set was changed (#997):
+    /// `Connection::unsubscribe_all` leaves what is listed, and a pool
+    /// tells from the count that a borrower touched the subscriptions.
+    memberships: std::sync::Mutex<Vec<u32>>,
+    membership_changes: std::sync::atomic::AtomicU64,
     /// Plan 234 (0.21.0) — optional Dispatcher hook. When the recv
     /// path detects ENOBUFS, it calls `dispatcher.emit_enobufs()`
     /// to fan `ResyncMarker::ResyncStart` out to every active
@@ -356,6 +362,8 @@ impl NetlinkSocket {
             batch_carry: Default::default(),
             pid,
             protocol,
+            memberships: Default::default(),
+            membership_changes: Default::default(),
             dispatcher: std::sync::OnceLock::new(),
             namespace_marker: None,
             netns: None,
@@ -840,12 +848,44 @@ impl NetlinkSocket {
     /// subscribe-through-`ConnectionPool` and concurrent
     /// subscribe-from-different-tasks, both legitimate uses.
     pub fn add_membership(&self, group: u32) -> Result<()> {
-        Self::set_membership_sockopt(self.as_raw_fd(), libc::NETLINK_ADD_MEMBERSHIP, group)
+        Self::set_membership_sockopt(self.as_raw_fd(), libc::NETLINK_ADD_MEMBERSHIP, group)?;
+        let mut joined = self.memberships.lock().unwrap_or_else(|p| p.into_inner());
+        if !joined.contains(&group) {
+            joined.push(group);
+        }
+        self.membership_changes
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// Unsubscribe from multicast groups. See [`Self::add_membership`].
+    /// Leaving a group the socket is not in is not an error, as for the
+    /// kernel.
     pub fn drop_membership(&self, group: u32) -> Result<()> {
-        Self::set_membership_sockopt(self.as_raw_fd(), libc::NETLINK_DROP_MEMBERSHIP, group)
+        Self::set_membership_sockopt(self.as_raw_fd(), libc::NETLINK_DROP_MEMBERSHIP, group)?;
+        self.memberships
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|g| *g != group);
+        self.membership_changes
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// The multicast groups this socket has joined and not left, by
+    /// number, in the order it joined them (#997).
+    pub fn memberships(&self) -> Vec<u32> {
+        self.memberships
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// How many times this socket joined or left a group. A pool compares
+    /// it across a borrow (#997).
+    pub(crate) fn membership_changes(&self) -> u64 {
+        self.membership_changes
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Internal helper: `setsockopt(SOL_NETLINK, optname, group)`.

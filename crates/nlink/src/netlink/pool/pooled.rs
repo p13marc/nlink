@@ -13,16 +13,30 @@ use crate::netlink::{connection::Connection, protocol::ProtocolState};
 /// underlying `Connection` is returned to the pool. Use
 /// [`Self::invalidate`] to mark the connection as bad and have it
 /// dropped (instead of returned) on guard drop.
+///
+/// **A connection the borrower dirtied is replaced, not returned (0.34,
+/// #997).** One that joined or left a multicast group while it was
+/// borrowed (`subscribe`, `unsubscribe`, …), or that has a dump it did not
+/// read to its end (a [`DumpStream`](crate::DumpStream) dropped
+/// early), is closed on drop, and the pool builds another in its place
+/// the next time one is asked for and none is idle. It used to go back as
+/// it was: the next borrower got a socket still receiving the previous
+/// one's notifications, or one with a dump in flight (#937). Subscribe on
+/// a connection of your own, not on a pooled one.
 #[non_exhaustive]
 pub struct PooledConnection<'p, P: ProtocolState> {
     pool: &'p ConnectionPool<P>,
     conn: Option<Connection<P>>,
+    /// The socket's membership-change count when the connection was
+    /// borrowed (#997).
+    memberships: u64,
 }
 
 impl<'p, P: ProtocolState> PooledConnection<'p, P> {
     pub(super) fn new(pool: &'p ConnectionPool<P>, conn: Connection<P>) -> Self {
         Self {
             pool,
+            memberships: conn.socket().membership_changes(),
             conn: Some(conn),
         }
     }
@@ -133,6 +147,20 @@ impl<P: ProtocolState> Deref for PooledConnection<'_, P> {
 impl<P: ProtocolState> Drop for PooledConnection<'_, P> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
+            // The next borrower gets a clean socket or a new one (#997).
+            // Nothing can be built here (no `await`, perhaps no runtime):
+            // the pool notes that it owes a connection, and `acquire`
+            // builds it.
+            if let Some(why) = conn.dirtied_since(self.memberships) {
+                tracing::debug!(
+                    ns = ?self.pool.inner.namespace,
+                    why,
+                    "pool: closing a connection its borrower dirtied; a new one is built on demand"
+                );
+                drop(conn);
+                self.pool.inner.owe_one();
+                return;
+            }
             // try_send is non-blocking. Capacity == pool size, so
             // for the exact set of pooled connections this can
             // only fail if the receiver was dropped (pool closed)

@@ -948,6 +948,78 @@ async fn a_dispatcher_connections_event_says_which_group_it_came_from() -> Resul
     Ok(())
 }
 
+/// #997: a connection can leave the groups it joined. After
+/// `unsubscribe(&[Link])` a new link is no event while an address still
+/// is; after `unsubscribe_all` nothing is. In mutex mode and with a
+/// dispatcher.
+#[tokio::test]
+async fn an_unsubscribed_group_sends_no_more_events() -> Result<()> {
+    nlink::require_root!();
+    nlink::require_module!("dummy");
+
+    for dispatcher in [false, true] {
+        let ns = TestNamespace::new("unsub")?;
+        let conn = ns.connection()?;
+        let watch = match dispatcher {
+            false => ns.connection()?,
+            true => ns.connection()?.with_dispatcher(),
+        };
+        watch.subscribe(&[RtnetlinkGroup::Link, RtnetlinkGroup::Ipv4Addr])?;
+        assert_eq!(watch.subscribed_groups(), [1, 5], "RTNLGRP_LINK, RTNLGRP_IPV4_IFADDR");
+        // Before the stream exists: in mutex mode it holds the connection.
+        conn.add_link(DummyLink::new("u0")).await?;
+        let mut events = watch.events().await;
+        expect_event(&mut events, WITHIN, "u0, while subscribed", |e: &NetworkEvent| {
+            matches!(e, NetworkEvent::NewLink(l) if l.name() == Some("u0"))
+        })
+        .await?;
+        drop(events);
+
+        watch.unsubscribe(&[RtnetlinkGroup::Link])?;
+        // Leaving a group twice, or one never joined, is not an error.
+        watch.unsubscribe(&[RtnetlinkGroup::Link, RtnetlinkGroup::Tc])?;
+        assert_eq!(watch.subscribed_groups(), [5]);
+        let mut events = watch.events().await;
+        conn.add_link(DummyLink::new("u1")).await?;
+        conn.add_address(Ipv4Address::new("u1", Ipv4Addr::new(10, 97, 0, 1), 24)).await?;
+        // The address is the barrier: u1's link notification was sent
+        // before it, to a group this socket has left.
+        expect_event_without(
+            &mut events,
+            WITHIN,
+            "u1's address, and no link (dispatcher mode or not)",
+            |e: &NetworkEvent| {
+                matches!(e, NetworkEvent::NewAddress(a) if a.address() == Some(&IpAddr::V4(Ipv4Addr::new(10, 97, 0, 1))))
+            },
+            |e: &NetworkEvent| matches!(e, NetworkEvent::NewLink(l) if l.name() == Some("u1")),
+        )
+        .await?;
+        drop(events);
+
+        watch.unsubscribe_all()?;
+        assert!(watch.subscribed_groups().is_empty());
+        conn.add_address(Ipv4Address::new("u1", Ipv4Addr::new(10, 97, 0, 2), 24)).await?;
+        // Nothing to wait for: join again, and the first event is one
+        // made after that, not the address added while unsubscribed.
+        watch.subscribe(&[RtnetlinkGroup::Ipv4Addr])?;
+        let mut events = watch.events().await;
+        conn.add_address(Ipv4Address::new("u1", Ipv4Addr::new(10, 97, 0, 3), 24)).await?;
+        expect_event_without(
+            &mut events,
+            WITHIN,
+            "the address added after subscribing again (dispatcher: both modes)",
+            |e: &NetworkEvent| {
+                matches!(e, NetworkEvent::NewAddress(a) if a.address() == Some(&IpAddr::V4(Ipv4Addr::new(10, 97, 0, 3))))
+            },
+            |e: &NetworkEvent| {
+                matches!(e, NetworkEvent::NewAddress(a) if a.address() == Some(&IpAddr::V4(Ipv4Addr::new(10, 97, 0, 2))))
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// #941: the resync drains what was queued before the overflow, all of it,
 /// before it takes its snapshot. With the default receive buffer that is
 /// hundreds of datagrams, more than tokio lets one poll read: the drain

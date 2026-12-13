@@ -67,6 +67,10 @@
 //! Per-acquire `PooledConnection::invalidate()` is the escape hatch
 //! for "this connection is unhealthy; rebuild on drop instead of
 //! returning to the pool."
+//!
+//! A connection its borrower dirtied — it joined or left a multicast
+//! group, or left a dump unread — is not returned either (0.34, #997):
+//! it is closed, and `acquire` builds another when none is idle.
 
 mod inner;
 mod pooled;
