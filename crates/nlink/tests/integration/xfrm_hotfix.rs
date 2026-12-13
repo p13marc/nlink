@@ -334,3 +334,145 @@ async fn sas_and_sps_delete_if_they_exist() -> Result<()> {
     })
     .await
 }
+
+/// The line of `ip -s xfrm state` output that has `word`, trimmed.
+fn state_line(shown: &str, word: &str) -> String {
+    shown
+        .lines()
+        .find(|l| l.contains(word))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|| panic!("no line with {word:?} in:\n{shown}"))
+}
+
+/// #1009: an SA's flags, lifetime limits and ESN replay state are set
+/// with the builder and read back, by `ip -s xfrm state` and by nlink;
+/// an SA `ip` made reads back the same; and an update changes the limits
+/// of an existing SA. The builder had no setter for any of them: every SA
+/// was made with no flag, no limit and 32-bit sequence numbers.
+#[tokio::test]
+async fn an_sas_flags_lifetimes_and_esn_are_set_and_read() -> Result<()> {
+    use std::time::Duration;
+
+    use nlink::netlink::xfrm::{XfrmLifetimeCfg, XfrmSaExtraFlags, XfrmSaFlags};
+
+    nlink::require_root!();
+    nlink::require_modules!("xfrm_user", "esp4");
+    let ns = TestNamespace::new("xfrm-esn")?;
+    let xfrm = xfrm_in_ns(&ns)?;
+    let (src, dst): (IpAddr, IpAddr) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+    let key: Vec<u8> = (1..=20).collect();
+    let sa = |spi: u32| {
+        XfrmSaBuilder::new(src, dst, spi, IpsecProtocol::Esp)
+            .mode(XfrmMode::Tunnel)
+            .aead_aes_gcm(&key, 128)
+    };
+
+    xfrm.add_sa(
+        sa(0x100)
+            .flags(XfrmSaFlags::NOPMTUDISC | XfrmSaFlags::AF_UNSPEC)
+            .extra_flags(XfrmSaExtraFlags::DONT_ENCAP_DSCP)
+            .esn(64)
+            .byte_limit(1000, 2000)
+            .packet_limit(10, 20)
+            .add_expires(Duration::from_secs(300), Duration::from_secs(600))
+            .use_expires(Duration::from_secs(30), Duration::from_secs(60)),
+    )
+    .await?;
+    // The same SA, as `ip` makes it.
+    ns.exec(
+        "ip",
+        &[
+            "xfrm", "state", "add", "src", "10.0.0.1", "dst", "10.0.0.2", "proto", "esp", "spi", "0x200",
+            "mode", "tunnel", "flag", "nopmtudisc", "af-unspec", "esn", "extra-flag", "dont-encap-dscp",
+            "replay-window", "64",
+            "limit", "byte-soft", "1000", "limit", "byte-hard", "2000",
+            "limit", "packet-soft", "10", "limit", "packet-hard", "20",
+            "limit", "time-soft", "300", "limit", "time-hard", "600",
+            "limit", "time-use-soft", "30", "limit", "time-use-hard", "60",
+            "aead", "rfc4106(gcm(aes))", "0x0102030405060708090a0b0c0d0e0f1011121314", "128",
+        ],
+    )?;
+
+    // `ip` prints the two alike, but for the SPI.
+    let shown = |spi: &str| -> Result<String> {
+        // One block per SA; each starts at a line that is not indented.
+        let all = ns.exec("ip", &["-s", "xfrm", "state"])?;
+        let mut blocks: Vec<String> = Vec::new();
+        for line in all.lines() {
+            match blocks.last_mut() {
+                Some(block) if line.starts_with(char::is_whitespace) => {
+                    block.push_str(line);
+                    block.push('\n');
+                }
+                _ => blocks.push(format!("{line}\n")),
+            }
+        }
+        Ok(blocks.into_iter().find(|block| block.contains(spi)).expect("the SA is listed"))
+    };
+    let (ours, ips) = (shown("spi 0x00000100")?, shown("spi 0x00000200")?);
+    for word in [
+        "flag ",
+        "replay_window",
+        "(bytes), hard",
+        "(packets), hard",
+        "expire add",
+        "expire use",
+    ] {
+        assert_eq!(state_line(&ours, word), state_line(&ips, word), "`{word}` as ip makes it");
+    }
+    assert_eq!(state_line(&ours, "(bytes), hard"), "limit: soft 1000(bytes), hard 2000(bytes)");
+    assert_eq!(state_line(&ours, "expire add"), "expire add: soft 300(sec), hard 600(sec)");
+    assert!(state_line(&ours, "flag ").contains("nopmtudisc af-unspec esn"), "{ours}");
+    assert!(state_line(&ours, "replay_window").starts_with("replay_window 64, bitmap-length 2"), "{ours}");
+
+    // And nlink reads both back alike.
+    let sas = xfrm.get_security_associations().await?;
+    let by_spi = |spi: u32| sas.iter().find(|sa| sa.spi == spi).expect("the SA is dumped");
+    for sa in [by_spi(0x100), by_spi(0x200)] {
+        assert_eq!(
+            sa.state_flags(),
+            XfrmSaFlags::NOPMTUDISC | XfrmSaFlags::AF_UNSPEC | XfrmSaFlags::ESN,
+            "{sa:?}"
+        );
+        assert_eq!(sa.extra_flags, Some(XfrmSaExtraFlags::DONT_ENCAP_DSCP));
+        let esn = sa.replay_esn.expect("an ESN SA has its replay state");
+        assert_eq!((esn.replay_window, esn.bmp_len, esn.seq, esn.oseq), (64, 2, 0, 0));
+        let lft = sa.lifetime;
+        assert_eq!(
+            (lft.soft_byte_limit, lft.hard_byte_limit, lft.soft_packet_limit, lft.hard_packet_limit),
+            (1000, 2000, 10, 20)
+        );
+        assert_eq!(
+            (
+                lft.soft_add_expires_seconds,
+                lft.hard_add_expires_seconds,
+                lft.soft_use_expires_seconds,
+                lft.hard_use_expires_seconds
+            ),
+            (300, 600, 30, 60)
+        );
+        assert!(sa.add_time > 0 && sa.use_time == 0, "added, never used: {sa:?}");
+    }
+
+    // An SA made with none of it has no flag, no limit and no ESN state.
+    xfrm.add_sa(sa(0x300)).await?;
+    let plain = xfrm.get_sa(sa(0x300).key()).await?.expect("the plain SA");
+    assert_eq!(plain.state_flags(), XfrmSaFlags::empty());
+    assert_eq!((plain.replay_esn, plain.extra_flags), (None, None));
+    let inf = XfrmLifetimeCfg::infinite();
+    assert_eq!(
+        (plain.lifetime.hard_byte_limit, plain.lifetime.hard_add_expires_seconds),
+        (inf.hard_byte_limit, 0)
+    );
+
+    // A→B on an existing SA: an update changes its limits in place.
+    xfrm.update_sa(sa(0x300).byte_limit(5000, 6000).add_expires(Duration::ZERO, Duration::from_secs(900)))
+        .await?;
+    let updated = xfrm.get_sa(sa(0x300).key()).await?.expect("the SA is still there");
+    assert_eq!((updated.lifetime.soft_byte_limit, updated.lifetime.hard_byte_limit), (5000, 6000));
+    assert_eq!(updated.lifetime.hard_add_expires_seconds, 900);
+    let after = shown("spi 0x00000300")?;
+    assert_eq!(state_line(&after, "(bytes), hard"), "limit: soft 5000(bytes), hard 6000(bytes)");
+    assert_eq!(state_line(&after, "expire add"), "expire add: soft 0(sec), hard 900(sec)");
+    Ok(())
+}
