@@ -1161,9 +1161,10 @@ impl NetworkConfig {
     /// rule another tool added — `ip rule add` leaves the protocol
     /// `unspec` — as a rule of its own, and a delete that names the
     /// protocol removes only this one. A rule goes when it leaves the
-    /// config, through [`PlanOptions::previous`](super::PlanOptions::previous);
-    /// a purge leaves rules alone. Rules name devices, so a recreated link
-    /// keeps its rules.
+    /// config: through [`PlanOptions::previous`](super::PlanOptions::previous),
+    /// or under [`PlanOptions::purge`](super::PlanOptions::purge), which
+    /// removes every rule with the config's protocol that is not declared
+    /// (#990). Rules name devices, so a recreated link keeps its rules.
     ///
     /// ```
     /// use nlink::netlink::config::NetworkConfig;

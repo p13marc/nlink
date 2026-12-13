@@ -1983,6 +1983,71 @@ async fn rules_change_and_go_with_the_previous_config() -> nlink::Result<()> {
     .await
 }
 
+/// #990: under a purge, a rule that left the declaration goes, with no
+/// previous config to name it. The config's protocol is the ownership
+/// mark: a rule made by hand with it goes at the first apply, and another
+/// tool's rules stay, the one that equals a dropped rule included, as do
+/// the kernel's own three.
+#[tokio::test]
+async fn a_purge_removes_the_rules_the_config_owns() -> nlink::Result<()> {
+    use std::net::Ipv6Addr;
+    require_root!();
+
+    let v6 = Ipv6Addr::new(0xfd00, 0x90, 0, 0, 0, 0, 0, 0);
+    let a = NetworkConfig::new()
+        .rule(100, |r| r.from(Ipv4Addr::new(10, 90, 0, 0), 16).table(100))
+        .rule(110, |r| r.fwmark(0x10).table(200))
+        .rule(100, move |r| r.from(v6, 64).table(100));
+    let b = NetworkConfig::new().rule(100, |r| r.from(Ipv4Addr::new(10, 90, 0, 0), 16).table(100));
+    let steps = [a, b, NetworkConfig::new()];
+
+    let ns = TestNamespace::new("tr-rpurge")?;
+    // Another tool's: a copy of rule 110, one of its own, one with
+    // another protocol, and an IPv6 one.
+    ns.exec("ip", &["rule", "add", "pref", "110", "fwmark", "0x10", "table", "200"])?;
+    ns.exec("ip", &["rule", "add", "pref", "300", "from", "10.91.0.0/16", "table", "300"])?;
+    ns.exec("ip", &["rule", "add", "pref", "310", "to", "10.92.0.0/16", "table", "310", "protocol", "static"])?;
+    ns.exec("ip", &["-6", "rule", "add", "pref", "320", "from", "fd00:91::/64", "table", "320"])?;
+    // With the config's protocol and in no declaration: what a purge is for.
+    ns.exec("ip", &["rule", "add", "pref", "400", "from", "10.93.0.0/16", "table", "400", "protocol", "boot"])?;
+
+    // "pref/protocol/table" of every rule, both families.
+    let rules = |family: &str| -> Result<Vec<String>, String> {
+        let all = ip_json(&ns, &[family, "-d", "rule", "show"])?;
+        let mut out: Vec<String> = all
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let text = |k: &str| r[k].as_str().map_or_else(|| r[k].to_string(), str::to_string);
+                format!("{}/{}/{}", text("priority"), text("protocol"), text("table"))
+            })
+            .collect();
+        out.sort();
+        Ok(out)
+    };
+    let theirs_v4 = ["0/kernel/local", "110/unspec/200", "300/unspec/300", "310/static/310", "32766/kernel/main", "32767/kernel/default"];
+    let theirs_v6 = ["0/kernel/local", "320/unspec/320", "32766/kernel/main"];
+    let ours: [(&[&str], &[&str]); 3] = [
+        (&["100/boot/100", "110/boot/200"], &["100/boot/100"]),
+        (&["100/boot/100"], &[]),
+        (&[], &[]),
+    ];
+    crate::common::converge::assert_transition(&ns, &steps, true, async |i, _conn| {
+        let want = |theirs: &[&str], ours: &[&str]| {
+            let mut all: Vec<String> = theirs.iter().chain(ours).map(|s| s.to_string()).collect();
+            all.sort();
+            all
+        };
+        let (v4, v6) = (rules("-4")?, rules("-6")?);
+        if v4 != want(&theirs_v4, ours[i].0) || v6 != want(&theirs_v6, ours[i].1) {
+            return Err(format!("step {}:\n{v4:#?}\n{v6:#?}", i + 1));
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// A veth whose peer lives in another namespace, A→B→C→D (#516). Step 1
 /// creates the peer in namespace B; step 2 declares it in C, which
 /// recreates the pair — not refused over the peer, whose namespace the

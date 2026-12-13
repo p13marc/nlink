@@ -702,14 +702,17 @@ kernel-managed state:
 - **Links and qdiscs are never purged** — deleting an interface is too
   blunt for a declarative reconcile; use the imperative `del_link` /
   `del_qdisc` when you mean it.
-- **Neighbours, FDB entries, rules and nexthop objects are never
-  purged:** a permanent ARP entry or a static FDB entry is as likely
-  another tool's as stale. One declared with `NetworkConfig::neighbour`,
-  `fdb`, `rule` or `nexthop` goes when it leaves the config, through
-  `PlanOptions::previous`. A declared rule or nexthop carries the
-  config's route protocol, and only one with it is the config's: an
-  identical rule `ip rule add` made is left alone, and a nexthop id
-  another tool holds is refused, not replaced.
+- **Rules:** every policy rule with the config's route protocol that no
+  declared rule equals. A declared rule carries that protocol (`boot` by
+  default), and `ip rule add` leaves it `unspec`, so an identical rule
+  another tool made is left alone.
+- **Neighbours, FDB entries and nexthop objects are never purged:** a
+  permanent ARP entry or a static FDB entry is as likely another tool's
+  as stale. One declared with `NetworkConfig::neighbour`, `fdb` or
+  `nexthop` goes when it leaves the config, through
+  `PlanOptions::previous`. A declared nexthop carries the config's route
+  protocol, and only one with it is the config's: a nexthop id another
+  tool holds is refused, not replaced.
 
 Inspect the diff first (`addresses_to_remove` / `routes_to_remove`, or
 the `Display` output) — purge is reachable only through the explicit

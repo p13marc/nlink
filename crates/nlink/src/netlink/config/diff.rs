@@ -73,7 +73,12 @@ pub struct PlanOptions {
     /// - **Links and qdiscs are never purged** — deleting
     ///   interfaces is too destructive to infer; use the imperative
     ///   `Connection::del_link` / `del_qdisc` for those.
-    /// - **Neighbours, FDB entries, rules and nexthop objects are never
+    /// - **Rules**: every rule with the config's route protocol that no
+    ///   declared rule equals (#990). A declared rule carries that
+    ///   protocol (`boot` by default) and `ip rule add` leaves it
+    ///   `unspec`, so the protocol says whose a rule is. Until 0.34 a
+    ///   purge left rules alone.
+    /// - **Neighbours, FDB entries and nexthop objects are never
     ///   purged** (#516): one the previous config declared goes through
     ///   [`Self::previous`].
     pub purge: bool,
@@ -1414,7 +1419,12 @@ impl Snapshot {
                 snapshot.bridge_vlans = conn.get_bridge_vlans_dump().await?;
             }
         }
-        if !config.rules.is_empty() || opts.previous.as_ref().is_some_and(|p| !p.rules.is_empty()) {
+        // A purge looks for the config's rules even when it declares none:
+        // the last one to leave the declaration is one of them (#990).
+        if opts.purge
+            || !config.rules.is_empty()
+            || opts.previous.as_ref().is_some_and(|p| !p.rules.is_empty())
+        {
             snapshot.rules = conn.get_rules().await?;
         }
         let wants_nexthops = |c: &NetworkConfig| {
@@ -2242,6 +2252,12 @@ pub(crate) async fn rule_present(
 /// The declared rules against the kernel's (#516). Only a rule with the
 /// config's protocol is the config's: one another tool added — `ip rule
 /// add` leaves it `unspec` — is another rule to the kernel, however alike.
+///
+/// A purge removes every rule with that protocol that no declared rule
+/// equals (#990): the protocol is the ownership mark, as a route's is, so
+/// a rule that left the declaration goes without the previous config.
+/// One with a selector a declaration has no word for is left: it cannot
+/// be named in a delete.
 fn diff_rules(config: &NetworkConfig, snapshot: &Snapshot, opts: &PlanOptions, diff: &mut ConfigDiff) {
     let ours = u8::from(config.routes_protocol());
     let live = live_rules(&snapshot.rules, ours);
@@ -2254,6 +2270,15 @@ fn diff_rules(config: &NetworkConfig, snapshot: &Snapshot, opts: &PlanOptions, d
     for prev in opts.previous.iter().flat_map(|p| p.rules.iter()) {
         if !config.rules.iter().any(|r| normal(r) == normal(prev)) && live.contains(&normal(prev)) {
             diff.rules_to_remove.push(prev.clone());
+        }
+    }
+    if opts.purge {
+        for rule in live {
+            let declared = config.rules.iter().any(|r| normal(r) == rule);
+            let queued = diff.rules_to_remove.iter().any(|r| normal(r) == rule);
+            if !declared && !queued {
+                diff.rules_to_remove.push(rule);
+            }
         }
     }
 }
