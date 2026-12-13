@@ -445,6 +445,16 @@ pub enum DevlinkEvent {
     NewTrap(DevlinkTrap),
     /// A trap unregistered (`TRAP_DEL`, #1012).
     DelTrap(DevlinkTrap),
+    /// A trap group registered, or its policer changed (`TRAP_GROUP_NEW`,
+    /// #1012).
+    NewTrapGroup(DevlinkTrapGroup),
+    /// A trap group unregistered (`TRAP_GROUP_DEL`, #1012).
+    DelTrapGroup(DevlinkTrapGroup),
+    /// A trap policer registered, or its rate or burst changed
+    /// (`TRAP_POLICER_NEW`, #1012).
+    NewTrapPolicer(DevlinkTrapPolicer),
+    /// A trap policer unregistered (`TRAP_POLICER_DEL`, #1012).
+    DelTrapPolicer(DevlinkTrapPolicer),
 }
 
 /// Flash update progress notification.
@@ -744,6 +754,48 @@ pub struct DevlinkTrap {
     pub generic: bool,
     /// Owning trap group, if reported.
     pub group: Option<String>,
+}
+
+/// A devlink trap group (`devlink trap group show`, #1012): traps the
+/// device reports together, and the policer that limits them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DevlinkTrapGroup {
+    /// Bus name.
+    pub bus: String,
+    /// Device name.
+    pub device: String,
+    /// Group name.
+    pub name: String,
+    /// `true` for a kernel-generic group.
+    pub generic: bool,
+    /// The policer bound to the group, if any.
+    pub policer: Option<u32>,
+    /// Packets the group's traps handed to the CPU, when the reply counts
+    /// them.
+    pub rx_packets: Option<u64>,
+    /// Bytes the group's traps handed to the CPU, when the reply counts
+    /// them.
+    pub rx_bytes: Option<u64>,
+}
+
+/// A devlink trap policer (`devlink trap policer show`, #1012): the rate
+/// limit on packets a trap group sends to the CPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DevlinkTrapPolicer {
+    /// Bus name.
+    pub bus: String,
+    /// Device name.
+    pub device: String,
+    /// Policer id.
+    pub id: u32,
+    /// Rate, in packets per second.
+    pub rate: Option<u64>,
+    /// Burst, in packets.
+    pub burst: Option<u64>,
+    /// Packets the policer dropped, when the driver counts them.
+    pub dropped: Option<u64>,
 }
 
 /// A devlink hardware resource (`devlink resource show`).

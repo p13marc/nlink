@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use nlink::netlink::genl::ethtool::EthtoolEvent;
-use nlink::netlink::{Connection, Ethtool, Mptcp};
+use nlink::netlink::{Connection, Devlink, Ethtool, Mptcp};
 
 use crate::common::TestNamespace;
 use crate::common::known_bug::said;
@@ -560,5 +560,24 @@ async fn an_ethtool_request_by_index_sends_the_index() -> nlink::Result<()> {
     // not found.
     let missing = ethtool.get_features(index + 1000).await.expect_err("no such device");
     assert!(missing.is_no_device() && missing.is_not_found(), "{missing}");
+    Ok(())
+}
+
+/// #1012: trap groups and policers, listed and looked up, in a namespace
+/// with no devlink device (no host or CI kernel here has netdevsim). A
+/// dump is empty; a lookup on a device the kernel does not know is the
+/// kernel's error for it, not an empty answer.
+#[tokio::test]
+async fn devlink_trap_groups_and_policers_read_where_there_is_no_device() -> nlink::Result<()> {
+    nlink::require_root!();
+    let ns = TestNamespace::new("dl-traps")?;
+    let devlink: Connection<Devlink> = Connection::new_in_async(ns.name()).await?;
+    assert!(devlink.get_trap_groups().await?.is_empty(), "no device, no trap group");
+    assert!(devlink.get_trap_policers().await?.is_empty(), "no device, no policer");
+    // ENODEV, as `devlink trap group show netdevsim/netdevsim1` answers.
+    let group = devlink.get_trap_group("netdevsim", "netdevsim1", "l2_drops").await;
+    assert!(group.as_ref().is_err_and(|e| e.is_no_device()), "{group:?}");
+    let policer = devlink.get_trap_policer("netdevsim", "netdevsim1", 1).await;
+    assert!(policer.as_ref().is_err_and(|e| e.is_no_device()), "{policer:?}");
     Ok(())
 }
