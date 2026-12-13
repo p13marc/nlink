@@ -138,7 +138,7 @@ conn.add_bridge_vlan_tagged("uplink", 20).await?;
 
 If you're bridging into a VXLAN, map VLAN IDs to VNIs via
 `add_vlan_tunnel`. See [`BridgeVlanTunnelBuilder`][tunnel]. The VXLAN is
-one in `external` mode (`VxlanLink::external()`), and each mapped VLAN is
+one in `external` mode (`VxlanLink::external(true)`), and each mapped VLAN is
 a VLAN of the port first.
 
 [tunnel]: https://docs.rs/nlink/latest/nlink/netlink/bridge_vlan/struct.BridgeVlanTunnelBuilder.html

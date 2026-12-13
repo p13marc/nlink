@@ -16,7 +16,7 @@
 //! other attributes, a bridge's options, a bridge port's options and VLANs.
 //! Each is checked against the comparison the diff runs, so a link that
 //! does not read back exactly is not put back as something else. A kind
-//! parameter no declaration has — a VXLAN's TTL, a VLAN's QoS map — comes
+//! parameter no declaration has — a VXLAN's port range, a VLAN's QoS map — comes
 //! back as the kernel's default, as it does when the apply recreates a
 //! link, and so does a MAC the kernel picked for a bridge no port gave one
 //! to: set, it would stop following the ports. What cannot be put back at
@@ -563,6 +563,12 @@ fn kind_from_live(l: &LinkMessage, names: &HashMap<u32, &str>) -> Result<Declare
             local: either(vxlan::IFLA_VXLAN_LOCAL, vxlan::IFLA_VXLAN_LOCAL6),
             port: data.u16_be(vxlan::IFLA_VXLAN_PORT),
             underlay_dev: dev(vxlan::IFLA_VXLAN_LINK)?,
+            ttl: data.u8(vxlan::IFLA_VXLAN_TTL),
+            tos: data.u8(vxlan::IFLA_VXLAN_TOS),
+            learning: data.u8(vxlan::IFLA_VXLAN_LEARNING).map(|v| v != 0),
+            external: data.u8(vxlan::IFLA_VXLAN_COLLECT_METADATA).map(|v| v != 0),
+            // Dumped only when it is on.
+            vnifilter: data.u8(vxlan::IFLA_VXLAN_VNIFILTER).map(|v| v != 0),
         },
         "macvlan" | "macvtap" => {
             let have = data.u32(macvlan::IFLA_MACVLAN_MODE).ok_or_else(|| missing("mode"))?;
@@ -1117,7 +1123,11 @@ mod tests {
                     .vxlan_local(v4("10.0.0.1").into())
                     .vxlan_port(4789)
                     .vxlan_underlay_dev("lower")
+                    .vxlan_ttl(16)
+                    .vxlan_tos(8)
+                    .vxlan_learning(false)
             })
+            .link("vxe", |l| l.vxlan(0).vxlan_external(true).vxlan_vnifilter(true))
             .link("vx6", |l| l.vxlan(101).vxlan_local(v6("fd00::1").into()).vxlan_port(8472))
             .link("mv0", |l| l.macvlan("lower").macvlan_mode(MacvlanMode::Private))
             .link("mt0", |l| l.macvtap("lower").macvtap_mode(MacvlanMode::Vepa))

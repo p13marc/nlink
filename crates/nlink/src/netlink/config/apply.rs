@@ -1333,8 +1333,30 @@ pub(crate) fn link_config(
             local,
             port,
             underlay_dev,
+            ttl,
+            tos,
+            learning,
+            external,
+            vnifilter,
         } => {
             let mut config = VxlanLink::new(&link.name, *vni);
+            if let Some(ttl) = ttl {
+                config = config.ttl(*ttl);
+            }
+            if let Some(tos) = tos {
+                config = config.tos(*tos);
+            }
+            if let Some(on) = learning {
+                config = config.learning(*on);
+            }
+            if let Some(on) = external {
+                config = config.external(*on);
+            }
+            // Off is the kernel's, and a kernel before 5.18 does not
+            // know the attribute.
+            if *vnifilter == Some(true) {
+                config = config.vnifilter(true);
+            }
             // Both families: IPv6 endpoints used to be dropped here,
             // silently, because the builder had no way to write them
             // (#418).

@@ -467,7 +467,13 @@ async fn every_kind_comes_back_from_a_removal() -> Result<()> {
                         .vxlan_local(v4("10.0.0.1").into())
                         .vxlan_port(4789)
                         .vxlan_underlay_dev("lower")
+                        // Came back as the kernel's defaults before a
+                        // declaration had them (#993).
+                        .vxlan_ttl(16)
+                        .vxlan_tos(8)
+                        .vxlan_learning(false)
                 })
+                .link("vxe", |l| l.vxlan(0).vxlan_port(4790).vxlan_external(true).vxlan_vnifilter(true))
                 .link("mv0", |l| l.macvlan("lower").macvlan_mode(MacvlanMode::Private))
                 .link("mt0", |l| l.macvtap("lower").macvtap_mode(MacvlanMode::Vepa))
                 .link("iv0", |l| {

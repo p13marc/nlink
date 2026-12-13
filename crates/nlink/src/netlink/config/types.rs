@@ -635,6 +635,18 @@ impl NetworkConfig {
                     ));
                 }
             }
+            if let DeclaredLinkType::Vxlan {
+                vnifilter: Some(true),
+                external,
+                ..
+            } = &l.link_type
+                && *external != Some(true)
+            {
+                errors.push(ValidationErrorInfo::new(
+                    format!("links.{}", l.name),
+                    "vnifilter is valid in external mode only; declare `external` too",
+                ));
+            }
             match &l.link_type {
                 DeclaredLinkType::Vxlan { vni, .. } if *vni >= 1 << 24 => {
                     errors.push(ValidationErrorInfo::new(
@@ -2055,6 +2067,24 @@ pub enum DeclaredLinkType {
         /// Underlay parent device by name
         /// (`IFLA_VXLAN_LINK`).
         underlay_dev: Option<String>,
+        /// The TTL of the outer header (`ttl`); unset is the kernel's and
+        /// not compared, like the four below (#993).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        ttl: Option<u8>,
+        /// The TOS of the outer header (`tos`).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        tos: Option<u8>,
+        /// Learn remote MACs from what arrives (`learning`).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        learning: Option<bool>,
+        /// Metadata mode (`external`): the VNI comes with each packet.
+        /// Fixed at creation, so a change recreates the link.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        external: Option<bool>,
+        /// Per-VNI filtering (`vnifilter`), in metadata mode only. Fixed
+        /// at creation.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        vnifilter: Option<bool>,
     },
     /// Macvlan interface.
     Macvlan { parent: String, mode: MacvlanMode },
@@ -2609,7 +2639,69 @@ impl LinkBuilder {
             local: None,
             port: None,
             underlay_dev: None,
+            ttl: None,
+            tos: None,
+            learning: None,
+            external: None,
+            vnifilter: None,
         };
+        self
+    }
+
+    /// Set the TTL of a VXLAN's outer header (`ip link … type vxlan ttl`).
+    /// Changed in place.
+    pub fn vxlan_ttl(mut self, value: u8) -> Self {
+        if let DeclaredLinkType::Vxlan { ttl, .. } = &mut self.link_type {
+            *ttl = Some(value);
+        } else {
+            self.wrong_kind("vxlan_ttl", "vxlan");
+        }
+        self
+    }
+
+    /// Set the TOS of a VXLAN's outer header (`tos`). Changed in place.
+    pub fn vxlan_tos(mut self, value: u8) -> Self {
+        if let DeclaredLinkType::Vxlan { tos, .. } = &mut self.link_type {
+            *tos = Some(value);
+        } else {
+            self.wrong_kind("vxlan_tos", "vxlan");
+        }
+        self
+    }
+
+    /// Whether a VXLAN learns remote MACs from what arrives (`learning` /
+    /// `nolearning`). Changed in place.
+    pub fn vxlan_learning(mut self, on: bool) -> Self {
+        if let DeclaredLinkType::Vxlan { learning, .. } = &mut self.link_type {
+            *learning = Some(on);
+        } else {
+            self.wrong_kind("vxlan_learning", "vxlan");
+        }
+        self
+    }
+
+    /// A VXLAN in metadata mode (`external`): the VNI and the remote come
+    /// with each packet, from a route's encap or a bridge port's
+    /// VLAN-to-VNI mapping. Declare it with VNI 0, as `ip link add …
+    /// external` creates it. The kernel fixes the mode at creation, so a
+    /// change recreates the link.
+    pub fn vxlan_external(mut self, on: bool) -> Self {
+        if let DeclaredLinkType::Vxlan { external, .. } = &mut self.link_type {
+            *external = Some(on);
+        } else {
+            self.wrong_kind("vxlan_external", "vxlan");
+        }
+        self
+    }
+
+    /// Per-VNI filtering on a VXLAN in metadata mode (`vnifilter`, Linux
+    /// 5.18). Fixed at creation.
+    pub fn vxlan_vnifilter(mut self, on: bool) -> Self {
+        if let DeclaredLinkType::Vxlan { vnifilter, .. } = &mut self.link_type {
+            *vnifilter = Some(on);
+        } else {
+            self.wrong_kind("vxlan_vnifilter", "vxlan");
+        }
         self
     }
 
@@ -6196,6 +6288,7 @@ mod plan_190_tests {
                 local,
                 port,
                 underlay_dev,
+                ..
             } => {
                 assert_eq!(vni, 42);
                 assert!(remote.is_none());
@@ -6224,6 +6317,7 @@ mod plan_190_tests {
                 local,
                 port,
                 underlay_dev,
+                ..
             } => {
                 assert_eq!(vni, 100);
                 assert_eq!(remote, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));

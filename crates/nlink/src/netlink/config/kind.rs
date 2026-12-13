@@ -1153,11 +1153,48 @@ pub(super) fn compare(declared: &DeclaredLink, live: &LinkMessage, names: &HashM
             local,
             port,
             underlay_dev,
+            ttl,
+            tos,
+            learning,
+            external,
+            vnifilter,
         } => {
             if let Some(have) = data.u32(vxlan::IFLA_VXLAN_ID)
                 && have != *vni
             {
                 d.recreate.push(format!("vxlan vni {have} -> {vni}"));
+            }
+            // What `vxlan_changelink` takes on a live link (#993).
+            for (what, attr, want) in [("ttl", vxlan::IFLA_VXLAN_TTL, ttl), ("tos", vxlan::IFLA_VXLAN_TOS, tos)] {
+                if let Some(want) = *want
+                    && data.u8(attr) != Some(want)
+                {
+                    let have = data.u8(attr).map_or_else(|| "none".to_string(), |v| v.to_string());
+                    d.update("vxlan", KindAttr::U8(attr, want), format!("vxlan {what} {have} -> {want}"));
+                }
+            }
+            let on_off = |on: bool| if on { "on" } else { "off" };
+            // The kernel dumps a flag that is off as 0, or not at all.
+            let flag = |attr: u16| data.u8(attr).is_some_and(|v| v != 0);
+            if let Some(want) = *learning
+                && flag(vxlan::IFLA_VXLAN_LEARNING) != want
+            {
+                d.update(
+                    "vxlan",
+                    KindAttr::U8(vxlan::IFLA_VXLAN_LEARNING, u8::from(want)),
+                    format!("vxlan learning {} -> {}", on_off(!want), on_off(want)),
+                );
+            }
+            // And what it refuses there: "cannot change" for both.
+            for (what, attr, want) in [
+                ("external", vxlan::IFLA_VXLAN_COLLECT_METADATA, external),
+                ("vnifilter", vxlan::IFLA_VXLAN_VNIFILTER, vnifilter),
+            ] {
+                if let Some(want) = *want
+                    && flag(attr) != want
+                {
+                    d.recreate.push(format!("vxlan {what} {} -> {}", on_off(!want), on_off(want)));
+                }
             }
             if let (Some(want), Some(have)) = (port, data.u16_be(vxlan::IFLA_VXLAN_PORT))
                 && have != *want

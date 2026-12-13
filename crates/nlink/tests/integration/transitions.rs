@@ -1666,6 +1666,80 @@ async fn a_ports_vlan_tunnel_flag_is_set_and_declared() -> nlink::Result<()> {
     .await
 }
 
+/// #993: a VXLAN's `ttl`, `tos` and `learning` are declared and changed in
+/// place; `external` and `vnifilter`, which the kernel fixes at creation,
+/// recreate the link. None of them could be declared, so a recreated VXLAN
+/// came back with the kernel's defaults. `ip -d -j link` shows each step.
+#[tokio::test]
+async fn a_vxlans_parameters_and_mode_are_declared() -> nlink::Result<()> {
+    require_root!();
+    nlink::require_modules!("vxlan");
+
+    type L = nlink::netlink::config::LinkBuilder;
+    let step = |vx0: fn(L) -> L, vx1: fn(L) -> L| {
+        NetworkConfig::new()
+            .link("vx0", move |l| vx0(l.vxlan(100).vxlan_port(4789)))
+            .link("vx1", move |l| vx1(l.vxlan(0).vxlan_port(4790).vxlan_learning(false)))
+    };
+    let steps = [
+        step(|l| l.vxlan_ttl(16).vxlan_tos(8).vxlan_learning(false), |l| l.vxlan_external(true)),
+        step(|l| l.vxlan_ttl(32).vxlan_tos(16).vxlan_learning(true), |l| l.vxlan_external(true)),
+        step(|l| l.vxlan_ttl(32).vxlan_tos(16).vxlan_learning(true), |l| l.vxlan_external(true).vxlan_vnifilter(true)),
+        step(|l| l.vxlan_ttl(32).vxlan_learning(true), |l| l.vxlan_external(false).vxlan_vnifilter(false)),
+    ];
+    // (ttl, tos, learning, external, vnifilter): iproute2 6.1 leaves a flag
+    // out where a later one prints `false`, and `learning` where it is on.
+    type Shown = (u64, u64, bool, bool, bool);
+    let shown = |ns: &TestNamespace, dev: &str| -> Result<(u64, Shown), String> {
+        let link = ip_json(ns, &["-d", "link", "show", dev])?;
+        let data = &link[0]["linkinfo"]["info_data"];
+        let flag = |k: &str, unset: bool| data[k].as_bool().unwrap_or(unset);
+        let tos = data["tos"].as_str().map_or(Ok(0), |t| u64::from_str_radix(t.trim_start_matches("0x"), 16));
+        Ok((
+            link[0]["ifindex"].as_u64().unwrap_or(0),
+            (
+                data["ttl"].as_u64().unwrap_or(0),
+                tos.map_err(|e| e.to_string())?,
+                flag("learning", true),
+                flag("external", false),
+                flag("vnifilter", false),
+            ),
+        ))
+    };
+    let want: [(Shown, Shown); 4] = [
+        ((16, 8, false, false, false), (0, 0, false, true, false)),
+        ((32, 16, true, false, false), (0, 0, false, true, false)),
+        ((32, 16, true, false, false), (0, 0, false, true, true)),
+        // A `tos` no longer declared is left as it is.
+        ((32, 16, true, false, false), (0, 0, false, false, false)),
+    ];
+    let ns = TestNamespace::new("tr-vxlan")?;
+    let mut indexes: Vec<(u64, u64)> = Vec::new();
+    crate::common::converge::assert_transition(&ns, &steps, false, async |i, _conn| {
+        let ((if0, vx0), (if1, vx1)) = (shown(&ns, "vx0")?, shown(&ns, "vx1")?);
+        if (vx0, vx1) != want[i] {
+            return Err(format!("step {}: vx0 {vx0:?}, vx1 {vx1:?}, not {:?}", i + 1, want[i]));
+        }
+        indexes.push((if0, if1));
+        Ok(())
+    })
+    .await?;
+    assert!(indexes.iter().all(|(vx0, _)| *vx0 == indexes[0].0), "vx0 changed in place: {indexes:?}");
+    assert_eq!(indexes[0].1, indexes[1].1, "vx1 was left alone: {indexes:?}");
+    assert!(indexes[1].1 != indexes[2].1 && indexes[2].1 != indexes[3].1, "vx1 was recreated twice: {indexes:?}");
+
+    // Through JSON, and what validation refuses.
+    let text = steps[2].to_json_string().expect("to JSON");
+    for word in [r#""ttl":32"#, r#""tos":16"#, r#""learning":true"#, r#""external":true"#, r#""vnifilter":true"#] {
+        assert!(text.contains(word), "{word} in {text}");
+    }
+    assert_eq!(NetworkConfig::from_json_str(&text).expect("from JSON").links(), steps[2].links());
+    let bad = NetworkConfig::new().link("vx0", |l| l.vxlan(0).vxlan_vnifilter(true));
+    let error = bad.validate().expect_err("vnifilter without external").to_string();
+    assert!(error.contains("vnifilter"), "{error}");
+    Ok(())
+}
+
 /// Ipvlan and macvtap declared and changed in place (#516): an ipvlan's
 /// mode and isolation, a macvtap's mode, each through three values.
 /// `ip -d link` shows each step. (A device hosts ipvlans or
