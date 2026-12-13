@@ -9,9 +9,9 @@ use nlink::{
         tc::{
             BfifoConfig, CakeConfig, CbsConfig, ChokeConfig, ClsactConfig, CodelConfig,
             DrrConfig, EtfConfig, EtsConfig, FqCodelConfig, FqConfig, FqPieConfig,
-            GredConfig,
+            GredConfig, GredVqConfig,
             HfscConfig, HhfConfig, HtbQdiscConfig, IngressConfig, MqConfig, MqprioConfig,
-            MultiqConfig, NetemConfig, PfifoConfig, PfifoFastConfig, PieConfig, PlugConfig,
+            MultiqConfig, NetemConfig, PfifoConfig, PfifoFastConfig, PfifoHeadDropConfig, PieConfig, PlugConfig,
             PrioConfig, QdiscConfig, QfqConfig, RedConfig, SfbConfig, SfqConfig, SkbprioConfig,
             TaprioConfig, TbfConfig,
         },
@@ -332,6 +332,7 @@ async fn dispatch_qdisc(
         "codel" => dispatch!(CodelConfig),
         "fq_pie" => dispatch!(FqPieConfig),
         "pfifo" => dispatch!(PfifoConfig),
+        "pfifo_head_drop" => dispatch!(PfifoHeadDropConfig),
         "bfifo" => dispatch!(BfifoConfig),
         "red" => dispatch!(RedConfig),
         "pie" => dispatch!(PieConfig),
@@ -356,11 +357,21 @@ async fn dispatch_qdisc(
         "dsmark" => dispatch!(DsmarkConfig),
         "choke" => dispatch!(ChokeConfig),
         "pfifo_fast" => dispatch!(PfifoFastConfig),
+        // tc's two gred lines: the setup, and one virtual queue's
+        // parameters, which is a change to the qdisc the setup made.
+        "gred"
+            if !refs.contains(&"setup")
+                && refs.iter().any(|w| {
+                    matches!(*w, "vq" | "DP" | "min" | "max" | "avpkt" | "burst" | "bandwidth" | "probability" | "prio")
+                }) =>
+        {
+            dispatch!(GredVqConfig)
+        }
         "gred" => dispatch!(GredConfig),
         #[allow(deprecated)]
         "atm" => dispatch!(AtmConfig),
         other => Err(Error::invalid_message(format!(
-            "tc qdisc: unknown kind `{other}` (recognised: htb, netem, cake, tbf, sfq, prio, fq_codel, fq, codel, fq_pie, pfifo, bfifo, red, pie, hfsc, drr, qfq, ingress, clsact, plug, mqprio, mq, ets, etf, taprio, cbs, skbprio, sfb, multiq, hhf, dsmark, choke, pfifo_fast, gred, atm)"
+            "tc qdisc: unknown kind `{other}` (recognised: htb, netem, cake, tbf, sfq, prio, fq_codel, fq, codel, fq_pie, pfifo, pfifo_head_drop, bfifo, red, pie, hfsc, drr, qfq, ingress, clsact, plug, mqprio, mq, ets, etf, taprio, cbs, skbprio, sfb, multiq, hhf, dsmark, choke, pfifo_fast, gred, atm)"
         ))),
     }
 }

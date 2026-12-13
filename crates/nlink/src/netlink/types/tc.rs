@@ -1045,8 +1045,62 @@ pub mod qdisc {
         pub const TCA_GRED_LIMIT: u16 = 5;
         pub const TCA_GRED_VQ_LIST: u16 = 6;
 
+        /// The one attribute of `TCA_GRED_VQ_LIST`: a virtual queue.
+        pub const TCA_GRED_VQ_ENTRY: u16 = 1;
+
+        /// A `TCA_GRED_VQ_ENTRY`'s queue number.
+        pub const TCA_GRED_VQ_DP: u16 = 2;
+        /// A `TCA_GRED_VQ_ENTRY`'s RED flags (`TC_RED_ECN`, `TC_RED_HARDDROP`).
+        pub const TCA_GRED_VQ_FLAGS: u16 = 12;
+
         /// Maximum number of virtual queues (drop precedences).
         pub const MAX_DPS: u32 = 16;
+
+        /// One virtual queue's RED parameters (`struct tc_gred_qopt`).
+        #[repr(C)]
+        #[derive(Debug, Clone, Copy, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
+        pub struct TcGredQopt {
+            /// Hard queue limit in bytes.
+            pub limit: u32,
+            /// Minimum average-queue threshold in bytes.
+            pub qth_min: u32,
+            /// Maximum average-queue threshold in bytes.
+            pub qth_max: u32,
+            /// The virtual queue these are for.
+            pub dp: u32,
+            /// Dump only.
+            pub backlog: u32,
+            /// Dump only.
+            pub qave: u32,
+            /// Dump only.
+            pub forced: u32,
+            /// Dump only.
+            pub early: u32,
+            /// Dump only.
+            pub other: u32,
+            /// Dump only.
+            pub pdrop: u32,
+            /// log(W), the EWMA weight.
+            pub wlog: u8,
+            /// log(P_max / (qth_max - qth_min)).
+            pub plog: u8,
+            /// The idle damping table's cell size, as a log.
+            pub scell_log: u8,
+            /// The queue's priority, for GRIO; 0 is the default queue's.
+            pub prio: u8,
+            /// Dump only.
+            pub packets: u32,
+            /// Dump only.
+            pub bytesin: u32,
+        }
+
+        impl TcGredQopt {
+            pub const SIZE: usize = std::mem::size_of::<Self>();
+
+            pub fn as_bytes(&self) -> &[u8] {
+                <Self as IntoBytes>::as_bytes(self)
+            }
+        }
 
         /// GRED setup parameters (`struct tc_gred_sopt`).
         #[repr(C)]

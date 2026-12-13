@@ -159,8 +159,19 @@ pub fn get_rate(s: &str) -> Result<u64> {
 pub fn get_size(s: &str) -> Result<u64> {
     let s = s.trim().to_lowercase();
 
-    let (num_str, unit) = split_number_unit(&s);
-    let num = parse_non_negative(num_str, &s)?;
+    // tc reads the number with strtod, which takes hexadecimal: `0x10` is
+    // 16, and `0x10k` 16 KiB.
+    let (num, unit) = match s.strip_prefix("0x") {
+        Some(hex) => {
+            let end = hex.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(hex.len());
+            let num = u64::from_str_radix(&hex[..end], 16).map_err(|_| ParseError::InvalidNumber(s.clone()))?;
+            (num as f64, &hex[end..])
+        }
+        None => {
+            let (num_str, unit) = split_number_unit(&s);
+            (parse_non_negative(num_str, &s)?, unit)
+        }
+    };
 
     let multiplier: u64 = match unit {
         "" | "b" => 1,
@@ -306,6 +317,18 @@ pub fn get_bool(s: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1001: tc reads a size with strtod, which takes hexadecimal.
+    #[test]
+    fn a_size_may_be_hexadecimal() {
+        assert_eq!(get_size("0x10").unwrap(), 16);
+        assert_eq!(get_size("0X10k").unwrap(), 16 * 1024);
+        assert_eq!(get_size("0x10mbit").unwrap(), 16 * 1024 * 1024 / 8);
+        // `b` is a digit before it is a unit.
+        assert_eq!(get_size("0x10b").unwrap(), 0x10b);
+        assert_eq!(get_size("010").unwrap(), 10);
+        assert!(get_size("0x").is_err() && get_size("0xzz").is_err() && get_size("0x10q").is_err());
+    }
 
     #[test]
     fn test_get_u32() {

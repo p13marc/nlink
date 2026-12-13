@@ -3498,6 +3498,46 @@ const QDISC_ROWS: &[(&str, &str, &str)] = &[
     ("dummy0", "bfifo", "limit 10000"),
     ("dummy0", "bfifo", "limit 10kb"),
     ("dummy0", "pfifo_fast", ""),
+    ("dummy0", "pfifo_head_drop", ""),
+    ("dummy0", "pfifo_head_drop", "limit 50"),
+    // tc reads these numbers in base 0: `0x` is hex and a leading 0 octal
+    // (#1001). nlink read them in base 10, so `010` was ten.
+    ("dummy0", "netem", "delay 1ms reorder 50% gap 010"),
+    ("dummy0", "netem", "rate 1mbit 010 0x10 -010"),
+    ("dummy0", "fq_codel", "limit 0x400 flows 0100 quantum 0x200 drop_batch 010"),
+    ("dummy0", "codel", "limit 0x10"),
+    ("dummy0", "fq", "limit 0x100 flow_limit 010 buckets 0x10 orphan_mask 0xff quantum 0x1000 initial_quantum 0x2000"),
+    ("dummy0", "sfq", "perturb 010 limit 0x10 divisor 0x100 flows 010 depth 010"),
+    ("dummy0", "pie", "limit 0x10 alpha 010 beta 0x10"),
+    ("dummy0", "fq_pie", "limit 0x10 flows 010 alpha 010 beta 0x10"),
+    ("dummy0", "cbs", "idleslope 0x10 sendslope -010 hicredit 010 locredit -0x10"),
+    ("dummy0", "hhf", "limit 0x10 hh_limit 010 non_hh_weight 0x10"),
+    ("dummy0", "etf", "clockid CLOCK_TAI delta 0x100"),
+    ("dummy0", "choke", "limit 0x3e8 min 0144 max 0x12c avpkt 1000 burst 0310 bandwidth 10mbit probability 0.1 ecn"),
+    ("dummy0", "sfb", "limit 0x10 max 010 target 01"),
+    // These it reads as sizes: a leading 0 is decimal, `0x` is hex, and a
+    // slot's packets are a number where its bytes are a size.
+    ("dummy0", "pfifo", "limit 010"),
+    ("dummy0", "pfifo", "limit 0x10"),
+    ("dummy0", "pfifo_head_drop", "limit 010"),
+    ("dummy0", "bfifo", "limit 0x10"),
+    ("dummy0", "netem", "limit 010"),
+    ("dummy0", "netem", "limit 0x10"),
+    ("dummy0", "netem", "slot 1ms 2ms packets 010 bytes 010"),
+    ("dummy0", "skbprio", "limit 010"),
+    ("dummy0", "skbprio", "limit 0x10"),
+    // And these in base 10, where a leading 0 changes nothing.
+    ("dummy0", "prio", "bands 010"),
+    ("dummy0", "htb", "r2q 010 direct_qlen 010"),
+    ("dummy0", "gred", "setup vqs 010 default 01"),
+    ("dummy0", "cake", "overhead 010 mpu 010"),
+    ("dummy0", "ets", "bands 010"),
+    // A clock's name: the prefix is optional and case does not matter.
+    ("dummy0", "etf", "clockid tai delta 300000"),
+    ("dummy0", "etf", "clockid clock_Tai delta 300000"),
+    // cake's names for a round-trip time; the last word wins.
+    ("dummy0", "cake", "bandwidth 10mbit satellite"),
+    ("dummy0", "cake", "rtt 7ms metro"),
     ("dummy0", "prio", "bands 4"),
     ("dummy0", "prio", "bands 3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1"),
     ("dummy0", "sfq", ""),
@@ -3582,6 +3622,13 @@ const QDISC_ROWS: &[(&str, &str, &str)] = &[
         "taprio",
         "num_tc 2 map 0 1 queues 1@0 1@1 base-time 1000 sched-entry S 01 300000 sched-entry S 02 300000 clockid CLOCK_TAI",
     ),
+    // A schedule entry's interval and the txtime delay are base 0; the
+    // clock without its prefix (#1001).
+    (
+        "mq0",
+        "taprio",
+        "num_tc 2 map 0 1 queues 1@0 1@1 base-time 1000 sched-entry S 01 0x493e0 sched-entry S 02 01111340 clockid tai flags 0x1 txtime-delay 0x10",
+    ),
 ];
 
 /// The qdisc `kind`'s typed config for a tc(8) line's words.
@@ -3596,6 +3643,7 @@ fn qdisc_from_words(kind: &str, words: &[&str]) -> Result<Box<dyn nlink::netlink
         "pfifo" => parsed!(PfifoConfig),
         "bfifo" => parsed!(BfifoConfig),
         "pfifo_fast" => parsed!(PfifoFastConfig),
+        "pfifo_head_drop" => parsed!(PfifoHeadDropConfig),
         "prio" => parsed!(PrioConfig),
         "sfq" => parsed!(SfqConfig),
         "tbf" => parsed!(TbfConfig),
@@ -3697,6 +3745,138 @@ async fn every_qdisc_kinds_lines_install_as_tcs() -> Result<()> {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+    Ok(())
+}
+
+/// #1001: a GRED's virtual queues. tc's setup and a `tc qdisc change` per
+/// queue on one side, `GredConfig` and a `change_qdisc` of each line's
+/// `GredVqConfig` on the other: `tc -d -j` lists the same queues, with the
+/// EWMA weight, the probability and the cell log both derived.
+#[tokio::test]
+async fn gred_virtual_queues_install_as_tcs() -> Result<()> {
+    use nlink::netlink::tc::{GredConfig, GredVqConfig};
+    use nlink::{Bytes, Rate};
+
+    require_root!();
+    nlink::require_modules!("dummy", "sch_gred");
+
+    let (ns, conn) = setup_tc_ns("gred-vq").await?;
+    let words = |line: &'static str| line.split_whitespace().collect::<Vec<&str>>();
+    let cases: &[(&'static str, &[&'static str])] = &[
+        (
+            "setup vqs 3 default 1 grio",
+            &[
+                "limit 60kb min 15kb max 45kb avpkt 1000 burst 20 bandwidth 10mbit vq 1 probability 0.02 prio 2",
+                "limit 80kb min 20kb max 50kb avpkt 1000 vq 2 prio 3 ecn",
+                "vq 0 limit 0x8000 min 4kb max 12kb avpkt 500 burst 020 bandwidth 1gbit probability 0.1 prio 1 ecn harddrop",
+            ],
+        ),
+        // The setup's flags are every queue's: a queue carries the same.
+        ("setup vqs 2 default 0 ecn", &["limit 60kb min 15kb max 45kb avpkt 1000 DP 1 ecn"]),
+        // No grio and no prio: the kernel's own priority.
+        (
+            "setup vqs 4 default 3",
+            &["limit 60kb min 15kb max 45kb avpkt 1500 vq 3", "limit 20kb min 5kb max 15kb avpkt 1000 vq 0 harddrop"],
+        ),
+    ];
+    for &(setup, queues) in cases {
+        let mut args = vec!["qdisc", "add", "dev", "dummy0", "root", "gred"];
+        args.extend(words(setup));
+        ns.exec("tc", &args)?;
+        for &queue in queues {
+            let mut args = vec!["qdisc", "change", "dev", "dummy0", "root", "gred"];
+            args.extend(words(queue));
+            ns.exec("tc", &args)?;
+        }
+        let theirs = root_qdisc_options(&ns, "dummy0")?;
+        ns.exec("tc", &["qdisc", "del", "dev", "dummy0", "root"])?;
+
+        conn.add_qdisc("dummy0", GredConfig::parse_params(&words(setup))?).await?;
+        for &queue in queues {
+            conn.change_qdisc("dummy0", TcHandle::ROOT, GredVqConfig::parse_params(&words(queue))?).await?;
+        }
+        let ours = root_qdisc_options(&ns, "dummy0")?;
+        ns.exec("tc", &["qdisc", "del", "dev", "dummy0", "root"])?;
+        assert_eq!(theirs, ours, "{setup}: {queues:?}");
+        // And tc lists every queue: the comparison is not of two empty lists.
+        assert_eq!(ours["vqs"].as_array().map(Vec::len), Some(queues.len()), "{setup}: {ours}");
+    }
+
+    // The builder is the parser's config.
+    let built = GredVqConfig::new(2, Bytes::kib(80), Bytes::kib(20), Bytes::kib(50), Bytes::new(1000))
+        .burst(30)
+        .bandwidth(Rate::mbit(10))
+        .probability(0.02)
+        .prio(3)
+        .ecn(true)
+        .harddrop(false)
+        .build();
+    let parsed = GredVqConfig::parse_params(&words(
+        "limit 80kb min 20kb max 50kb avpkt 1000 burst 30 bandwidth 10mbit probability 0.02 vq 2 prio 3 ecn",
+    ))?;
+    assert_eq!(built, parsed);
+
+    // What the kernel refuses of tc it refuses of nlink, and says why: a
+    // queue whose flags are not the setup's, and a queue past the count.
+    conn.add_qdisc("dummy0", GredConfig::new().virtual_queues(2).default_vq(0).ecn(true)).await?;
+    let plain = GredVqConfig::new(1, Bytes::kib(60), Bytes::kib(15), Bytes::kib(45), Bytes::new(1000));
+    let err = conn.change_qdisc("dummy0", TcHandle::ROOT, plain.clone()).await.expect_err("not the setup's flags");
+    assert!(err.is_invalid_argument() && err.to_string().contains("per-Qdisc flags"), "{err}");
+    let mut past = plain.clone().ecn(true);
+    past.vq = 5;
+    let err = conn.change_qdisc("dummy0", TcHandle::ROOT, past).await.expect_err("vq 5 of 2");
+    assert!(err.is_invalid_argument(), "{err}");
+    conn.change_qdisc("dummy0", TcHandle::ROOT, plain.ecn(true)).await?;
+    Ok(())
+}
+
+/// #1001: cake's names for a round-trip time set the interval and the
+/// target, which only the tins' statistics show. tc's and nlink's cake
+/// report the same for each name, and for a name and an `rtt` together.
+#[tokio::test]
+async fn cake_rtt_presets_install_as_tcs() -> Result<()> {
+    use nlink::netlink::tc::CakeConfig;
+
+    require_root!();
+    nlink::require_modules!("dummy", "sch_cake");
+
+    let (ns, conn) = setup_tc_ns("cake-presets").await?;
+    let times = |ns: &TestNamespace| -> Result<(u64, u64, u64)> {
+        let out = ns.exec("tc", &["-s", "-d", "-j", "qdisc", "show", "dev", "dummy0", "root"])?;
+        let listed: serde_json::Value = serde_json::from_str(&out).expect("tc -j");
+        let tin = &listed[0]["tins"][0];
+        let us = |v: &serde_json::Value| v.as_u64().expect("a time in microseconds");
+        Ok((us(&listed[0]["options"]["rtt"]), us(&tin["interval_us"]), us(&tin["target_us"])))
+    };
+    let mut seen = Vec::new();
+    for line in [
+        "datacentre",
+        "lan",
+        "metro",
+        "regional",
+        "internet",
+        "oceanic",
+        "satellite",
+        "interplanetary",
+        "rtt 7ms metro",
+        "metro rtt 7ms",
+    ] {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let mut args = vec!["qdisc", "add", "dev", "dummy0", "root", "cake"];
+        args.extend(&words);
+        ns.exec("tc", &args)?;
+        let theirs = times(&ns)?;
+        ns.exec("tc", &["qdisc", "del", "dev", "dummy0", "root"])?;
+        conn.add_qdisc("dummy0", CakeConfig::parse_params(&words)?).await?;
+        let ours = times(&ns)?;
+        ns.exec("tc", &["qdisc", "del", "dev", "dummy0", "root"])?;
+        assert_eq!(theirs, ours, "cake {line}: (rtt, interval, target) in microseconds");
+        seen.push(ours.0);
+    }
+    // The names are eight different times, and the last word won.
+    assert_eq!(seen, [100, 1_000, 10_000, 30_000, 100_000, 300_000, 1_000_000, 1_000_000_000, 10_000, 7_000]);
+    // tc knows no other name, and neither does nlink.
+    assert!(CakeConfig::parse_params(&["datacenter"]).is_err());
     Ok(())
 }
 

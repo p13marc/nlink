@@ -360,7 +360,6 @@ crates/nlink/src/netlink/tc.rs::apply_netem
 crates/nlink/src/netlink/tc.rs::apply_netem_by_index
 crates/nlink/src/netlink/tc.rs::change_class
 crates/nlink/src/netlink/tc.rs::change_class_by_index
-crates/nlink/src/netlink/tc.rs::change_qdisc
 crates/nlink/src/netlink/tc.rs::change_qdisc_by_index
 crates/nlink/src/netlink/tc.rs::change_qdisc_by_index_full
 crates/nlink/src/netlink/tc.rs::change_qdisc_full
