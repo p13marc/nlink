@@ -81,14 +81,76 @@ up_to_date() {
     git merge-base --is-ancestor "origin/$BASE" HEAD
 }
 
+# CI on commit $1 from its tasks, for when `fj pr status` cannot be read:
+# 0 green, 1 red, 2 not known yet. A push starts one run per workflow a
+# pull_request triggers; for each such workflow this takes the newest run
+# on the commit whose jobs are all the workflow's (an older run, cancelled
+# or rerun, does not count), and the newest task of each of its jobs. It
+# is known once that run has a task for every job the workflow declares
+# and every task has finished; green when all are success or skipped.
+# Anything it cannot read (no PyYAML, a line it does not parse) is "not
+# known yet", never red or green.
+ci_from_tasks() {
+    local sha=${1:0:10} page rc=0
+    for page in 1 2 3 4 5; do
+        fj actions tasks -p "$page" 2>/dev/null | clean || true
+    done | SHA=$sha python3 -c '
+import glob, os, re, sys
+try:
+    import yaml
+    flows = []
+    for path in sorted(glob.glob(".forgejo/workflows/*.y*ml")):
+        with open(path) as f:
+            doc = yaml.safe_load(f) or {}
+        # YAML 1.1 reads a bare `on` key as the boolean true.
+        on = doc.get("on", doc.get(True)) or {}
+        if "pull_request" in on or "pull_request_target" in on or on in ("pull_request", "pull_request_target"):
+            jobs = doc.get("jobs") or {}
+            names = {str(v.get("name", k)) if isinstance(v, dict) else str(k) for k, v in jobs.items()}
+            flows.append((os.path.basename(path), names))
+    if not flows:
+        sys.exit(2)
+    # "#<run> (<sha>) <state> <job name> <duration> (<event>): <title>",
+    # newest task first.
+    task = re.compile(r"^#(\d+) \(([0-9a-f]+)\) (\S+) (.+?) [0-9][0-9hms.]* \([a-z_]+\): ")
+    runs = {}
+    for line in sys.stdin:
+        m = task.match(line)
+        if m and m.group(2) == os.environ["SHA"]:
+            runs.setdefault(int(m.group(1)), {}).setdefault(m.group(4), m.group(3))
+    shown, red = [], False
+    for flow, names in flows:
+        mine = [run for run, jobs in runs.items() if set(jobs) <= names]
+        if not mine:
+            sys.exit(2)
+        run = max(mine)
+        jobs = runs[run]
+        if set(jobs) != names or any(s not in ("success", "skipped", "failure", "cancelled") for s in jobs.values()):
+            sys.exit(2)
+        shown += [f"  {flow} run #{run}: {s} {job}" for job, s in sorted(jobs.items())]
+        red = red or any(s not in ("success", "skipped") for s in jobs.values())
+    print("land-pr: fj pr status cannot be read; the head'"'"'s jobs, from fj actions tasks:")
+    print("\n".join(shown))
+    sys.exit(1 if red else 0)
+except Exception:
+    sys.exit(2)
+' || rc=$?
+    return "$rc"
+}
+
 wait_for_ci() {
-    # `fj pr status` cannot parse a job that is still queued ("unknown
-    # variant"); that is not a failure, so ask again.
+    # `fj pr status` cannot parse a check with an empty state ("unknown
+    # variant"): one still queued, and for some twenty minutes after a run
+    # has finished as well. That is not a failure. Ask again, and read the
+    # head's jobs from `fj actions tasks` meanwhile.
     # A head pushed a moment ago has no jobs yet; that is not green either.
-    local out tries=0
+    local out tries=0 rc
     while :; do
         out=$(fj pr status "$REPO#$PR" --wait 2>&1 | clean) || true
         if grep -q 'unknown variant' <<<"$out" || ! grep -qE '^- ' <<<"$out"; then
+            rc=0
+            ci_from_tasks "$1" || rc=$?
+            (( rc == 2 )) || return "$rc"
             tries=$((tries + 1))
             if (( tries > 40 )); then
                 echo "$out" | tail -n 5
@@ -132,7 +194,7 @@ while :; do
     head=$(git rev-parse HEAD)
 
     say "waiting for CI on ${head:0:10}"
-    if ! wait_for_ci; then
+    if ! wait_for_ci "$head"; then
         echo "land-pr: CI is not green. If review-bot's triage says infra, tell the owner; do not merge." >&2
         echo "  the triage:  fj pr view '$REPO#$PR' comments" >&2
         echo "  the review:  fj pr review '$REPO#$PR' list --all   (fix its findings in the same push)" >&2
