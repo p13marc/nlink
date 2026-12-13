@@ -1389,6 +1389,33 @@ impl EventSource for super::genl::ovpn::Ovpn {
     }
 }
 
+// MPTCP `mptcp_pm_events` group (#1011). The same shape again: one
+// message that does not parse is skipped. The event ids overlap the
+// command ids (`MPTCP_EVENT_ANNOUNCED` and `MPTCP_PM_CMD_GET_LIMITS`
+// are both 6), so a reply to this socket's own request is told apart
+// by its sequence number: the kernel sends events with 0.
+impl private::Sealed for super::protocol::Mptcp {}
+
+impl EventSource for super::protocol::Mptcp {
+    type Event = super::genl::mptcp::MptcpEvent;
+
+    fn parse_events(data: &[u8]) -> Vec<Self::Event> {
+        let mut events = Vec::new();
+        for msg_result in MessageIter::new(data) {
+            let Ok((header, payload)) = msg_result else {
+                continue;
+            };
+            if header.nlmsg_seq != 0 || header.nlmsg_type < 0x10 {
+                continue;
+            }
+            if let Some(evt) = super::genl::mptcp::events::parse_mptcp_event(payload) {
+                events.push(evt);
+            }
+        }
+        events
+    }
+}
+
 fn parse_ethtool_events(data: &[u8]) -> Vec<super::genl::ethtool::EthtoolEvent> {
     use super::genl::{GENL_HDRLEN, GenlMsgHdr};
 

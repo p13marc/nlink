@@ -7,7 +7,7 @@ use super::{
     types::{MptcpEndpoint, MptcpEndpointBuilder, MptcpFlags, MptcpLimits},
 };
 use crate::{
-    macros::__rt::resolve_genl_family,
+    macros::__rt::resolve_genl_family_with_groups,
     netlink::{
         attr::{AttrIter, NLA_F_NESTED},
         builder::MessageBuilder,
@@ -23,8 +23,11 @@ use crate::{
 impl AsyncProtocolInit for Mptcp {
     async fn resolve_async(socket: &NetlinkSocket) -> Result<Self> {
         // #135 — shared canonical resolver (was a per-family copy).
-        let family_id = resolve_genl_family(socket, MPTCP_PM_GENL_NAME).await?;
-        Ok(Self { family_id })
+        let (family_id, mcast_groups) = resolve_genl_family_with_groups(socket, MPTCP_PM_GENL_NAME).await?;
+        Ok(Self {
+            family_id,
+            mcast_groups,
+        })
     }
 }
 use crate::netlink::types::mptcp::{mptcp_pm_addr_attr, mptcp_pm_attr, mptcp_pm_cmd, mptcp_pm_flags};
@@ -34,6 +37,49 @@ impl Connection<Mptcp> {
     /// Get the MPTCP PM family ID.
     pub fn family_id(&self) -> u16 {
         self.state().family_id
+    }
+
+    /// Receive the namespace's MPTCP events (#1011): join the
+    /// `mptcp_pm_events` group. [`events`](Connection::events) and
+    /// [`into_events`](Connection::into_events) then yield
+    /// [`MptcpEvent`](super::MptcpEvent)s: connections created,
+    /// established and closed, addresses announced and removed, subflows
+    /// established and closed.
+    ///
+    /// The kernel sends them to a socket with `CAP_NET_ADMIN` only; they
+    /// are what a userspace path manager acts on. Requests on the same
+    /// connection wait while a stream from `events()` is alive: use a
+    /// second connection for them, or
+    /// [`with_dispatcher`](Connection::with_dispatcher).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # async fn example() -> nlink::Result<()> {
+    /// use nlink::netlink::genl::mptcp::MptcpEvent;
+    /// use nlink::netlink::{Connection, Mptcp};
+    /// use tokio_stream::StreamExt;
+    ///
+    /// let watcher = Connection::<Mptcp>::new_async().await?;
+    /// watcher.subscribe()?;
+    /// let mut events = watcher.events().await;
+    /// while let Some(event) = events.next().await {
+    ///     if let MptcpEvent::Established(connection) = event? {
+    ///         println!("token {:08x}: {} -> {}", connection.token, connection.local, connection.remote);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn subscribe(&self) -> Result<()> {
+        let group = super::MPTCP_PM_EV_GRP_NAME;
+        let id = self
+            .state()
+            .mcast_groups
+            .get(group)
+            .copied()
+            .ok_or_else(|| crate::Error::family_not_found(format!("{MPTCP_PM_GENL_NAME}::{group}")))?;
+        self.socket().add_membership(id)
     }
 
     /// Get all configured MPTCP endpoints.

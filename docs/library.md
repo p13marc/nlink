@@ -1495,6 +1495,31 @@ conn.set_limits(
 # }
 ```
 
+The path manager's events come on their own connection (#1011): connections
+created, established and closed, addresses announced and removed, subflows
+opened and closed. A userspace path manager (`net.mptcp.pm_type = 1`) takes
+the token from them:
+
+```rust,no_run
+# async fn example() -> nlink::Result<()> {
+use nlink::netlink::genl::mptcp::{MptcpAnnounceBuilder, MptcpEvent};
+use nlink::netlink::{Connection, Mptcp};
+use tokio_stream::StreamExt;
+
+let watcher = Connection::<Mptcp>::new_async().await?;
+watcher.subscribe()?;
+let pm = Connection::<Mptcp>::new_async().await?;
+let mut events = watcher.events().await;
+while let Some(event) = events.next().await {
+    if let MptcpEvent::Established(c) = event? {
+        pm.announce_addr(MptcpAnnounceBuilder::new(c.token).addr_id(2).address(std::net::IpAddr::from([10, 0, 0, 2])))
+            .await?;
+    }
+}
+# Ok(())
+# }
+```
+
 ## Module Reference
 
 | Module | Description |
