@@ -118,9 +118,7 @@ crates/nlink/src/netlink/genl/devlink/connection.rs::get_device_info
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_device_ports
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_devices
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_health_errors
-crates/nlink/src/netlink/genl/devlink/connection.rs::get_health_reporter
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_health_reporters
-crates/nlink/src/netlink/genl/devlink/connection.rs::get_param
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_params
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_port
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_port_by_netdev
@@ -129,12 +127,9 @@ crates/nlink/src/netlink/genl/devlink/connection.rs::get_regions
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_resources
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_shared_buffers
 crates/nlink/src/netlink/genl/devlink/connection.rs::get_traps
-crates/nlink/src/netlink/genl/devlink/connection.rs::health_reporter_recover
 crates/nlink/src/netlink/genl/devlink/connection.rs::port_split
 crates/nlink/src/netlink/genl/devlink/connection.rs::port_unsplit
 crates/nlink/src/netlink/genl/devlink/connection.rs::reload
-crates/nlink/src/netlink/genl/devlink/connection.rs::set_health_reporter
-crates/nlink/src/netlink/genl/devlink/connection.rs::set_param
 crates/nlink/src/netlink/genl/devlink/connection.rs::set_port_function_state
 crates/nlink/src/netlink/genl/devlink/connection.rs::set_rate
 crates/nlink/src/netlink/genl/dpll/connection.rs::dump_devices
@@ -186,11 +181,6 @@ crates/nlink/src/netlink/genl/ethtool/connection.rs::set_rings
 crates/nlink/src/netlink/genl/ethtool/connection.rs::set_rings_by_name
 crates/nlink/src/netlink/genl/ethtool/connection.rs::set_wol
 crates/nlink/src/netlink/genl/ethtool/connection.rs::set_wol_by_name
-crates/nlink/src/netlink/genl/hwsim/connection.rs::del_radio
-crates/nlink/src/netlink/genl/hwsim/connection.rs::del_radio_by_name
-crates/nlink/src/netlink/genl/hwsim/connection.rs::get_radio
-crates/nlink/src/netlink/genl/hwsim/connection.rs::get_radios
-crates/nlink/src/netlink/genl/hwsim/connection.rs::new_radio
 crates/nlink/src/netlink/genl/macsec/connection.rs::add_rx_sa_by_index
 crates/nlink/src/netlink/genl/macsec/connection.rs::add_rx_sc_by_index
 crates/nlink/src/netlink/genl/macsec/connection.rs::add_tx_sa_by_index
@@ -225,11 +215,7 @@ crates/nlink/src/netlink/genl/nl80211/connection.rs::disconnect
 crates/nlink/src/netlink/genl/nl80211/connection.rs::disconnect_by_index
 crates/nlink/src/netlink/genl/nl80211/connection.rs::get_interface
 crates/nlink/src/netlink/genl/nl80211/connection.rs::get_interface_by_index
-crates/nlink/src/netlink/genl/nl80211/connection.rs::get_interfaces
 crates/nlink/src/netlink/genl/nl80211/connection.rs::get_phy
-crates/nlink/src/netlink/genl/nl80211/connection.rs::get_phy_by_name
-crates/nlink/src/netlink/genl/nl80211/connection.rs::get_power_save
-crates/nlink/src/netlink/genl/nl80211/connection.rs::get_regulatory
 crates/nlink/src/netlink/genl/nl80211/connection.rs::get_scan_results
 crates/nlink/src/netlink/genl/nl80211/connection.rs::get_scan_results_by_index
 crates/nlink/src/netlink/genl/nl80211/connection.rs::get_station
@@ -245,7 +231,6 @@ crates/nlink/src/netlink/genl/nl80211/connection.rs::leave_mesh_by_index
 crates/nlink/src/netlink/genl/nl80211/connection.rs::new_interface
 crates/nlink/src/netlink/genl/nl80211/connection.rs::set_interface_type
 crates/nlink/src/netlink/genl/nl80211/connection.rs::set_interface_type_by_index
-crates/nlink/src/netlink/genl/nl80211/connection.rs::set_power_save
 crates/nlink/src/netlink/genl/nl80211/connection.rs::set_regulatory
 crates/nlink/src/netlink/genl/nl80211/connection.rs::set_wiphy_netns
 crates/nlink/src/netlink/genl/nl80211/connection.rs::set_wiphy_netns_pid
