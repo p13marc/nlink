@@ -1345,11 +1345,25 @@ enum ObjectChange {
 /// Compare a declared object's configuration, as the kernel keeps it in a
 /// `family` table ([`ObjectConfig::echoed`]), with the kernel's — never its
 /// live state.
+///
+/// A ct timeout reads back with every state, the ones the kernel filled in
+/// from the namespace's timeouts too, so its comparison takes the declared
+/// states only. `recorded` is the states nlink created it with (#921): one
+/// of those that the declaration has dropped keeps its old value until the
+/// object is created again, so it is recreated. One nlink did not record
+/// (made by nft, or by an nlink before #921) compares as before.
 fn object_change(
     declared: &ObjectConfig,
     current: Option<ObjectConfig>,
+    recorded: Option<&[u16]>,
     family: Family,
 ) -> ObjectChange {
+    if let (ObjectConfig::CtTimeout(timeout), Some(recorded)) = (declared, recorded)
+        && current.is_some()
+        && recorded.iter().any(|state| !timeout.timeouts.contains_key(state))
+    {
+        return ObjectChange::Recreate;
+    }
     match current {
         Some(current) if declared.echoed(family).is_met_by(&current) => ObjectChange::Nothing,
         // The kinds with an update operation: a quota keeps its
@@ -2063,7 +2077,9 @@ impl NftablesConfig {
                     list.push((declared.name().to_string(), declared.family(), o.clone()));
                 };
                 let family = declared.family();
-                match current.map(|c| object_change(o.config(), c.state.config(), family)) {
+                match current.map(|c| {
+                    object_change(o.config(), c.state.config(), c.declared_states.as_deref(), family)
+                }) {
                     None => push(&mut diff.objects_to_add),
                     Some(ObjectChange::Nothing) => {}
                     Some(ObjectChange::Update) => push(&mut diff.objects_to_update),
@@ -3232,7 +3248,7 @@ mod tests {
         use super::super::super::object::{CtHelperObject, CtTimeoutObject, UdpTimeout};
         use super::super::super::types::LimitUnit;
         use ObjectChange::{Nothing, Recreate, Update};
-        let change = |declared: &ObjectConfig, current| object_change(declared, current, Family::Ip);
+        let change = |declared: &ObjectConfig, current| object_change(declared, current, None, Family::Ip);
         let quota = |b| ObjectConfig::Quota(QuotaExpr::new(b));
         assert_eq!(change(&quota(10), Some(quota(10))), Nothing);
         assert_eq!(change(&quota(10), Some(quota(20))), Update);
@@ -3262,6 +3278,17 @@ mod tests {
             assert_eq!(change(&declared, Some(kernel(60))), Nothing, "{declared:?}");
             assert_eq!(change(&declared, Some(kernel(30))), Recreate, "{declared:?}");
         }
+        // A state nlink recorded creating the object, and the declaration
+        // has dropped, keeps its old value in the kernel: recreated (#921).
+        // One that was never declared is the namespace's, as above.
+        let (unreplied, replied) = (UdpTimeout::Unreplied as u16, UdpTimeout::Replied as u16);
+        let recorded = |states: &[u16]| {
+            let declared = ObjectConfig::CtTimeout(declared.clone());
+            object_change(&declared, Some(kernel(60)), Some(states), Family::Ip)
+        };
+        assert_eq!(recorded(&[unreplied, replied]), Recreate, "replied left");
+        assert_eq!(recorded(&[unreplied]), Nothing, "replied was never declared");
+        assert_eq!(recorded(&[]), Nothing, "unreplied was added, and holds");
         let ip6_only = ObjectConfig::CtTimeout(declared.family(Family::Ip6));
         assert_eq!(change(&ip6_only, Some(kernel(60))), Recreate);
         let helper = |l3: Option<Family>| {

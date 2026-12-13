@@ -168,12 +168,21 @@ pub(crate) fn parse_comment(userdata: &[u8]) -> Option<String> {
 /// deletes only what nlink made. nft skips the types it does not know.
 pub(crate) const NLINK_UDATA_OWNED: u8 = 0xF0;
 
+/// The TLV type of the states a `ct timeout` object was created with
+/// (#921): their `CTA_TIMEOUT_*` ids, one byte each. The kernel reads back
+/// every state, the ones it filled in from the namespace's timeouts too, so
+/// only this tells the diff that a state left the declaration. nft skips
+/// it, as it skips the ownership tag.
+pub(crate) const NLINK_UDATA_CT_TIMEOUT_STATES: u8 = 0xF1;
+
 /// The userdata of a chain, set or object: its comment TLV of type
-/// `comment_kind`, then nlink's ownership tag if `owned`.
+/// `comment_kind`, then nlink's ownership tag if `owned`, then `extra`,
+/// further TLVs of nlink's own.
 pub(crate) fn encode_object_userdata(
     comment_kind: u8,
     comment: Option<&str>,
     owned: bool,
+    extra: &[u8],
 ) -> crate::netlink::error::Result<Option<Vec<u8>>> {
     let mut out = match comment {
         Some(comment) => encode_comment(comment_kind, comment)?,
@@ -183,7 +192,37 @@ pub(crate) fn encode_object_userdata(
         out.extend_from_slice(&[NLINK_UDATA_OWNED, 6]);
         out.extend_from_slice(b"nlink\0");
     }
+    out.extend_from_slice(extra);
     Ok((!out.is_empty()).then_some(out))
+}
+
+/// The TLV recording a ct timeout's declared states (#921). A state id is
+/// a `CTA_TIMEOUT_*` attribute number, which is far below 256; one that is
+/// not is left out, as the kernel would leave it out of the object.
+pub(crate) fn encode_ct_timeout_states(states: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    let ids: Vec<u8> = states.into_iter().filter_map(|s| u8::try_from(s).ok()).collect();
+    let mut out = vec![NLINK_UDATA_CT_TIMEOUT_STATES, ids.len() as u8];
+    out.extend(ids);
+    out
+}
+
+/// The states a ct timeout was created with, if nlink recorded them.
+pub(crate) fn ct_timeout_states(userdata: &[u8]) -> Option<Vec<u16>> {
+    tlv_of(userdata, NLINK_UDATA_CT_TIMEOUT_STATES).map(|ids| ids.iter().map(|&id| u16::from(id)).collect())
+}
+
+/// The payload of the TLV of type `kind` in `userdata`.
+fn tlv_of(userdata: &[u8], kind: u8) -> Option<&[u8]> {
+    let mut cursor = userdata;
+    while cursor.len() >= 2 {
+        let (ty, len) = (cursor[0], cursor[1] as usize);
+        let payload = cursor.get(2..2 + len)?;
+        if ty == kind {
+            return Some(payload);
+        }
+        cursor = &cursor[2 + len..];
+    }
+    None
 }
 
 /// Whether userdata carries nlink's ownership tag.
@@ -223,18 +262,11 @@ pub(crate) fn encode_comment(kind: u8, comment: &str) -> crate::netlink::error::
 
 /// The comment TLV of type `kind` in `userdata`, its NUL removed.
 pub(crate) fn comment_of(userdata: &[u8], kind: u8) -> Option<String> {
-    let mut cursor = userdata;
-    while cursor.len() >= 2 {
-        let (ty, len) = (cursor[0], cursor[1] as usize);
-        let payload = cursor.get(2..2 + len)?;
-        if ty == kind {
-            return std::str::from_utf8(payload)
-                .ok()
-                .map(|s| s.trim_end_matches('\0').to_string());
-        }
-        cursor = &cursor[2 + len..];
-    }
-    None
+    tlv_of(userdata, kind).and_then(|payload| {
+        std::str::from_utf8(payload)
+            .ok()
+            .map(|s| s.trim_end_matches('\0').to_string())
+    })
 }
 
 #[cfg(test)]
@@ -254,6 +286,25 @@ mod tests {
         assert!(encode_comment(0, &"x".repeat(127)).is_ok());
         assert!(encode_comment(0, &"x".repeat(128)).is_err());
         assert!(encode_comment(0, "a\0b").is_err());
+    }
+
+    /// #921: a ct timeout's declared states ride behind the comment and
+    /// the ownership tag, and only nlink's own TLV type reads as them.
+    #[test]
+    fn ct_timeout_states_round_trip_behind_a_comment_and_the_tag() {
+        let states = encode_ct_timeout_states([1, 2, 7]);
+        assert_eq!(states, [NLINK_UDATA_CT_TIMEOUT_STATES, 3, 1, 2, 7]);
+        let userdata = encode_object_userdata(NFTNL_UDATA_COMMENT, Some("udp policy"), true, &states)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ct_timeout_states(&userdata), Some(vec![1, 2, 7]));
+        assert_eq!(comment_of(&userdata, NFTNL_UDATA_COMMENT).as_deref(), Some("udp policy"));
+        assert!(is_owned(&userdata));
+        let none = encode_object_userdata(NFTNL_UDATA_COMMENT, Some("udp policy"), true, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(ct_timeout_states(&none), None, "not recorded");
+        assert_eq!(ct_timeout_states(&encode_ct_timeout_states([])), Some(vec![]));
     }
 
     #[test]

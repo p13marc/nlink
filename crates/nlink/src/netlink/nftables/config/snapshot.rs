@@ -172,6 +172,11 @@ impl RulesetSnapshot {
                     },
                     comment: None,
                     managed: true,
+                    // As nlink would record them creating it (#921).
+                    declared_states: match object.config() {
+                        ObjectConfig::CtTimeout(t) => Some(t.timeouts.keys().copied().collect()),
+                        _ => None,
+                    },
                 });
             }
             // nft_dynset_init gives a set a dynset writes to, and that
