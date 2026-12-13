@@ -1342,7 +1342,13 @@ impl Lifter {
                 };
                 self.load(*dreg, val)
             }
-            RuleExpr::Socket { dreg, key } => self.load(*dreg, Val::Socket(*key)),
+            // nft prints the cgroup as its path, which it finds in the
+            // host's cgroup filesystem.
+            RuleExpr::Socket {
+                key: SocketKey::Cgroupv2,
+                ..
+            } => None,
+            RuleExpr::Socket { dreg, key, .. } => self.load(*dreg, Val::Socket(*key)),
             RuleExpr::Osf { dreg, ttl, version } => {
                 let val = Val::Osf {
                     ttl: *ttl,

@@ -1646,6 +1646,18 @@ pub enum SocketMatch {
     Wildcard(bool),
     /// `socket mark <mark>`.
     Mark(u32),
+    /// `socket cgroupv2 level <level> <cgroup>` (#989): the socket's
+    /// cgroup is `id` or below it, `level` deep. `id` is the inode number
+    /// of the cgroup's directory in the cgroup2 filesystem
+    /// (`std::os::unix::fs::MetadataExt::ino`), as nft resolves a path;
+    /// `level` counts from the root of the hierarchy, `/sys/fs/cgroup`
+    /// on the host, not from a cgroup namespace's root.
+    Cgroupv2 {
+        /// The cgroup's depth: 1 for `/sys/fs/cgroup/user.slice`.
+        level: u8,
+        /// The cgroup's id.
+        id: u64,
+    },
 }
 
 /// A value a rule computes into its first register (#703): a `numgen`,
@@ -3011,13 +3023,16 @@ impl Rule {
     }
 
     /// Match the packet's local socket (#703): `socket transparent 1`,
-    /// `socket wildcard 0`, `socket mark 7`. A packet with no local
-    /// socket does not match.
+    /// `socket wildcard 0`, `socket mark 7`, `socket cgroupv2 level 1
+    /// "user.slice"` (#989). A packet with no local socket does not match.
     pub fn match_socket(self, m: SocketMatch) -> Self {
         let (key, value) = match m {
             SocketMatch::Transparent(on) => (SocketKey::Transparent, Value::Bool(on)),
             SocketMatch::Wildcard(on) => (SocketKey::Wildcard, Value::Bool(on)),
             SocketMatch::Mark(mark) => (SocketKey::Mark, Value::from(mark)),
+            SocketMatch::Cgroupv2 { level, id } => {
+                return self.then(Match::eq(Field::SocketCgroupv2 { level }, Value::Int(id)));
+            }
         };
         self.then(Match::eq(Field::Socket(key), value))
     }

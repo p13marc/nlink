@@ -427,7 +427,12 @@ fn fields_of(expr: &Expr) -> Vec<Field> {
             ttl: *ttl,
             version: *version,
         }),
-        Expr::Socket { dreg, key } if *dreg == r0 => out.push(Field::Socket(*key)),
+        Expr::Socket {
+            dreg,
+            key: SocketKey::Cgroupv2,
+            level,
+        } if *dreg == r0 => out.push(Field::SocketCgroupv2 { level: *level }),
+        Expr::Socket { dreg, key, .. } if *dreg == r0 => out.push(Field::Socket(*key)),
         Expr::Exthdr {
             dreg,
             op,

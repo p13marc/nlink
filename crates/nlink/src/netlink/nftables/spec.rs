@@ -442,6 +442,16 @@ pub enum Field {
     /// `socket transparent` and `socket wildcard`, a [`Value::Bool`], or
     /// `socket mark`, an `Int`.
     Socket(SocketKey),
+    /// `socket cgroupv2 level <level>` (#989): an `Int`, the id of the
+    /// socket's cgroup's ancestor at `level`, its depth from the root of
+    /// the hierarchy. A cgroup's id is the inode number of its directory
+    /// in the cgroup2 filesystem. See [`SocketMatch::Cgroupv2`].
+    ///
+    /// [`SocketMatch::Cgroupv2`]: super::types::SocketMatch::Cgroupv2
+    SocketCgroupv2 {
+        /// The ancestor's depth.
+        level: u8,
+    },
     /// `<field> . <field> …`: a concatenation, matched against a set of
     /// concatenated keys.
     Concat(Vec<PacketField>),
@@ -587,7 +597,16 @@ impl Field {
                 len: 1,
                 present: true,
             },
-            Self::Socket(key) => Expr::Socket { dreg, key: *key },
+            Self::Socket(key) => Expr::Socket {
+                dreg,
+                key: *key,
+                level: 0,
+            },
+            Self::SocketCgroupv2 { level } => Expr::Socket {
+                dreg,
+                key: SocketKey::Cgroupv2,
+                level: *level,
+            },
             Self::Concat(_) => return Err("a concatenation is matched against a set".into()),
             _ => unreachable!("a packet field"),
         })
@@ -630,6 +649,7 @@ impl Field {
                 ..
             } => fits(32).map(|()| (n as u32).to_ne_bytes().to_vec()),
             Self::CtZone => fits(16).map(|()| (n as u16).to_ne_bytes().to_vec()),
+            Self::SocketCgroupv2 { .. } => Ok(n.to_ne_bytes().to_vec()),
             _ => return None,
         };
         Some(bytes)
@@ -649,6 +669,7 @@ impl Field {
                 }
             }
             (4, 4) => u64::from(u32::from_ne_bytes([data[0], data[1], data[2], data[3]])),
+            (8, 8) => u64::from_ne_bytes(data.try_into().ok()?),
             _ => return None,
         };
         (self.int(n)?.ok()?.as_slice() == data).then_some(n)
@@ -664,6 +685,7 @@ impl Field {
                 Self::CtMark
                     | Self::CtZone
                     | Self::Socket(SocketKey::Mark)
+                    | Self::SocketCgroupv2 { .. }
                     | Self::Fib {
                         result: FibResult::Oif,
                         ..
@@ -742,6 +764,7 @@ impl fmt::Display for Field {
             },
             Self::Osf { .. } => f.write_str("osf name"),
             Self::Socket(key) => write!(f, "socket {}", format!("{key:?}").to_lowercase()),
+            Self::SocketCgroupv2 { level } => write!(f, "socket cgroupv2 level {level}"),
             Self::Concat(fields) => {
                 for (i, field) in fields.iter().enumerate() {
                     if i > 0 {
@@ -1311,14 +1334,6 @@ impl Lowering {
                  not {}",
                 nat.family
             )),
-            // `nft_socket_init` refuses the key without a level (`EINVAL`),
-            // and `Expr::Socket` carries none (#989).
-            Expr::Socket {
-                key: SocketKey::Cgroupv2,
-                ..
-            } => Err("socket: cgroupv2 is not modelled by Expr::Socket: the kernel needs the \
-                      cgroup's level with it (NFTA_SOCKET_LEVEL)"
-                .to_string()),
             _ => Ok(()),
         }
     }
@@ -2236,11 +2251,13 @@ mod tests {
             assert!(lowered.is_ok(), "{family}: {lowered:?}");
         }
 
+        // With its level since #989, a cgroupv2 load lowers.
         let cgroup = Expr::Socket {
             dreg: Register::R1,
             key: SocketKey::Cgroupv2,
+            level: 1,
         };
-        assert!(refused(cgroup).starts_with("socket: cgroupv2 is not modelled"));
+        assert!(RuleSpec::new().then(cgroup).lower_items().is_ok());
     }
 
     /// A value the field cannot hold, an operator its value does not take,

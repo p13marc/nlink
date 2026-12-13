@@ -134,6 +134,9 @@ pub enum Expr {
     Socket {
         dreg: Register,
         key: SocketKey,
+        /// `socket cgroupv2 level <level>`: the cgroup's depth (#989).
+        /// Sent only with [`SocketKey::Cgroupv2`]; 0 for the other keys.
+        level: u8,
     },
     /// Answer a SYN for the server with a SYN cookie (#703) — see
     /// [`SynproxyExpr`].
@@ -942,10 +945,9 @@ pub enum SocketKey {
     /// `socket wildcard`: the socket is bound to the wildcard address
     /// (1 byte).
     Wildcard = 2,
-    /// `socket cgroupv2 level N`: the socket's cgroup at a level. Not
-    /// modelled: neither [`Expr::Socket`] nor a match carries the level
-    /// the kernel requires, so a rule with it is refused when it is
-    /// lowered, and one read back stays an unknown expression (#989).
+    /// `socket cgroupv2 level N`: the id of the socket's cgroup's
+    /// ancestor at level `N` (8 bytes, host order), with the level in
+    /// [`Expr::Socket`]'s `level` (#989).
     Cgroupv2 = 3,
 }
 
@@ -1716,11 +1718,16 @@ fn write_expr_body(builder: &mut MessageBuilder, expr: &Expr, form: WireForm) {
             }
             builder.nest_end(data);
         }
-        Expr::Socket { dreg, key } => {
+        // `nft_socket_init` requires a level with cgroupv2 and
+        // `nft_socket_dump` echoes one only with it.
+        Expr::Socket { dreg, key, level } => {
             builder.append_attr_str(NFTA_EXPR_NAME, "socket");
             let data = builder.nest_start(NFTA_EXPR_DATA | 0x8000);
             builder.append_attr_u32_be(NFTA_SOCKET_KEY, *key as u32);
             builder.append_attr_u32_be(NFTA_SOCKET_DREG, dreg.wire());
+            if *key == SocketKey::Cgroupv2 {
+                builder.append_attr_u32_be(NFTA_SOCKET_LEVEL, u32::from(*level));
+            }
             builder.nest_end(data);
         }
         // `nft_osf_dump` echoes all three; `nft_osf_init` refuses a FLAGS
@@ -2416,6 +2423,8 @@ pub enum RuleExpr {
         dreg: Register,
         /// What is loaded.
         key: SocketKey,
+        /// A `cgroupv2` key's level; 0 for the other keys.
+        level: u8,
     },
     /// `synproxy`.
     Synproxy(SynproxyExpr),
@@ -2715,7 +2724,7 @@ impl RuleExpr {
                 sreg_addr,
                 sreg_port,
             },
-            Self::Socket { dreg, key } => Expr::Socket { dreg, key },
+            Self::Socket { dreg, key, level } => Expr::Socket { dreg, key, level },
             Self::Synproxy(s) => Expr::Synproxy(s),
             Self::Osf { dreg, ttl, version } => Expr::Osf { dreg, ttl, version },
             Self::Numgen {
@@ -2923,11 +2932,17 @@ fn parse_socket(data: &[u8]) -> Option<RuleExpr> {
         0 => SocketKey::Transparent,
         1 => SocketKey::Mark,
         2 => SocketKey::Wildcard,
+        3 => SocketKey::Cgroupv2,
         _ => return None,
+    };
+    let level = match key {
+        SocketKey::Cgroupv2 => u8::try_from(u32_attr(data, NFTA_SOCKET_LEVEL)?).ok()?,
+        _ => 0,
     };
     Some(RuleExpr::Socket {
         dreg: reg_attr(data, NFTA_SOCKET_DREG)?,
         key,
+        level,
     })
 }
 
@@ -4944,6 +4959,12 @@ mod decode_tests {
             Expr::Socket {
                 dreg: Register::R0,
                 key: SocketKey::Mark,
+                level: 0,
+            },
+            Expr::Socket {
+                dreg: Register::R1,
+                key: SocketKey::Cgroupv2,
+                level: 2,
             },
             full.clone().into(),
             mss_only.clone().into(),
@@ -4964,6 +4985,12 @@ mod decode_tests {
                 RuleExpr::Socket {
                     dreg: Register::R0,
                     key: SocketKey::Mark,
+                    level: 0,
+                },
+                RuleExpr::Socket {
+                    dreg: Register::R1,
+                    key: SocketKey::Cgroupv2,
+                    level: 2,
                 },
                 RuleExpr::Synproxy(full),
                 RuleExpr::Synproxy(mss_only),

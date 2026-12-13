@@ -1159,11 +1159,12 @@ async fn a_priority_name_is_its_familys_number() -> nlink::Result<()> {
 /// set is built into a message, with a reason, not sent as something else:
 /// a queue range of all 65536 queues (whose count wrapped to "queue 0"), a
 /// NAT expression for a family that has no addresses (a debug build
-/// panicked), a `socket cgroupv2` with no level, and a set's GC interval
-/// past the 32 bits of milliseconds it is sent in (sent as 49.7 days).
+/// panicked), and a set's GC interval past the 32 bits of milliseconds it
+/// is sent in (sent as 49.7 days). A `socket cgroupv2` carries its level
+/// since #989: `nftables_statements` installs one.
 #[tokio::test]
 async fn what_the_kernel_cannot_take_is_refused_with_a_reason() -> nlink::Result<()> {
-    use nlink::netlink::nftables::{Expr, NatExpr, QueueExpr, Register, SocketKey};
+    use nlink::netlink::nftables::{Expr, NatExpr, QueueExpr};
     use std::time::Duration;
     require_root!();
     nlink::require_modules!("nf_tables");
@@ -1179,11 +1180,6 @@ async fn what_the_kernel_cannot_take_is_refused_with_a_reason() -> nlink::Result
 
     refused(nft.add_rule(rule().expr(QueueExpr::range(0, 65535))).await, "queue");
     refused(nft.add_rule(rule().expr(Expr::Nat(NatExpr::snat(Family::Inet)))).await, "nat");
-    let cgroup = Expr::Socket {
-        dreg: Register::R1,
-        key: SocketKey::Cgroupv2,
-    };
-    refused(nft.add_rule(rule().expr(cgroup)).await, "cgroupv2");
     let days = |n: u64| Duration::from_secs(n * 86_400);
     let set = |gc| Set::new("t", "s").family(Family::Inet).timeout(days(1)).gc_interval(gc);
     refused(nft.add_set(set(days(50))).await, "gc interval");
