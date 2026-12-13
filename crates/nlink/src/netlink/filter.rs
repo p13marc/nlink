@@ -272,6 +272,8 @@ pub struct U32Filter {
     /// `offset …`: where the next header starts, for the keys of the
     /// table this filter links to (#492).
     offset: U32Offset,
+    /// Actions to run on a match (#1004).
+    actions: Option<ActionList>,
 }
 
 /// The selector's `offset` fields (`tc … u32 offset [plus N] [at N]
@@ -287,6 +289,20 @@ struct U32Offset {
 }
 
 impl U32Filter {
+    /// Run these actions on a match (#1004): tc's `u32 … action …`.
+    /// The usual redirect to an IFB is one, `u32 match … action mirred
+    /// egress redirect dev ifb0`.
+    pub fn actions(mut self, actions: ActionList) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
+    /// Its actions, if any.
+    #[cfg_attr(not(feature = "serde"), allow(dead_code))]
+    pub(crate) fn action_list(&self) -> Option<&ActionList> {
+        self.actions.as_ref()
+    }
+
     /// A u32 handle: hash table `htid`, bucket and node, which `tc(8)`
     /// writes `htid:bucket:node` in hex — `htid << 20 | bucket << 12 |
     /// node`. `U32Filter::handle(2, 0, 0)` is `2:`, the form [`ht`],
@@ -587,6 +603,16 @@ impl U32Filter {
     /// - `match icmp type|code` and IPv6 named-matches need new
     ///   setters; defer until requested.
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut f = Self::new();
         let mut i = 0;
         while i < params.len() {
@@ -894,6 +920,8 @@ impl U32Filter {
 }
 
 impl FilterConfig for U32Filter {
+    from_actions!();
+
     fn kind(&self) -> &'static str {
         "u32"
     }
@@ -977,6 +1005,12 @@ impl FilterConfig for U32Filter {
         // Add classifier flags (skip_hw / skip_sw) if any are set.
         if self.flags != 0 {
             builder.append_attr_u32(u32_mod::TCA_U32_FLAGS, self.flags);
+        }
+
+        if let Some(actions) = &self.actions {
+            let nest = builder.nest_start(u32_mod::TCA_U32_ACT);
+            actions.write_to(builder)?;
+            builder.nest_end(nest);
         }
 
         Ok(())
@@ -2098,6 +2132,16 @@ impl FlowerFilter {
     /// # }
     /// ```
     pub fn parse_params(params: &[&str]) -> crate::Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> crate::Result<Self> {
         use crate::Error;
         let mut f = Self::new();
         let mut i = 0;
@@ -2368,12 +2412,6 @@ impl FlowerFilter {
                     let (v, m) = parse_value_mask_u8(need_value()?, key)?;
                     f = if key == "enc_tos" { f.enc_tos(v, m) } else { f.enc_ttl(v, m) };
                     i += 2;
-                }
-                "action" | "actions" => {
-                    return Err(Error::invalid_message(format!(
-                        "flower: `{key}` is not modelled by FlowerFilter::parse_params — build the \
-                         filter and attach them with FlowerFilter::actions(ActionList)"
-                    )));
                 }
                 other => {
                     return Err(Error::invalid_message(format!(
@@ -3610,6 +3648,16 @@ impl MatchallFilter {
     /// unknown tokens, missing values, and unparseable handles
     /// return `Error::invalid_message`.
     pub fn parse_params(params: &[&str]) -> crate::Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> crate::Result<Self> {
         use crate::Error;
         let mut f = Self::new();
         let mut i = 0;
@@ -3797,9 +3845,25 @@ pub struct FwFilter {
     /// Match only packets that arrived on this device (tc(8)'s `indev`,
     /// #829); the kernel resolves the name in the filter's namespace.
     indev: Option<String>,
+    /// Actions to run on a match (#1004).
+    actions: Option<ActionList>,
 }
 
 impl FwFilter {
+    /// Run these actions on a match (#1004): tc's `fw … action …`.
+    /// A mark set by an earlier filter or by nftables (`meta mark set`) chooses
+    /// the actions, as it chooses a class.
+    pub fn actions(mut self, actions: ActionList) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
+    /// Its actions, if any.
+    #[cfg_attr(not(feature = "serde"), allow(dead_code))]
+    pub(crate) fn action_list(&self) -> Option<&ActionList> {
+        self.actions.as_ref()
+    }
+
     /// Create a new fw filter builder.
     ///
     /// An fw filter's handle is the firewall mark it matches. Give it with
@@ -3811,6 +3875,7 @@ impl FwFilter {
             classid: None,
             chain: None,
             indev: None,
+            actions: None,
         }
     }
 
@@ -3882,6 +3947,16 @@ impl FwFilter {
     /// Stricter than the legacy parser: unknown tokens, missing
     /// values, and unparseable values return `Error::invalid_message`.
     pub fn parse_params(params: &[&str]) -> crate::Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> crate::Result<Self> {
         use crate::Error;
         let mut f = Self::new();
         let mut i = 0;
@@ -3985,6 +4060,8 @@ impl Default for FwFilter {
 }
 
 impl FilterConfig for FwFilter {
+    from_actions!();
+
     fn kind(&self) -> &'static str {
         "fw"
     }
@@ -4017,6 +4094,12 @@ impl FilterConfig for FwFilter {
 
         if let Some(dev) = &self.indev {
             builder.append_attr_str(fw::TCA_FW_INDEV, dev);
+        }
+
+        if let Some(actions) = &self.actions {
+            let nest = builder.nest_start(fw::TCA_FW_ACT);
+            actions.write_to(builder)?;
+            builder.nest_end(nest);
         }
 
         Ok(())
@@ -4266,9 +4349,20 @@ pub struct BpfFilter {
     protocol: u16,
     /// Chain index for this filter.
     chain: Option<u32>,
+    /// Actions to run on a match (#1004).
+    actions: Option<ActionList>,
 }
 
 impl BpfFilter {
+    /// Run these actions on a match (#1004): tc's `bpf … action …`.
+    /// The program decides the match: 0 is none, -1 the filter's class.
+    /// In direct-action mode its return code is the verdict, and the
+    /// kernel does not run the list (`cls_bpf_classify`).
+    pub fn actions(mut self, actions: ActionList) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
     /// Create a new BPF filter with the given program file descriptor.
     ///
     /// The fd is duplicated, so the caller's can be closed; the duplicate
@@ -4287,6 +4381,7 @@ impl BpfFilter {
             fd,
             name: None,
             direct_action: false,
+            actions: None,
             classid: None,
             priority: 0,
             protocol: 0x0003, // ETH_P_ALL
@@ -4386,6 +4481,16 @@ impl BpfFilter {
     /// field. File an issue if you need hardware-offload control
     /// on a BPF filter.
     pub fn parse_params(params: &[&str]) -> crate::Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> crate::Result<Self> {
         use super::bpf_fd::ProgFd;
         use crate::Error;
 
@@ -4498,6 +4603,8 @@ impl BpfFilter {
 }
 
 impl FilterConfig for BpfFilter {
+    from_actions!();
+
     fn kind(&self) -> &'static str {
         "bpf"
     }
@@ -4547,6 +4654,12 @@ impl FilterConfig for BpfFilter {
         // Add classid if not using direct action
         if let Some(classid) = self.classid {
             builder.append_attr_u32(bpf::TCA_BPF_CLASSID, classid);
+        }
+
+        if let Some(actions) = &self.actions {
+            let nest = builder.nest_start(bpf::TCA_BPF_ACT);
+            actions.write_to(builder)?;
+            builder.nest_end(nest);
         }
 
         Ok(())
@@ -4710,9 +4823,19 @@ pub struct BasicFilter {
     protocol: u16,
     /// Chain index for this filter.
     chain: Option<u32>,
+    /// Actions to run on a match (#1004).
+    actions: Option<ActionList>,
 }
 
 impl BasicFilter {
+    /// Run these actions on a match (#1004): tc's `basic … action …`.
+    /// An ematch decides the match, as in `basic match 'cmp(…)' action
+    /// drop`.
+    pub fn actions(mut self, actions: ActionList) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
     /// Create a new basic filter builder.
     pub fn new() -> Self {
         Self {
@@ -4807,6 +4930,16 @@ impl BasicFilter {
     ///   the other modules are not modelled; build those with
     ///   [`BasicFilter::ematch`].
     pub fn parse_params(params: &[&str]) -> Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> Result<Self> {
         let mut f = Self::new();
         let mut i = 0;
         while i < params.len() {
@@ -4859,6 +4992,8 @@ impl BasicFilter {
 }
 
 impl FilterConfig for BasicFilter {
+    from_actions!();
+
     fn kind(&self) -> &'static str {
         "basic"
     }
@@ -4894,6 +5029,12 @@ impl FilterConfig for BasicFilter {
         if !self.matches.is_empty() {
             write_ematch_tree(builder, &self.matches);
         }
+        if let Some(actions) = &self.actions {
+            let nest = builder.nest_start(basic::TCA_BASIC_ACT);
+            actions.write_to(builder)?;
+            builder.nest_end(nest);
+        }
+
         Ok(())
     }
 }
@@ -6208,6 +6349,16 @@ impl FlowFilter {
     /// Action attachment isn't parsed here; build the filter typed
     /// and use `actions()` if you need that.
     pub fn parse_params(params: &[&str]) -> crate::Result<Self> {
+        let (params, actions) = super::action::split_action_params(params)?;
+        let mut filter = Self::parse_own_params(params)?;
+        if actions.is_some() {
+            filter.actions = actions;
+        }
+        Ok(filter)
+    }
+
+    /// [`parse_params`](Self::parse_params) without the actions.
+    fn parse_own_params(params: &[&str]) -> crate::Result<Self> {
         use crate::Error;
         let mut f = Self::new();
         let mut bitop = (u32::MAX, 0u32);
@@ -9464,18 +9615,43 @@ fn flower_actions_and_goto_chain_share_one_act_nest() {
     assert!((1..=3).all(|i| inner.contains_key(&i)));
 }
 
-/// tc(8) spells actions after the keys (`flower dst_port 80 action drop`).
-/// `parse_params` does not model them; it says so and names the builder
-/// method instead of calling `action` an unknown token.
+/// tc(8) spells actions after the keys (`flower dst_port 80 action drop`),
+/// and every filter's `parse_params` reads them (#1004).
 #[test]
-fn flower_parse_params_points_action_at_the_builder() {
-    let err = FlowerFilter::parse_params(&["ip_proto", "tcp", "action", "drop"])
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("flower: `action` is not modelled") && err.contains("FlowerFilter::actions"),
-        "{err}"
-    );
+fn every_filter_kind_reads_the_action_list_after_its_keys() {
+    let list = &["action", "skbedit", "mark", "9", "pipe", "action", "drop"];
+    let actions = |words: &[&str]| -> Vec<String> {
+        let mut all = words.to_vec();
+        all.extend_from_slice(list);
+        let got = match words.first().copied() {
+            Some("ip_proto") => FlowerFilter::parse_params(&all).unwrap().actions,
+            Some("match") => U32Filter::parse_params(&all).unwrap().actions,
+            Some("classid") => BasicFilter::parse_params(&all).unwrap().actions,
+            Some("mask") => FwFilter::parse_params(&all).unwrap().actions,
+            Some("keys") => FlowFilter::parse_params(&all).unwrap().actions,
+            _ => MatchallFilter::parse_params(&all).unwrap().actions,
+        };
+        got.expect("an action list").to_params().unwrap().into_iter().map(|(kind, words)| format!("{kind} {}", words.join(" "))).collect()
+    };
+    for words in [
+        &["ip_proto", "tcp"][..],
+        &["match", "ip", "dport", "80", "0xffff"],
+        &["classid", "1:10"],
+        &["mask", "0xff"],
+        &["keys", "src", "divisor", "8", "baseclass", "1:1"],
+        &[],
+    ] {
+        // `pipe` is skbedit's default control, so it is not written back.
+        assert_eq!(actions(words), ["skbedit mark 9", "gact drop"], "{words:?}");
+    }
+    // A list is the kind's error, and a filter's own words stay its own.
+    let err = FlowerFilter::parse_params(&["ip_proto", "tcp", "action"]).unwrap_err().to_string();
+    assert!(err.contains("action: `action` requires a kind"), "{err}");
+    let err = U32Filter::parse_params(&["action", "frob"]).unwrap_err().to_string();
+    assert!(err.contains("frob"), "{err}");
+    let err = FwFilter::parse_params(&["frob", "action", "drop"]).unwrap_err().to_string();
+    assert!(err.contains("fw: "), "{err}");
+    assert!(FlowerFilter::parse_params(&["ip_proto", "tcp"]).unwrap().actions.is_none());
 }
 }
 

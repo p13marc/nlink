@@ -6453,6 +6453,63 @@ impl ActionList {
     pub fn build(self) -> Self {
         self
     }
+
+    /// Parse tc's action list, the words a filter line ends with:
+    /// `action <kind> <params…>`, once per action (#1004).
+    ///
+    /// ```text
+    /// action mirred egress redirect dev ifb0
+    /// action vlan pop action gact drop index 7
+    /// action drop
+    /// ```
+    ///
+    /// Each action's words go to its kind's `parse_params`, so every kind
+    /// with one is read, with its `index`. A verdict where the kind
+    /// belongs (`action drop`, `action goto chain 5`) is a gact, as it is
+    /// to tc. Every filter's `parse_params` that carries actions hands
+    /// the words from its first `action` on to this.
+    ///
+    /// # Errors
+    ///
+    /// `action: …` for a list that does not start with `action` or an
+    /// `action` with no kind; the kind's own error for its words.
+    pub fn parse_params(params: &[&str]) -> Result<Self> {
+        if params.first() != Some(&"action") {
+            return Err(Error::invalid_message(format!(
+                "action: an action list starts with `action`, not `{}`",
+                params.first().unwrap_or(&"")
+            )));
+        }
+        let mut list = Self::new();
+        for words in params.split(|p| *p == "action").skip(1) {
+            let Some((kind, rest)) = words.split_first() else {
+                return Err(Error::invalid_message("action: `action` requires a kind"));
+            };
+            list.actions.push(if is_control(kind) {
+                Box::new(GactAction::parse_params(words)?)
+            } else {
+                action_from_params(kind, rest)?
+            });
+        }
+        Ok(list)
+    }
+}
+
+/// A filter's own words and the action list after them: what
+/// [`ActionList::parse_params`] makes of the words from the first `action`.
+pub(crate) fn split_action_params<'a, 'b>(
+    params: &'a [&'b str],
+) -> Result<(&'a [&'b str], Option<ActionList>)> {
+    match params.iter().position(|p| *p == "action") {
+        Some(at) => Ok((&params[..at], Some(ActionList::parse_params(&params[at..])?))),
+        None => Ok((params, None)),
+    }
+}
+
+/// Whether `tok` starts one of tc's CONTROL words: a verdict, standing
+/// where an action's kind does.
+fn is_control(tok: &str) -> bool {
+    is_verdict(tok) || matches!(tok, "goto" | "goto_chain" | "jump" | "trap")
 }
 
 /// The kinds [`action_from_params`] reads: every action with a
@@ -6481,7 +6538,6 @@ const PARAMS_KINDS: [&str; 19] = [
 
 /// An action read from its kind and [`ActionConfig::to_params`] tokens:
 /// the kinds that have a token form (#645).
-#[cfg_attr(not(feature = "serde"), allow(dead_code))]
 pub(crate) fn action_from_params(kind: &str, params: &[&str]) -> Result<Box<dyn ActionConfigDyn>> {
     fn boxed<A: ActionConfig + Clone + std::fmt::Debug + 'static>(
         action: A,

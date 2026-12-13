@@ -52,4 +52,5 @@ wireguard_echo::an_initial_only_endpoint_lets_a_peer_roam	host root
 wireguard_echo::an_ipv6_endpoint_with_flow_info_converges	host root
 wireguard_echo::every_wireguard_shape_converges	host root
 wireguard_echo::wg_quick_profile_converges	host root
+tc_filter_features::a_bpf_filter_runs_its_action_list	host root
 tc_filter_features::add_action_returns_the_index_of_the_action_it_made	host root

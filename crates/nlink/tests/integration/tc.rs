@@ -3121,17 +3121,23 @@ async fn a_declared_bpf_action_is_compared_by_its_program() -> Result<()> {
     Ok(())
 }
 
-const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
+pub(crate) const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
 const BPF_PROG_TYPE_SCHED_ACT: u32 = 4;
 
 /// A program that returns 0, of a given type, pinned in bpffs and unpinned
 /// on drop.
-struct BpfPin {
-    path: std::path::PathBuf,
+pub(crate) struct BpfPin {
+    pub(crate) path: std::path::PathBuf,
 }
 
 impl BpfPin {
     fn load(tag: &str, prog_type: u32) -> Result<Self> {
+        Self::load_returning(tag, prog_type, 0)
+    }
+
+    /// A program that returns `r0`: for a classifier 0 is no match and -1
+    /// is a match with the filter's class.
+    pub(crate) fn load_returning(tag: &str, prog_type: u32, r0: i32) -> Result<Self> {
         use std::os::fd::{FromRawFd, OwnedFd};
         // `union bpf_attr`'s BPF_PROG_LOAD and BPF_OBJ_* members, as far
         // as they are used.
@@ -3163,8 +3169,11 @@ impl BpfPin {
             };
             if ret < 0 { Err(std::io::Error::last_os_error()) } else { Ok(ret) }
         }
-        // r0 = 0; exit. Byte 0 is the opcode on either byte order.
-        let insns: [[u8; 8]; 2] = [[0xb7, 0, 0, 0, 0, 0, 0, 0], [0x95, 0, 0, 0, 0, 0, 0, 0]];
+        // r0 = imm; exit. Byte 0 is the opcode on either byte order; the
+        // registers byte is 0 either way, and the imm is in host order.
+        let imm = r0.to_ne_bytes();
+        let insns: [[u8; 8]; 2] =
+            [[0xb7, 0, 0, 0, imm[0], imm[1], imm[2], imm[3]], [0x95, 0, 0, 0, 0, 0, 0, 0]];
         let license = c"GPL";
         let load = ProgLoad {
             prog_type,
