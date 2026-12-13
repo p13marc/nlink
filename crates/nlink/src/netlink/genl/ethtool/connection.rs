@@ -31,6 +31,34 @@ use crate::{
     },
 };
 
+/// The device an ethtool request names in its header: by name
+/// (`ETHTOOL_A_HEADER_DEV_NAME`) or by index (`ETHTOOL_A_HEADER_DEV_INDEX`).
+/// An index is sent as it is (#1012): it was turned into a name with an
+/// `RTM_GETLINK` first, which cost a request and raced a rename.
+#[derive(Debug, Clone, Copy)]
+enum Dev<'a> {
+    Name(&'a str),
+    Index(u32),
+}
+
+impl Dev<'_> {
+    fn append_to(self, builder: &mut MessageBuilder) {
+        match self {
+            Self::Name(name) => builder.append_attr_str(EthtoolHeaderAttr::DevName as u16, name),
+            Self::Index(index) => builder.append_attr_u32(EthtoolHeaderAttr::DevIndex as u16, index),
+        }
+    }
+}
+
+impl<'a> From<&'a InterfaceRef> for Dev<'a> {
+    fn from(iface: &'a InterfaceRef) -> Self {
+        match iface {
+            InterfaceRef::Name(name) => Self::Name(name),
+            InterfaceRef::Index(index) => Self::Index(*index),
+        }
+    }
+}
+
 // The kernel→user message ids of the notifications that have an event
 // (`include/uapi/linux/ethtool_netlink.h`, `ETHTOOL_MSG_KERNEL_*`). Not
 // `EthtoolCmd`: that is the user→kernel enum, and the two number their
@@ -83,25 +111,6 @@ impl Connection<Ethtool> {
             .copied()
     }
 
-    /// Resolve an interface reference to a name.
-    ///
-    /// Ethtool uses interface names in its protocol, so we resolve
-    /// indices back to names when needed.
-    async fn resolve_interface_name(&self, iface: &InterfaceRef) -> Result<String> {
-        match iface {
-            InterfaceRef::Name(name) => Ok(name.clone()),
-            InterfaceRef::Index(idx) => {
-                // In this connection's namespace, not the process's (#497).
-                let route_conn = self.route_sibling()?;
-                route_conn
-                    .get_link_by_index(*idx)
-                    .await?
-                    .and_then(|l| l.name().map(|s| s.to_string()))
-                    .ok_or_else(|| self.interface_not_found(format!("ifindex {idx}")))
-            }
-        }
-    }
-
     // =========================================================================
     // Link State
     // =========================================================================
@@ -130,13 +139,17 @@ impl Connection<Ethtool> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_link_state"))]
     pub async fn get_link_state(&self, iface: impl Into<InterfaceRef>) -> Result<LinkState> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_link_state_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_link_state_at(Dev::from(&iface)).await
     }
 
     /// Get link state by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_link_state_by_name"))]
     pub async fn get_link_state_by_name(&self, ifname: &str) -> Result<LinkState> {
+        self.get_link_state_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_link_state_at(&self, ifname: Dev<'_>) -> Result<LinkState> {
         let response = self.ethtool_get(EthtoolCmd::LinkstateGet, ifname).await?;
 
         let mut state = LinkState::default();
@@ -205,13 +218,17 @@ impl Connection<Ethtool> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_link_info"))]
     pub async fn get_link_info(&self, iface: impl Into<InterfaceRef>) -> Result<LinkInfo> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_link_info_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_link_info_at(Dev::from(&iface)).await
     }
 
     /// Get link info by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_link_info_by_name"))]
     pub async fn get_link_info_by_name(&self, ifname: &str) -> Result<LinkInfo> {
+        self.get_link_info_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_link_info_at(&self, ifname: Dev<'_>) -> Result<LinkInfo> {
         let response = self.ethtool_get(EthtoolCmd::LinkinfoGet, ifname).await?;
 
         let mut info = LinkInfo::default();
@@ -282,13 +299,17 @@ impl Connection<Ethtool> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_link_modes"))]
     pub async fn get_link_modes(&self, iface: impl Into<InterfaceRef>) -> Result<LinkModes> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_link_modes_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_link_modes_at(Dev::from(&iface)).await
     }
 
     /// Get link modes by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_link_modes_by_name"))]
     pub async fn get_link_modes_by_name(&self, ifname: &str) -> Result<LinkModes> {
+        self.get_link_modes_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_link_modes_at(&self, ifname: Dev<'_>) -> Result<LinkModes> {
         let response = self.ethtool_get(EthtoolCmd::LinkmodesGet, ifname).await?;
 
         let mut modes = LinkModes::default();
@@ -336,8 +357,8 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         configure: impl FnOnce(LinkModesBuilder) -> LinkModesBuilder,
     ) -> Result<()> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.set_link_modes_by_name(&ifname, configure).await
+        let iface = iface.into();
+        self.set_link_modes_at(Dev::from(&iface), configure).await
     }
 
     /// Set link modes by interface name.
@@ -345,6 +366,14 @@ impl Connection<Ethtool> {
     pub async fn set_link_modes_by_name(
         &self,
         ifname: &str,
+        configure: impl FnOnce(LinkModesBuilder) -> LinkModesBuilder,
+    ) -> Result<()> {
+        self.set_link_modes_at(Dev::Name(ifname), configure).await
+    }
+
+    async fn set_link_modes_at(
+        &self,
+        ifname: Dev<'_>,
         configure: impl FnOnce(LinkModesBuilder) -> LinkModesBuilder,
     ) -> Result<()> {
         let builder = configure(LinkModesBuilder::new());
@@ -399,7 +428,7 @@ impl Connection<Ethtool> {
         Ok(())
     }
 
-    async fn apply_link_modes(&self, ifname: &str, config: &LinkModesBuilder) -> Result<()> {
+    async fn apply_link_modes(&self, ifname: Dev<'_>, config: &LinkModesBuilder) -> Result<()> {
         // The named modes become the advertised set, which is what
         // `ethtool -s dev advertise <mask>` means: the bitset goes out as
         // a list (`ETHTOOL_A_BITSET_NOMASK`), so the kernel clears every
@@ -476,13 +505,17 @@ impl Connection<Ethtool> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_features"))]
     pub async fn get_features(&self, iface: impl Into<InterfaceRef>) -> Result<Features> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_features_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_features_at(Dev::from(&iface)).await
     }
 
     /// Get device features by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_features_by_name"))]
     pub async fn get_features_by_name(&self, ifname: &str) -> Result<Features> {
+        self.get_features_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_features_at(&self, ifname: Dev<'_>) -> Result<Features> {
         let response = self.ethtool_get(EthtoolCmd::FeaturesGet, ifname).await?;
 
         let mut features = Features::default();
@@ -529,8 +562,8 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         set: EthtoolStringSet,
     ) -> Result<StringSet> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_string_set_by_name(&ifname, set).await
+        let iface = iface.into();
+        self.get_string_set_at(Dev::from(&iface), set).await
     }
 
     /// Get a device string set by interface name.
@@ -540,6 +573,10 @@ impl Connection<Ethtool> {
         ifname: &str,
         set: EthtoolStringSet,
     ) -> Result<StringSet> {
+        self.get_string_set_at(Dev::Name(ifname), set).await
+    }
+
+    async fn get_string_set_at(&self, ifname: Dev<'_>, set: EthtoolStringSet) -> Result<StringSet> {
         let response = self
             .ethtool_get_with(EthtoolCmd::StrsetGet, ifname, |builder| {
                 // ETHTOOL_A_STRSET_STRINGSETS -> one ETHTOOL_A_STRINGSETS_STRINGSET
@@ -635,8 +672,8 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         configure: impl FnOnce(FeaturesBuilder) -> FeaturesBuilder,
     ) -> Result<()> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.set_features_by_name(&ifname, configure).await
+        let iface = iface.into();
+        self.set_features_at(Dev::from(&iface), configure).await
     }
 
     /// Set device features by interface name.
@@ -644,6 +681,14 @@ impl Connection<Ethtool> {
     pub async fn set_features_by_name(
         &self,
         ifname: &str,
+        configure: impl FnOnce(FeaturesBuilder) -> FeaturesBuilder,
+    ) -> Result<()> {
+        self.set_features_at(Dev::Name(ifname), configure).await
+    }
+
+    async fn set_features_at(
+        &self,
+        ifname: Dev<'_>,
         configure: impl FnOnce(FeaturesBuilder) -> FeaturesBuilder,
     ) -> Result<()> {
         let builder = configure(FeaturesBuilder::new());
@@ -674,7 +719,7 @@ impl Connection<Ethtool> {
         Ok(())
     }
 
-    async fn apply_features(&self, ifname: &str, config: &FeaturesBuilder) -> Result<()> {
+    async fn apply_features(&self, ifname: Dev<'_>, config: &FeaturesBuilder) -> Result<()> {
         // Build a bitset reflecting the requested changes. Bits
         // present in the encoded message = "I'm changing this";
         // VALUE flag presence = enable; absence = disable.
@@ -725,13 +770,17 @@ impl Connection<Ethtool> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_rings"))]
     pub async fn get_rings(&self, iface: impl Into<InterfaceRef>) -> Result<Rings> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_rings_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_rings_at(Dev::from(&iface)).await
     }
 
     /// Get ring buffer sizes by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_rings_by_name"))]
     pub async fn get_rings_by_name(&self, ifname: &str) -> Result<Rings> {
+        self.get_rings_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_rings_at(&self, ifname: Dev<'_>) -> Result<Rings> {
         let response = self.ethtool_get(EthtoolCmd::RingsGet, ifname).await?;
 
         let mut rings = Rings::default();
@@ -774,8 +823,8 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         configure: impl FnOnce(RingsBuilder) -> RingsBuilder,
     ) -> Result<()> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.set_rings_by_name(&ifname, configure).await
+        let iface = iface.into();
+        self.set_rings_at(Dev::from(&iface), configure).await
     }
 
     /// Set ring buffer sizes by interface name.
@@ -783,6 +832,14 @@ impl Connection<Ethtool> {
     pub async fn set_rings_by_name(
         &self,
         ifname: &str,
+        configure: impl FnOnce(RingsBuilder) -> RingsBuilder,
+    ) -> Result<()> {
+        self.set_rings_at(Dev::Name(ifname), configure).await
+    }
+
+    async fn set_rings_at(
+        &self,
+        ifname: Dev<'_>,
         configure: impl FnOnce(RingsBuilder) -> RingsBuilder,
     ) -> Result<()> {
         let builder = configure(RingsBuilder::new());
@@ -794,8 +851,8 @@ impl Connection<Ethtool> {
     /// its PTP clock. Accepts an interface name or index.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_tsinfo"))]
     pub async fn get_tsinfo(&self, iface: impl Into<InterfaceRef>) -> Result<Tsinfo> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        let response = self.ethtool_get(EthtoolCmd::TsinfoGet, &ifname).await?;
+        let iface = iface.into();
+        let response = self.ethtool_get(EthtoolCmd::TsinfoGet, Dev::from(&iface)).await?;
         let mut info = Tsinfo::default();
         let Some(data) = response.get(GENL_HDRLEN..) else {
             return Ok(info);
@@ -829,8 +886,8 @@ impl Connection<Ethtool> {
     /// index.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_phys"))]
     pub async fn get_phys(&self, iface: impl Into<InterfaceRef>) -> Result<Vec<PhyInfo>> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        let replies = self.ethtool_dump(EthtoolCmd::PhyGet, Some(&ifname)).await?;
+        let iface = iface.into();
+        let replies = self.ethtool_dump(EthtoolCmd::PhyGet, Some(Dev::from(&iface))).await?;
         Ok(replies.iter().filter_map(|r| r.get(GENL_HDRLEN..)).map(phy_from_reply).collect())
     }
 
@@ -845,12 +902,12 @@ impl Connection<Ethtool> {
     /// commands with a dump handler of their own (PHY_GET) honour the
     /// device a dump names, unlike the default handler, which answers for
     /// every device (#754, #773). Each reply's payload, GENL header first.
-    async fn ethtool_dump(&self, cmd: EthtoolCmd, ifname: Option<&str>) -> Result<Vec<Vec<u8>>> {
+    async fn ethtool_dump(&self, cmd: EthtoolCmd, ifname: Option<Dev<'_>>) -> Result<Vec<Vec<u8>>> {
         let mut builder = MessageBuilder::new(self.state().family_id, NLM_F_REQUEST | NLM_F_DUMP);
         builder.append(&GenlMsgHdr::new(cmd as u8, ETHTOOL_GENL_VERSION));
         if let Some(ifname) = ifname {
             let header = builder.nest_start(1 | NLA_F_NESTED); // ETHTOOL_A_*_HEADER = 1
-            builder.append_attr_str(EthtoolHeaderAttr::DevName as u16, ifname);
+            ifname.append_to(&mut builder);
             builder.nest_end(header);
         }
         let seq = self.socket().next_seq();
@@ -931,7 +988,7 @@ impl Connection<Ethtool> {
         Ok(())
     }
 
-    async fn apply_rings(&self, ifname: &str, config: &RingsBuilder) -> Result<()> {
+    async fn apply_rings(&self, ifname: Dev<'_>, config: &RingsBuilder) -> Result<()> {
         self.ethtool_set(EthtoolCmd::RingsSet, ifname, |builder| {
             if let Some(rx) = config.rx {
                 builder.append_attr_u32(EthtoolRingsAttr::Rx as u16, rx);
@@ -979,13 +1036,17 @@ impl Connection<Ethtool> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_channels"))]
     pub async fn get_channels(&self, iface: impl Into<InterfaceRef>) -> Result<Channels> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_channels_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_channels_at(Dev::from(&iface)).await
     }
 
     /// Get channel counts by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_channels_by_name"))]
     pub async fn get_channels_by_name(&self, ifname: &str) -> Result<Channels> {
+        self.get_channels_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_channels_at(&self, ifname: Dev<'_>) -> Result<Channels> {
         let response = self.ethtool_get(EthtoolCmd::ChannelsGet, ifname).await?;
 
         let mut channels = Channels::default();
@@ -1028,8 +1089,8 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         configure: impl FnOnce(ChannelsBuilder) -> ChannelsBuilder,
     ) -> Result<()> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.set_channels_by_name(&ifname, configure).await
+        let iface = iface.into();
+        self.set_channels_at(Dev::from(&iface), configure).await
     }
 
     /// Set channel counts by interface name.
@@ -1037,6 +1098,14 @@ impl Connection<Ethtool> {
     pub async fn set_channels_by_name(
         &self,
         ifname: &str,
+        configure: impl FnOnce(ChannelsBuilder) -> ChannelsBuilder,
+    ) -> Result<()> {
+        self.set_channels_at(Dev::Name(ifname), configure).await
+    }
+
+    async fn set_channels_at(
+        &self,
+        ifname: Dev<'_>,
         configure: impl FnOnce(ChannelsBuilder) -> ChannelsBuilder,
     ) -> Result<()> {
         let builder = configure(ChannelsBuilder::new());
@@ -1082,7 +1151,7 @@ impl Connection<Ethtool> {
         Ok(())
     }
 
-    async fn apply_channels(&self, ifname: &str, config: &ChannelsBuilder) -> Result<()> {
+    async fn apply_channels(&self, ifname: Dev<'_>, config: &ChannelsBuilder) -> Result<()> {
         self.ethtool_set(EthtoolCmd::ChannelsSet, ifname, |builder| {
             if let Some(rx) = config.rx {
                 builder.append_attr_u32(EthtoolChannelsAttr::RxCount as u16, rx);
@@ -1130,13 +1199,17 @@ impl Connection<Ethtool> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_coalesce"))]
     pub async fn get_coalesce(&self, iface: impl Into<InterfaceRef>) -> Result<Coalesce> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_coalesce_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_coalesce_at(Dev::from(&iface)).await
     }
 
     /// Get interrupt coalescing parameters by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_coalesce_by_name"))]
     pub async fn get_coalesce_by_name(&self, ifname: &str) -> Result<Coalesce> {
+        self.get_coalesce_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_coalesce_at(&self, ifname: Dev<'_>) -> Result<Coalesce> {
         let response = self.ethtool_get(EthtoolCmd::CoalesceGet, ifname).await?;
 
         let mut coalesce = Coalesce::default();
@@ -1181,8 +1254,8 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         configure: impl FnOnce(CoalesceBuilder) -> CoalesceBuilder,
     ) -> Result<()> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.set_coalesce_by_name(&ifname, configure).await
+        let iface = iface.into();
+        self.set_coalesce_at(Dev::from(&iface), configure).await
     }
 
     /// Set interrupt coalescing parameters by interface name.
@@ -1190,6 +1263,14 @@ impl Connection<Ethtool> {
     pub async fn set_coalesce_by_name(
         &self,
         ifname: &str,
+        configure: impl FnOnce(CoalesceBuilder) -> CoalesceBuilder,
+    ) -> Result<()> {
+        self.set_coalesce_at(Dev::Name(ifname), configure).await
+    }
+
+    async fn set_coalesce_at(
+        &self,
+        ifname: Dev<'_>,
         configure: impl FnOnce(CoalesceBuilder) -> CoalesceBuilder,
     ) -> Result<()> {
         let builder = configure(CoalesceBuilder::new());
@@ -1260,7 +1341,7 @@ impl Connection<Ethtool> {
         Ok(())
     }
 
-    async fn apply_coalesce(&self, ifname: &str, config: &CoalesceBuilder) -> Result<()> {
+    async fn apply_coalesce(&self, ifname: Dev<'_>, config: &CoalesceBuilder) -> Result<()> {
         self.ethtool_set(EthtoolCmd::CoalesceSet, ifname, |builder| {
             if let Some(v) = config.rx_usecs {
                 builder.append_attr_u32(EthtoolCoalesceAttr::RxUsecs as u16, v);
@@ -1314,13 +1395,17 @@ impl Connection<Ethtool> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_pause"))]
     pub async fn get_pause(&self, iface: impl Into<InterfaceRef>) -> Result<Pause> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_pause_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_pause_at(Dev::from(&iface)).await
     }
 
     /// Get pause/flow control settings by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_pause_by_name"))]
     pub async fn get_pause_by_name(&self, ifname: &str) -> Result<Pause> {
+        self.get_pause_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_pause_at(&self, ifname: Dev<'_>) -> Result<Pause> {
         let response = self.ethtool_get(EthtoolCmd::PauseGet, ifname).await?;
 
         let mut pause = Pause::default();
@@ -1365,8 +1450,8 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         configure: impl FnOnce(PauseBuilder) -> PauseBuilder,
     ) -> Result<()> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.set_pause_by_name(&ifname, configure).await
+        let iface = iface.into();
+        self.set_pause_at(Dev::from(&iface), configure).await
     }
 
     /// Set pause/flow control settings by interface name.
@@ -1374,6 +1459,14 @@ impl Connection<Ethtool> {
     pub async fn set_pause_by_name(
         &self,
         ifname: &str,
+        configure: impl FnOnce(PauseBuilder) -> PauseBuilder,
+    ) -> Result<()> {
+        self.set_pause_at(Dev::Name(ifname), configure).await
+    }
+
+    async fn set_pause_at(
+        &self,
+        ifname: Dev<'_>,
         configure: impl FnOnce(PauseBuilder) -> PauseBuilder,
     ) -> Result<()> {
         let builder = configure(PauseBuilder::new());
@@ -1401,7 +1494,7 @@ impl Connection<Ethtool> {
         Ok(())
     }
 
-    async fn apply_pause(&self, ifname: &str, config: &PauseBuilder) -> Result<()> {
+    async fn apply_pause(&self, ifname: Dev<'_>, config: &PauseBuilder) -> Result<()> {
         self.ethtool_set(EthtoolCmd::PauseSet, ifname, |builder| {
             if let Some(v) = config.autoneg {
                 builder.append_attr_u8(EthtoolPauseAttr::Autoneg as u16, v as u8);
@@ -1436,13 +1529,17 @@ impl Connection<Ethtool> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_wol"))]
     pub async fn get_wol(&self, iface: impl Into<InterfaceRef>) -> Result<Wol> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_wol_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_wol_at(Dev::from(&iface)).await
     }
 
     /// Get Wake-on-LAN settings by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_wol_by_name"))]
     pub async fn get_wol_by_name(&self, ifname: &str) -> Result<Wol> {
+        self.get_wol_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_wol_at(&self, ifname: Dev<'_>) -> Result<Wol> {
         let response = self.ethtool_get(EthtoolCmd::WolGet, ifname).await?;
 
         let mut wol = Wol::default();
@@ -1475,8 +1572,8 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         configure: impl FnOnce(WolBuilder) -> WolBuilder,
     ) -> Result<()> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.set_wol_by_name(&ifname, configure).await
+        let iface = iface.into();
+        self.set_wol_at(Dev::from(&iface), configure).await
     }
 
     /// Set Wake-on-LAN settings by interface name.
@@ -1484,6 +1581,14 @@ impl Connection<Ethtool> {
     pub async fn set_wol_by_name(
         &self,
         ifname: &str,
+        configure: impl FnOnce(WolBuilder) -> WolBuilder,
+    ) -> Result<()> {
+        self.set_wol_at(Dev::Name(ifname), configure).await
+    }
+
+    async fn set_wol_at(
+        &self,
+        ifname: Dev<'_>,
         configure: impl FnOnce(WolBuilder) -> WolBuilder,
     ) -> Result<()> {
         let config = configure(WolBuilder::new());
@@ -1555,13 +1660,17 @@ impl Connection<Ethtool> {
     /// Accepts either an interface name or index via [`InterfaceRef`].
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_eee"))]
     pub async fn get_eee(&self, iface: impl Into<InterfaceRef>) -> Result<Eee> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_eee_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_eee_at(Dev::from(&iface)).await
     }
 
     /// Get Energy-Efficient Ethernet settings by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_eee_by_name"))]
     pub async fn get_eee_by_name(&self, ifname: &str) -> Result<Eee> {
+        self.get_eee_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_eee_at(&self, ifname: Dev<'_>) -> Result<Eee> {
         let response = self.ethtool_get(EthtoolCmd::EeeGet, ifname).await?;
 
         let mut eee = Eee::default();
@@ -1591,8 +1700,8 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         configure: impl FnOnce(EeeBuilder) -> EeeBuilder,
     ) -> Result<()> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.set_eee_by_name(&ifname, configure).await
+        let iface = iface.into();
+        self.set_eee_at(Dev::from(&iface), configure).await
     }
 
     /// Set Energy-Efficient Ethernet settings by interface name.
@@ -1600,6 +1709,14 @@ impl Connection<Ethtool> {
     pub async fn set_eee_by_name(
         &self,
         ifname: &str,
+        configure: impl FnOnce(EeeBuilder) -> EeeBuilder,
+    ) -> Result<()> {
+        self.set_eee_at(Dev::Name(ifname), configure).await
+    }
+
+    async fn set_eee_at(
+        &self,
+        ifname: Dev<'_>,
         configure: impl FnOnce(EeeBuilder) -> EeeBuilder,
     ) -> Result<()> {
         let config = configure(EeeBuilder::new());
@@ -1661,13 +1778,17 @@ impl Connection<Ethtool> {
     /// configuration.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_fec"))]
     pub async fn get_fec(&self, iface: impl Into<InterfaceRef>) -> Result<Fec> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_fec_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_fec_at(Dev::from(&iface)).await
     }
 
     /// Get Forward Error Correction settings by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_fec_by_name"))]
     pub async fn get_fec_by_name(&self, ifname: &str) -> Result<Fec> {
+        self.get_fec_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_fec_at(&self, ifname: Dev<'_>) -> Result<Fec> {
         let response = self.ethtool_get(EthtoolCmd::FecGet, ifname).await?;
 
         let mut fec = Fec::default();
@@ -1721,8 +1842,8 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         configure: impl FnOnce(FecBuilder) -> FecBuilder,
     ) -> Result<()> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.set_fec_by_name(&ifname, configure).await
+        let iface = iface.into();
+        self.set_fec_at(Dev::from(&iface), configure).await
     }
 
     /// Set Forward Error Correction settings by interface name.
@@ -1730,6 +1851,14 @@ impl Connection<Ethtool> {
     pub async fn set_fec_by_name(
         &self,
         ifname: &str,
+        configure: impl FnOnce(FecBuilder) -> FecBuilder,
+    ) -> Result<()> {
+        self.set_fec_at(Dev::Name(ifname), configure).await
+    }
+
+    async fn set_fec_at(
+        &self,
+        ifname: Dev<'_>,
         configure: impl FnOnce(FecBuilder) -> FecBuilder,
     ) -> Result<()> {
         let config = configure(FecBuilder::new());
@@ -1768,8 +1897,8 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         request: ModuleEepromRequest,
     ) -> Result<ModuleEeprom> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_module_eeprom_by_name(&ifname, request).await
+        let iface = iface.into();
+        self.get_module_eeprom_at(Dev::from(&iface), request).await
     }
 
     /// Read module EEPROM bytes by interface name.
@@ -1781,6 +1910,14 @@ impl Connection<Ethtool> {
     pub async fn get_module_eeprom_by_name(
         &self,
         ifname: &str,
+        request: ModuleEepromRequest,
+    ) -> Result<ModuleEeprom> {
+        self.get_module_eeprom_at(Dev::Name(ifname), request).await
+    }
+
+    async fn get_module_eeprom_at(
+        &self,
+        ifname: Dev<'_>,
         request: ModuleEepromRequest,
     ) -> Result<ModuleEeprom> {
         if request.length == 0 || request.length > 128 {
@@ -1834,13 +1971,17 @@ impl Connection<Ethtool> {
         iface: impl Into<InterfaceRef>,
         context: Option<u32>,
     ) -> Result<Rss> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_rss_by_name(&ifname, context).await
+        let iface = iface.into();
+        self.get_rss_at(Dev::from(&iface), context).await
     }
 
     /// Get Receive Side Scaling settings by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_rss_by_name"))]
     pub async fn get_rss_by_name(&self, ifname: &str, context: Option<u32>) -> Result<Rss> {
+        self.get_rss_at(Dev::Name(ifname), context).await
+    }
+
+    async fn get_rss_at(&self, ifname: Dev<'_>, context: Option<u32>) -> Result<Rss> {
         let response = self
             .ethtool_get_with(EthtoolCmd::RssGet, ifname, |builder| {
                 if let Some(ctx) = context {
@@ -1910,13 +2051,17 @@ impl Connection<Ethtool> {
     /// ```
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_eth_stats"))]
     pub async fn get_eth_stats(&self, iface: impl Into<InterfaceRef>) -> Result<EthtoolStats> {
-        let ifname = self.resolve_interface_name(&iface.into()).await?;
-        self.get_eth_stats_by_name(&ifname).await
+        let iface = iface.into();
+        self.get_eth_stats_at(Dev::from(&iface)).await
     }
 
     /// Get standardized device statistics by interface name.
     #[tracing::instrument(level = "debug", skip_all, fields(method = "get_eth_stats_by_name"))]
     pub async fn get_eth_stats_by_name(&self, ifname: &str) -> Result<EthtoolStats> {
+        self.get_eth_stats_at(Dev::Name(ifname)).await
+    }
+
+    async fn get_eth_stats_at(&self, ifname: Dev<'_>) -> Result<EthtoolStats> {
         let response = self.ethtool_stats_get(ifname).await?;
         let mut stats = EthtoolStats::default();
         if response.len() < GENL_HDRLEN {
@@ -1930,7 +2075,7 @@ impl Connection<Ethtool> {
     /// 1, and a `Groups` bitset selects the standardized groups. A `doit`:
     /// sent as a dump, ethtool answered for every device and the first,
     /// `lo`, was kept, whatever the name (#773).
-    async fn ethtool_stats_get(&self, ifname: &str) -> Result<Vec<u8>> {
+    async fn ethtool_stats_get(&self, ifname: Dev<'_>) -> Result<Vec<u8>> {
         self.ethtool_doit(EthtoolCmd::StatsGet, EthtoolStatsAttr::Header as u16, ifname, |builder| {
             // Groups bitset (compact, no-mask): the 4 standardized groups
             // (bits 0..=3 set => 0x0F).
@@ -2086,7 +2231,7 @@ impl Connection<Ethtool> {
     /// built on it (link state, info and modes, features, rings, channels,
     /// coalesce, …) read the namespace's first device, `lo`, whatever it
     /// was asked for.
-    async fn ethtool_get(&self, cmd: EthtoolCmd, ifname: &str) -> Result<Vec<u8>> {
+    async fn ethtool_get(&self, cmd: EthtoolCmd, ifname: Dev<'_>) -> Result<Vec<u8>> {
         self.ethtool_get_with(cmd, ifname, |_| {}).await
     }
 
@@ -2097,7 +2242,7 @@ impl Connection<Ethtool> {
     async fn ethtool_get_with(
         &self,
         cmd: EthtoolCmd,
-        ifname: &str,
+        ifname: Dev<'_>,
         build_attrs: impl FnOnce(&mut MessageBuilder),
     ) -> Result<Vec<u8>> {
         // ETHTOOL_A_*_HEADER = 1, for every message but STATS.
@@ -2111,7 +2256,7 @@ impl Connection<Ethtool> {
         &self,
         cmd: EthtoolCmd,
         header: u16,
-        ifname: &str,
+        ifname: Dev<'_>,
         build_attrs: impl FnOnce(&mut MessageBuilder),
     ) -> Result<Vec<u8>> {
         let family_id = self.state().family_id;
@@ -2122,7 +2267,7 @@ impl Connection<Ethtool> {
         builder.append(&genl_hdr);
 
         let header_token = builder.nest_start(header | NLA_F_NESTED);
-        builder.append_attr_str(EthtoolHeaderAttr::DevName as u16, ifname);
+        ifname.append_to(&mut builder);
         builder.nest_end(header_token);
 
         build_attrs(&mut builder);
@@ -2172,7 +2317,7 @@ impl Connection<Ethtool> {
     async fn ethtool_set(
         &self,
         cmd: EthtoolCmd,
-        ifname: &str,
+        ifname: Dev<'_>,
         build_attrs: impl FnOnce(&mut MessageBuilder),
     ) -> Result<()> {
         let mut builder = MessageBuilder::new(self.state().family_id, NLM_F_REQUEST | NLM_F_ACK);
@@ -2186,7 +2331,7 @@ impl Connection<Ethtool> {
         // ACK-only exchange saw that reply as an error, so `set_features`
         // failed on every device.
         let header_token = builder.nest_start(1 | NLA_F_NESTED); // ETHTOOL_A_*_HEADER = 1
-        builder.append_attr_str(EthtoolHeaderAttr::DevName as u16, ifname);
+        ifname.append_to(&mut builder);
         builder.append_attr_u32(EthtoolHeaderAttr::Flags as u16, ETHTOOL_FLAG_OMIT_REPLY);
         builder.nest_end(header_token);
 

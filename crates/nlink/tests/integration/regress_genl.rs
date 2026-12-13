@@ -513,3 +513,52 @@ async fn ethtool_changes_arrive_as_the_events_of_their_kind() -> nlink::Result<(
     assert!(by_ethtool.contains("RX:\t\t2") && by_ethtool.contains("TX:\t\t2"), "{by_ethtool}");
     Ok(())
 }
+
+/// #1012: an ethtool request for an interface named by index sends the
+/// index (`ETHTOOL_A_HEADER_DEV_INDEX`). It was turned into a name with an
+/// `RTM_GETLINK` first: a request more, and a rename in between read
+/// another device or none.
+#[tokio::test]
+async fn an_ethtool_request_by_index_sends_the_index() -> nlink::Result<()> {
+    use nlink::netlink::AttrIter;
+    use nlink::netlink::link::DummyLink;
+    use nlink::replay::{Frame, Recorder};
+
+    require_root!();
+    nlink::require_modules!("dummy");
+    let ns = TestNamespace::new("rg-ethidx")?;
+    let route = ns.connection()?;
+    route.add_link(DummyLink::new("ei0")).await?;
+    let index = route.get_link_by_name("ei0").await?.expect("ei0 exists").ifindex();
+
+    let recorder = Recorder::new();
+    let ethtool: Connection<Ethtool> = recorder.connection_async_in(ns.netns()).await?;
+    let features = ethtool.get_features(index).await?;
+    assert_eq!(features.ifname.as_deref(), Some("ei0"));
+    // The request's header (attribute 1, after the netlink and generic
+    // netlink headers) holds the index and nothing else.
+    let fixture = recorder.fixture();
+    let sent = fixture
+        .frames()
+        .iter()
+        .filter_map(|f| match f {
+            Frame::Sent(bytes) => Some(bytes),
+            _ => None,
+        })
+        .next_back()
+        .expect("a request was sent");
+    let (_, header) = AttrIter::new(&sent[20..])
+        .find(|(kind, _)| kind & 0x3FFF == 1)
+        .expect("the request has a header");
+    let named: Vec<(u16, Vec<u8>)> = AttrIter::new(header).map(|(k, v)| (k, v.to_vec())).collect();
+    assert_eq!(named, vec![(1, index.to_ne_bytes().to_vec())], "DEV_INDEX alone, no DEV_NAME");
+
+    // Renamed between two calls, the device is still the one asked for.
+    route.set_link_name_by_index(index, "ei1").await?;
+    assert_eq!(ethtool.get_features(index).await?.ifname.as_deref(), Some("ei1"));
+    // An index with no device: the kernel's ENODEV, which still reads as
+    // not found.
+    let missing = ethtool.get_features(index + 1000).await.expect_err("no such device");
+    assert!(missing.is_no_device() && missing.is_not_found(), "{missing}");
+    Ok(())
+}
