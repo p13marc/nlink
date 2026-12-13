@@ -965,7 +965,7 @@ impl EventSource for Netfilter {
     fn parse_events(data: &[u8]) -> Vec<ConntrackEvent> {
         let mut events = Vec::new();
         for (header, payload) in MessageIter::new(data).flatten() {
-            if let Some(evt) = parse_conntrack_event(header.nlmsg_type, payload) {
+            if let Some(evt) = parse_conntrack_event(header.nlmsg_type, header.nlmsg_flags, payload) {
                 events.push(evt);
             }
         }

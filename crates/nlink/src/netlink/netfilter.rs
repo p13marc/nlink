@@ -63,13 +63,17 @@ const CTA_TUPLE_ORIG: u16 = 1;
 const CTA_TUPLE_REPLY: u16 = 2;
 const CTA_STATUS: u16 = 3;
 const CTA_PROTOINFO: u16 = 4;
+const CTA_HELP: u16 = 5;
 const CTA_TIMEOUT: u16 = 7;
 const CTA_MARK: u16 = 8;
 const CTA_COUNTERS_ORIG: u16 = 9;
 const CTA_COUNTERS_REPLY: u16 = 10;
+const CTA_USE: u16 = 11;
 const CTA_ID: u16 = 12;
 const CTA_ZONE: u16 = 18;
+const CTA_TIMESTAMP: u16 = 20;
 const CTA_MARK_MASK: u16 = 21;
+const CTA_LABELS: u16 = 22;
 const CTA_FILTER: u16 = 25;
 const CTA_STATUS_MASK: u16 = 26;
 
@@ -88,6 +92,12 @@ const FILTER_PROTO_SRC_PORT: u32 = 1 << 4;
 const FILTER_PROTO_DST_PORT: u32 = 1 << 5;
 
 // Tuple attributes
+const CTA_HELP_NAME: u16 = 1;
+
+// CTA_TIMESTAMP nested attributes
+const CTA_TIMESTAMP_START: u16 = 1;
+const CTA_TIMESTAMP_STOP: u16 = 2;
+
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_TUPLE_PROTO: u16 = 2;
 
@@ -475,6 +485,97 @@ pub struct ConntrackEntry {
     pub counters_orig: Option<ConntrackCounters>,
     /// Reply direction counters.
     pub counters_reply: Option<ConntrackCounters>,
+    /// When the flow started and, on a destroy event, when it ended
+    /// (`CTA_TIMESTAMP`). The kernel keeps these only with the
+    /// `net.netfilter.nf_conntrack_timestamp` sysctl on.
+    pub timestamp: Option<ConntrackTimestamp>,
+    /// The entry's labels (`CTA_LABELS`). The kernel reports them only
+    /// when a bit is set.
+    pub labels: Option<ConntrackLabels>,
+    /// The name of the helper attached to the flow (`CTA_HELP`): `ftp`,
+    /// `sip`, ….
+    pub helper: Option<String>,
+    /// The kernel's reference count on the entry (`CTA_USE`).
+    pub use_count: Option<u32>,
+}
+
+/// When a flow started and ended, from `CTA_TIMESTAMP` (#1008).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConntrackTimestamp {
+    /// When the entry was confirmed.
+    pub start: std::time::SystemTime,
+    /// When it was destroyed: only a destroy event carries it.
+    pub stop: Option<std::time::SystemTime>,
+}
+
+/// A conntrack entry's labels: 128 bits, numbered as `ct label` numbers
+/// them in nftables and `connlabel` in iptables (#1008).
+///
+/// ```
+/// use nlink::netlink::netfilter::ConntrackLabels;
+///
+/// let labels = ConntrackLabels::new().with(3).with(70);
+/// assert!(labels.is_set(70) && !labels.is_set(4));
+/// assert_eq!(labels.bits(), vec![3, 70]);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ConntrackLabels {
+    // The kernel's words: bit `n` is bit `n % 32` of word `n / 32`, each
+    // word in host byte order.
+    words: [u32; Self::WORDS],
+}
+
+impl ConntrackLabels {
+    /// How many labels an entry has.
+    pub const BITS: u32 = 128;
+    const WORDS: usize = 4;
+
+    /// No label set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// With label `bit` set. A bit past [`BITS`](Self::BITS) is ignored.
+    pub fn with(mut self, bit: u32) -> Self {
+        if bit < Self::BITS {
+            self.words[(bit / 32) as usize] |= 1 << (bit % 32);
+        }
+        self
+    }
+
+    /// Whether label `bit` is set.
+    pub fn is_set(&self, bit: u32) -> bool {
+        bit < Self::BITS && self.words[(bit / 32) as usize] & (1 << (bit % 32)) != 0
+    }
+
+    /// The labels that are set, ascending.
+    pub fn bits(&self) -> Vec<u32> {
+        (0..Self::BITS).filter(|bit| self.is_set(*bit)).collect()
+    }
+
+    /// Whether no label is set.
+    pub fn is_empty(&self) -> bool {
+        self.words == [0; Self::WORDS]
+    }
+
+    /// From the attribute's payload: whole 32-bit words, of which the
+    /// kernel may send fewer or, one day, more than four.
+    fn from_wire(data: &[u8]) -> Self {
+        let mut labels = Self::default();
+        for (word, bytes) in labels.words.iter_mut().zip(data.as_chunks::<4>().0) {
+            *word = u32::from_ne_bytes(*bytes);
+        }
+        labels
+    }
+
+    fn to_wire(self) -> [u8; Self::WORDS * 4] {
+        let mut out = [0; Self::WORDS * 4];
+        for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.words) {
+            *bytes = word.to_ne_bytes();
+        }
+        out
+    }
 }
 
 impl Default for ConntrackEntry {
@@ -492,6 +593,10 @@ impl Default for ConntrackEntry {
             zone: None,
             counters_orig: None,
             counters_reply: None,
+            timestamp: None,
+            labels: None,
+            helper: None,
+            use_count: None,
         }
     }
 }
@@ -509,12 +614,8 @@ impl Default for ConntrackEntry {
 pub enum ConntrackGroup {
     /// `NFNLGRP_CONNTRACK_NEW` (1) — new conntrack entries.
     New,
-    /// `NFNLGRP_CONNTRACK_UPDATE` (2) — updates to existing entries.
-    /// Note: kernel uses the same `IPCTNL_MSG_CT_NEW` wire type for
-    /// both NEW and UPDATE, so a stream that subscribes to both
-    /// can't tell them apart from message-type alone — they all
-    /// surface as [`ConntrackEvent::New`]. To monitor *only* updates,
-    /// subscribe to `Update` alone.
+    /// `NFNLGRP_CONNTRACK_UPDATE` (2) — updates to existing entries,
+    /// delivered as [`ConntrackEvent::Update`].
     Update,
     /// `NFNLGRP_CONNTRACK_DESTROY` (3) — entry destroyed.
     Destroy,
@@ -542,33 +643,40 @@ impl ConntrackGroup {
 
 /// An event delivered on a conntrack multicast stream.
 ///
-/// `New` covers both fresh entries and update notifications — the
-/// kernel uses the same `IPCTNL_MSG_CT_NEW` wire shape for both, so a
-/// stream that subscribed to both groups can't distinguish them from
-/// the message alone. To monitor only updates, subscribe to
-/// [`ConntrackGroup::Update`] in isolation. `Destroy` is unambiguous:
-/// it always corresponds to `IPCTNL_MSG_CT_DELETE`.
+/// The kernel sends `IPCTNL_MSG_CT_NEW` for a new entry and for a change
+/// to one. The header flags tell them apart: ctnetlink sets
+/// `NLM_F_CREATE | NLM_F_EXCL` on the event for a new entry and neither
+/// on an update. Until 0.34 both arrived as `New` (#1008). `Destroy` is
+/// `IPCTNL_MSG_CT_DELETE`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ConntrackEvent {
-    /// A new entry was added, or an existing one was updated. See
-    /// the type-level docs for the New-vs-Update caveat.
+    /// A new entry: the first packet of a flow, or an entry added through
+    /// ctnetlink.
     New(ConntrackEntry),
+    /// An existing entry changed: its state, status, mark, labels or
+    /// helper. Delivered to [`ConntrackGroup::Update`].
+    Update(ConntrackEntry),
     /// An entry was destroyed (timed out, deleted, connection closed).
     Destroy(ConntrackEntry),
 }
 
-/// Build a `ConntrackEvent` from the netlink message type byte +
-/// the body (post-nlmsghdr). Returns `None` for messages we don't
-/// recognise (e.g. expectation messages, error frames).
-pub(crate) fn parse_conntrack_event(msg_type: u16, body: &[u8]) -> Option<ConntrackEvent> {
+/// Build a `ConntrackEvent` from the netlink message type, the header
+/// flags and the body (post-nlmsghdr). Returns `None` for messages we
+/// don't recognise (e.g. expectation messages, error frames).
+pub(crate) fn parse_conntrack_event(msg_type: u16, flags: u16, body: &[u8]) -> Option<ConntrackEvent> {
     // Subsystem must be ctnetlink.
     if (msg_type >> 8) != NFNL_SUBSYS_CTNETLINK as u16 {
         return None;
     }
     let entry = parse_conntrack_body(body)?;
     match msg_type & 0xFF {
-        t if t == IPCTNL_MSG_CT_NEW as u16 => Some(ConntrackEvent::New(entry)),
+        // `ctnetlink_conntrack_event`: IPCT_NEW and IPCT_RELATED go out
+        // with both flags, every other change with neither.
+        t if t == IPCTNL_MSG_CT_NEW as u16 && flags & (NLM_F_CREATE | NLM_F_EXCL) != 0 => {
+            Some(ConntrackEvent::New(entry))
+        }
+        t if t == IPCTNL_MSG_CT_NEW as u16 => Some(ConntrackEvent::Update(entry)),
         t if t == IPCTNL_MSG_CT_DELETE as u16 => Some(ConntrackEvent::Destroy(entry)),
         _ => None,
     }
@@ -598,6 +706,8 @@ pub struct ConntrackBuilder {
     tcp_state: Option<TcpConntrackState>,
     id: Option<u32>,
     zone: Option<u16>,
+    labels: Option<ConntrackLabels>,
+    helper: Option<String>,
 }
 
 impl ConntrackBuilder {
@@ -614,6 +724,8 @@ impl ConntrackBuilder {
             tcp_state: None,
             id: None,
             zone: None,
+            labels: None,
+            helper: None,
         }
     }
 
@@ -721,6 +833,25 @@ impl ConntrackBuilder {
         self
     }
 
+    /// The entry's labels (`CTA_LABELS`), on a create or an update, where
+    /// they replace the entry's. The kernel keeps labels only in a
+    /// namespace where a rule sets or matches them (nftables
+    /// `ct label set`, iptables `connlabel`). Elsewhere a create succeeds
+    /// and the entry has none, and an update fails.
+    pub fn labels(mut self, labels: ConntrackLabels) -> Self {
+        self.labels = Some(labels);
+        self
+    }
+
+    /// Attach the helper `name` (`CTA_HELP`): `ftp`, `sip`, `tftp`, …,
+    /// on a create or an update of an entry that has none. The kernel
+    /// looks the helper up for the entry's family and protocol, and
+    /// answers `EOPNOTSUPP` when no such helper is loaded.
+    pub fn helper(mut self, name: impl Into<String>) -> Self {
+        self.helper = Some(name.into());
+        self
+    }
+
     /// Emit this entry's attributes into a request `MessageBuilder`
     /// after the nfgenmsg header has been appended.
     ///
@@ -789,6 +920,14 @@ impl ConntrackBuilder {
         }
         if let Some(id) = self.id {
             b.append_attr_u32_be(CTA_ID, id);
+        }
+        if let Some(helper) = &self.helper {
+            let nest = b.nest_start(CTA_HELP);
+            b.append_attr_str(CTA_HELP_NAME, helper);
+            b.nest_end(nest);
+        }
+        if let Some(labels) = self.labels {
+            b.append_attr(CTA_LABELS, &labels.to_wire());
         }
     }
 }
@@ -1692,6 +1831,37 @@ impl Connection<Netfilter> {
 /// nlmsghdr. Used by both the dump path (where we strip the header
 /// ourselves) and the multicast event path (where `MessageIter` has
 /// already stripped it).
+/// `CTA_TIMESTAMP`: nanoseconds since the epoch, big-endian. A start of
+/// 0 is an entry the kernel has not stamped yet.
+fn parse_timestamp(mut data: &[u8]) -> Option<ConntrackTimestamp> {
+    let at = |ns: u64| std::time::UNIX_EPOCH + Duration::from_nanos(ns);
+    let (mut start, mut stop) = (None, None);
+    while data.len() >= 4 {
+        let (attr_type, attr_data) = parse_nla(&mut data)?;
+        let Some(ns) = attr_data.get(..8).map(|b| u64::from_be_bytes(b.try_into().unwrap_or_default())) else {
+            continue;
+        };
+        match attr_type & 0x7FFF {
+            CTA_TIMESTAMP_START if ns != 0 => start = Some(at(ns)),
+            CTA_TIMESTAMP_STOP if ns != 0 => stop = Some(at(ns)),
+            _ => {}
+        }
+    }
+    Some(ConntrackTimestamp { start: start?, stop })
+}
+
+/// `CTA_HELP`: the helper's name.
+fn parse_helper(mut data: &[u8]) -> Option<String> {
+    while data.len() >= 4 {
+        let (attr_type, attr_data) = parse_nla(&mut data)?;
+        if attr_type & 0x7FFF == CTA_HELP_NAME {
+            let name = attr_data.split(|b| *b == 0).next().unwrap_or_default();
+            return Some(String::from_utf8_lossy(name).into_owned());
+        }
+    }
+    None
+}
+
 pub(crate) fn parse_conntrack_body(body: &[u8]) -> Option<ConntrackEntry> {
     if body.len() < 4 {
         return None;
@@ -1763,6 +1933,23 @@ pub(crate) fn parse_conntrack_body(body: &[u8]) -> Option<ConntrackEntry> {
             }
             CTA_COUNTERS_REPLY => {
                 entry.counters_reply = parse_counters(attr_data);
+            }
+            CTA_TIMESTAMP => {
+                entry.timestamp = parse_timestamp(attr_data);
+            }
+            CTA_LABELS => {
+                entry.labels = Some(ConntrackLabels::from_wire(attr_data));
+            }
+            CTA_HELP => {
+                entry.helper = parse_helper(attr_data);
+            }
+            CTA_USE if attr_data.len() >= 4 => {
+                entry.use_count = Some(u32::from_be_bytes([
+                    attr_data[0],
+                    attr_data[1],
+                    attr_data[2],
+                    attr_data[3],
+                ]));
             }
             _ => {}
         }
@@ -2077,6 +2264,94 @@ mod tests {
             }
         }
         entry
+    }
+
+    /// One attribute, as the kernel lays it out.
+    fn nla(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = ((payload.len() + 4) as u16).to_ne_bytes().to_vec();
+        out.extend_from_slice(&kind.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+
+    /// #1008: `IPCTNL_MSG_CT_NEW` with `NLM_F_CREATE | NLM_F_EXCL` is a
+    /// new entry, and with neither an update. Both were `New`.
+    #[test]
+    fn a_ct_new_message_without_the_create_flags_is_an_update() {
+        let body = [vec![libc::AF_INET as u8, 0, 0, 0], nla(CTA_MARK, &7u32.to_be_bytes())].concat();
+        let new = ctnl_msg_type(IPCTNL_MSG_CT_NEW);
+        let event = |flags| parse_conntrack_event(new, flags, &body);
+        assert!(matches!(event(NLM_F_CREATE | NLM_F_EXCL), Some(ConntrackEvent::New(e)) if e.mark == Some(7)));
+        assert!(matches!(event(0), Some(ConntrackEvent::Update(e)) if e.mark == Some(7)));
+        let delete = ctnl_msg_type(IPCTNL_MSG_CT_DELETE);
+        assert!(matches!(parse_conntrack_event(delete, 0, &body), Some(ConntrackEvent::Destroy(_))));
+    }
+
+    /// #1008: the timestamps, labels, helper and use count of an entry,
+    /// laid out as `ctnetlink_dump_*` write them.
+    #[test]
+    fn an_entrys_timestamps_labels_helper_and_use_count_are_read() {
+        let start: u64 = 1_700_000_000_123_456_789;
+        let stop: u64 = start + 5_000_000_000;
+        let mut labels = [0u8; 16];
+        labels[..4].copy_from_slice(&(1u32 << 3).to_ne_bytes());
+        labels[8..12].copy_from_slice(&(1u32 << 6).to_ne_bytes());
+        let body = [
+            vec![libc::AF_INET as u8, 0, 0, 0],
+            nla(
+                CTA_TIMESTAMP | 0x8000,
+                &[nla(CTA_TIMESTAMP_START, &start.to_be_bytes()), nla(CTA_TIMESTAMP_STOP, &stop.to_be_bytes())].concat(),
+            ),
+            nla(CTA_LABELS, &labels),
+            nla(CTA_HELP | 0x8000, &nla(CTA_HELP_NAME, b"ftp\0")),
+            nla(CTA_USE, &2u32.to_be_bytes()),
+        ]
+        .concat();
+        let entry = parse_conntrack_body(&body).expect("an entry");
+        let at = |ns| std::time::UNIX_EPOCH + Duration::from_nanos(ns);
+        assert_eq!(entry.timestamp, Some(ConntrackTimestamp { start: at(start), stop: Some(at(stop)) }));
+        assert_eq!(entry.labels.map(|l| l.bits()), Some(vec![3, 70]));
+        assert_eq!(entry.helper.as_deref(), Some("ftp"));
+        assert_eq!(entry.use_count, Some(2));
+
+        // A start of 0 is an entry the kernel has not stamped; a short or
+        // longer label attribute is read for what it has.
+        let body = [
+            vec![libc::AF_INET as u8, 0, 0, 0],
+            nla(CTA_TIMESTAMP | 0x8000, &nla(CTA_TIMESTAMP_START, &0u64.to_be_bytes())),
+            nla(CTA_LABELS, &[labels.as_slice(), &[0xff; 8]].concat()),
+        ]
+        .concat();
+        let entry = parse_conntrack_body(&body).expect("an entry");
+        assert_eq!(entry.timestamp, None);
+        assert_eq!(entry.labels.map(|l| l.bits()), Some(vec![3, 70]));
+        let body = [vec![libc::AF_INET as u8, 0, 0, 0], nla(CTA_LABELS, &labels[..4])].concat();
+        assert_eq!(parse_conntrack_body(&body).and_then(|e| e.labels).map(|l| l.bits()), Some(vec![3]));
+    }
+
+    /// #1008: a create writes the labels as 16 bytes of host-order words
+    /// and the helper as a nest with its name; a delete writes neither.
+    #[test]
+    fn labels_and_a_helper_are_written_on_create_and_not_on_delete() {
+        let entry = ConntrackBuilder::new_v4(IpProtocol::Tcp)
+            .orig(ConntrackTuple::v4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)).ports(40000, 21))
+            .labels(ConntrackLabels::new().with(3).with(70).with(500))
+            .helper("ftp");
+        let attrs = |for_delete| {
+            let mut b = MessageBuilder::new(ctnl_msg_type(IPCTNL_MSG_CT_NEW), NLMF_REQUEST);
+            append_nfgenmsg(&mut b, libc::AF_INET as u8);
+            entry.append_attrs(&mut b, for_delete, false);
+            b.finish()[20..].to_vec()
+        };
+        let mut labels = [0u8; 16];
+        labels[..4].copy_from_slice(&(1u32 << 3).to_ne_bytes());
+        labels[8..12].copy_from_slice(&(1u32 << 6).to_ne_bytes());
+        let tail = [nla(CTA_HELP | 0x8000, &nla(CTA_HELP_NAME, b"ftp\0")), nla(CTA_LABELS, &labels)].concat();
+        let created = attrs(false);
+        assert_eq!(created[created.len() - tail.len()..], tail[..]);
+        let deleted = attrs(true);
+        assert!(deleted.len() < created.len() - tail.len() + 1, "a delete names the entry only");
     }
 
     #[test]
@@ -2534,7 +2809,9 @@ mod tests {
     /// CTA_TUPLE_ORIG with one v4 TCP tuple. Used by the
     /// parse_events tests below.
     fn build_event_frame(msg_type: u16) -> Vec<u8> {
-        let mut b = MessageBuilder::new(msg_type, 0);
+        // As the kernel sends it: a new entry's event has both flags.
+        let new = msg_type == ctnl_msg_type(IPCTNL_MSG_CT_NEW);
+        let mut b = MessageBuilder::new(msg_type, if new { NLM_F_CREATE | NLM_F_EXCL } else { 0 });
         append_nfgenmsg(&mut b, libc::AF_INET as u8);
         append_tuple(
             &mut b,
@@ -2560,7 +2837,7 @@ mod tests {
             (IpProtocol::Icmpv6, &v6, libc::AF_INET6, [7u16, 8, 9]),
             (IpProtocol::Icmp, &v4, libc::AF_INET, [4, 5, 6]),
         ] {
-            let mut b = MessageBuilder::new(ctnl_msg_type(IPCTNL_MSG_CT_NEW), 0);
+            let mut b = MessageBuilder::new(ctnl_msg_type(IPCTNL_MSG_CT_NEW), NLM_F_CREATE | NLM_F_EXCL);
             append_nfgenmsg(&mut b, family as u8);
             append_tuple(&mut b, CTA_TUPLE_ORIG, proto, tuple);
             let frame = b.finish();
@@ -2666,7 +2943,7 @@ mod tests {
                 assert_eq!(entry.orig.dst_port, Some(80));
                 assert_eq!(entry.id, Some(0xdead_beef));
             }
-            ConntrackEvent::Destroy(_) => panic!("expected New, got Destroy"),
+            other => panic!("expected New, got {other:?}"),
         }
     }
 
@@ -2681,7 +2958,7 @@ mod tests {
             ConntrackEvent::Destroy(entry) => {
                 assert_eq!(entry.id, Some(0xdead_beef));
             }
-            ConntrackEvent::New(_) => panic!("expected Destroy, got New"),
+            other => panic!("expected Destroy, got {other:?}"),
         }
     }
 

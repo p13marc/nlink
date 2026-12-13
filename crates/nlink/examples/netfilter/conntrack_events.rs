@@ -61,13 +61,15 @@ fn print_overview() {
     use tokio_stream::StreamExt;
 
     let mut nf = Connection::<Netfilter>::new()?;
-    nf.subscribe(&[ConntrackGroup::New, ConntrackGroup::Destroy])?;
+    nf.subscribe_all()?;
 
     let mut events = nf.events().await;
     while let Some(evt) = events.next().await {{
         match evt? {{
             ConntrackEvent::New(entry)     => println!("NEW     {{:?}}", entry.orig),
+            ConntrackEvent::Update(entry)  => println!("UPDATE  {{:?}}", entry.orig),
             ConntrackEvent::Destroy(entry) => println!("DESTROY {{:?}}", entry.orig),
+            _ => {{}}
         }}
     }}
 "#
@@ -78,11 +80,11 @@ fn print_overview() {
     println!("  --apply   — Inject + delete a synthetic entry in a temp namespace,");
     println!("              collect resulting events, assert NEW + DESTROY arrived");
     println!();
-    println!("--- New-vs-Update caveat ---\n");
-    println!("  The kernel uses IPCTNL_MSG_CT_NEW for both new entries AND update");
-    println!("  notifications. Subscribing to both groups can't distinguish them");
-    println!("  from message inspection alone — they all surface as ConntrackEvent::New.");
-    println!("  Subscribe to ConntrackGroup::Update alone if you need update isolation.");
+    println!("--- New and Update ---\n");
+    println!("  The kernel uses IPCTNL_MSG_CT_NEW for a new entry and for a change to");
+    println!("  one. The header flags tell them apart (NLM_F_CREATE | NLM_F_EXCL on a");
+    println!("  new entry), so a flow's first packet is ConntrackEvent::New and its");
+    println!("  reply, or a mark or label change, ConntrackEvent::Update.");
 }
 
 async fn run_watch() -> nlink::Result<()> {
@@ -232,6 +234,7 @@ async fn run_demo(ns_name: &str) -> nlink::Result<()> {
 fn print_event(evt: &ConntrackEvent) {
     let (label, entry) = match evt {
         ConntrackEvent::New(entry) => ("NEW    ", entry),
+        ConntrackEvent::Update(entry) => ("UPDATE ", entry),
         ConntrackEvent::Destroy(entry) => ("DESTROY", entry),
         // ConntrackEvent is #[non_exhaustive] — newer variants land
         // through Plan 137 PR C (expectations).
