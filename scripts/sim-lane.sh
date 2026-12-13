@@ -114,7 +114,9 @@ rm -f "$lane/status"
     echo
     printf 'echo $? > %q\n' "$lane/status"
     echo 'echo o > /proc/sysrq-trigger'
-    echo 'sleep 60'
+    # Init must outlive the power-off: the 9p root goes first, a `sleep`
+    # then fails to start, and an init that exits panics the kernel.
+    echo 'while :; do sleep 1 2>/dev/null || :; done'
 } > "$lane/init"
 chmod +x "$lane/init"
 

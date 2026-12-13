@@ -252,7 +252,12 @@ release_commit() {
         # Nothing may change: show what the fragments would add, and the
         # promotion of the section as it stands.
         echo "  [dry-run] changelog.d/ would add to [Unreleased]:"
-        python3 scripts/changelog.py assemble | sed 's/^/    /' | head -40
+        # Read it whole first: piped into `head`, the assembler's output is
+        # cut once it passes 40 lines, Python dies of the broken pipe, and
+        # with pipefail the dry run ended there (0.34.0's 144 fragments).
+        local assembled
+        assembled=$(python3 scripts/changelog.py assemble)
+        head -40 <<<"$assembled" | sed 's/^/    /'
         promote_changelog "$promoted"
         diff -u CHANGELOG.md "$promoted" | head -20 || true
         rm -f "$promoted"
