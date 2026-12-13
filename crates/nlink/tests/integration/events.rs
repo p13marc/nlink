@@ -1020,6 +1020,20 @@ async fn an_unsubscribed_group_sends_no_more_events() -> Result<()> {
     Ok(())
 }
 
+/// #997: a protocol that is born subscribed joins its group the way
+/// `subscribe` does (no socket binds with a group mask), so
+/// `subscribed_groups` lists it and `unsubscribe_all` leaves it.
+#[tokio::test]
+async fn a_connection_born_subscribed_lists_and_leaves_its_group() -> nlink::Result<()> {
+    require_root!();
+    let ns = TestNamespace::new("ev-born")?;
+    let uevents = nlink::netlink::Connection::<nlink::netlink::KobjectUevent>::in_namespace(ns.name())?;
+    assert_eq!(uevents.subscribed_groups(), vec![1], "the uevent group");
+    uevents.unsubscribe_all()?;
+    assert!(uevents.subscribed_groups().is_empty());
+    Ok(())
+}
+
 /// #941: the resync drains what was queued before the overflow, all of it,
 /// before it takes its snapshot. With the default receive buffer that is
 /// hundreds of datagrams, more than tokio lets one poll read: the drain

@@ -324,7 +324,9 @@ impl Fixture {
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'));
         if !matches!(lines.next(), Some(HEADER | HEADER_MASKED)) {
-            return Err(Error::invalid_message(format!("replay: a fixture starts with `{HEADER}`")));
+            return Err(Error::invalid_message(format!(
+                "replay: a fixture starts with `{HEADER}` or `{HEADER_MASKED}`"
+            )));
         }
         let mut fixture = Self::default();
         for line in lines {

@@ -134,6 +134,11 @@ impl AsyncTunTap {
 
     /// Back to the blocking device: the descriptor leaves the runtime and
     /// is made blocking again.
+    ///
+    /// # Errors
+    ///
+    /// If the descriptor cannot be made blocking, the device is closed with
+    /// the error, and a device that is not persistent is gone with it.
     pub fn into_blocking(self) -> Result<TunTap> {
         let file = self.io.into_inner();
         set_nonblocking(file.as_fd(), false)?;
