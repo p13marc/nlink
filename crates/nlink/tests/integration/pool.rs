@@ -329,10 +329,17 @@ async fn a_pooled_connection_with_a_dump_in_flight_is_replaced() -> nlink::Resul
     nlink::require_modules!("dummy");
 
     let ns = TestNamespace::new("pool-dirty-dump")?;
-    // More links than one datagram of a dump holds.
+    // More links than one batched receive drains (`syscall_batch`): a link
+    // is about 1.4 KiB, a dump datagram 28 KiB, and a batch 32 datagrams,
+    // so 300 links (16 datagrams) were read whole by the first poll, which
+    // left nothing in flight to replace.
+    const LINKS: usize = 1000;
     ns.exec(
         "sh",
-        &["-c", "i=0; while [ $i -lt 300 ]; do echo \"link add dm$i type dummy\"; i=$((i+1)); done | ip -batch -"],
+        &[
+            "-c",
+            &format!("i=0; while [ $i -lt {LINKS} ]; do echo \"link add dm$i type dummy\"; i=$((i+1)); done | ip -batch -"),
+        ],
     )?;
     let pool = Arc::new(
         ConnectionPoolBuilder::<Route>::new()
@@ -371,7 +378,7 @@ async fn a_pooled_connection_with_a_dump_in_flight_is_replaced() -> nlink::Resul
         .expect("the waiter is woken when the dirtied connection is closed")
         .expect("no panic")?;
     assert!(!old, "a new connection, not the one with the dump");
-    assert!(links >= 300, "and its dump is whole ({links})");
+    assert!(links >= LINKS, "and its dump is whole ({links})");
 
     // The pool still has two slots.
     drop(b);
@@ -379,7 +386,7 @@ async fn a_pooled_connection_with_a_dump_in_flight_is_replaced() -> nlink::Resul
     let two = tokio::time::timeout(Duration::from_secs(2), pool.acquire())
         .await
         .expect("the second slot is there")?;
-    assert!(one.get_links().await?.len() >= 300 && two.get_links().await?.len() >= 300);
+    assert!(one.get_links().await?.len() >= LINKS && two.get_links().await?.len() >= LINKS);
     // One of them is `b`, returned clean; the other the replacement.
     assert!(marked(&one) != marked(&two), "b went back to the pool as it was");
     Ok(())
