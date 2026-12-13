@@ -1911,9 +1911,7 @@ impl FqConfig {
                     .copied()
                     .ok_or_else(|| Error::invalid_message(format!("fq: `{key}` requires a value")))
             };
-            let parse_u32 = |s: &str, what: &str| {
-tc_unsigned("fq", what, s)
-            };
+            let parse_u32 = |s: &str, what: &str| tc_unsigned("fq", what, s);
             let parse_rate = |s: &str, what: &str| {
                 crate::util::Rate::parse(s).map_err(|_| {
                     Error::invalid_message(format!("fq: invalid {what} `{s}` (expected tc-style rate)"))

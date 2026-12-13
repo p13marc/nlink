@@ -298,6 +298,13 @@ impl RateLimiter {
     /// # Ok::<(), nlink::Error>(())
     /// ```
     pub fn declare(&self, mut config: NetworkConfig) -> NetworkConfig {
+        if let Some(ifindex) = self.ifindex {
+            // No connection to ask for the name, and no error to return.
+            tracing::warn!(
+                ifindex,
+                "RateLimiter: a limiter made by index declares for a device that cannot exist; use `new` for a declaration"
+            );
+        }
         if let Some(egress) = &self.egress {
             config = declare_limit(config, &self.dev, egress);
         }

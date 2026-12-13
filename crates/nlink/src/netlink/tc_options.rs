@@ -1198,7 +1198,7 @@ impl CodelOptions {
 
 /// fq qdisc options (#1000), as `fq_dump` reports them. The band
 /// priomap and weights, which `FqConfig` does not carry, are not read.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FqOptions {
     /// Queue limit in packets.
     pub limit: u32,
@@ -1292,14 +1292,34 @@ fn parse_codel_options(data: &[u8]) -> CodelOptions {
     opts
 }
 
+impl Default for FqOptions {
+    /// Zeroes, but for the rate: `u32::MAX` is the kernel's "no limit",
+    /// and 0 would read as a limit of nothing.
+    fn default() -> Self {
+        Self {
+            limit: 0,
+            flow_limit: 0,
+            quantum: 0,
+            initial_quantum: 0,
+            flow_max_rate: u32::MAX,
+            low_rate_threshold: 0,
+            refill_delay_us: 0,
+            orphan_mask: 0,
+            ce_threshold_us: None,
+            pacing: false,
+            buckets_log: 0,
+            timer_slack_ns: 0,
+            horizon_us: 0,
+            horizon_drop: false,
+        }
+    }
+}
+
 fn parse_fq_options(data: &[u8]) -> FqOptions {
     use super::types::tc::qdisc::fq::*;
     // What `fq_init` has where a kernel older than the attribute reports
     // nothing: no rate limit, no CE threshold.
-    let mut opts = FqOptions {
-        flow_max_rate: u32::MAX,
-        ..FqOptions::default()
-    };
+    let mut opts = FqOptions::default();
     for (attr_type, payload) in crate::netlink::attr::AttrIter::new(data) {
         let attr_type = attr_type & 0x3FFF;
         if attr_type == TCA_FQ_HORIZON_DROP {
@@ -2425,6 +2445,14 @@ fn parse_sfq_options(data: &[u8]) -> SfqOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `FqOptions` nobody filled in has no rate limit: 0 read as a
+    /// limit of nothing.
+    #[test]
+    fn default_fq_options_have_no_maxrate() {
+        assert_eq!(FqOptions::default().maxrate(), None);
+        assert_eq!(parse_fq_options(&[]).maxrate(), None);
+    }
 
     #[test]
     fn test_fq_codel_defaults() {
