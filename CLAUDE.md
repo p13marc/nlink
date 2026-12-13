@@ -196,6 +196,14 @@ run by `scripts/host-root-tests.sh`, as host root with
 `NLINK_TEST_STRICT_HOST_ROOT=1`, and `cut-release.sh` runs it before every
 cut (#1022); run it too before landing a change those tests cover.
 
+**Simulated hardware runs in a VM.** `mac80211_hwsim` and `netdevsim` are
+in neither the runner's kernel nor a cloud kernel, so the tests that need
+them (`genl_sim.rs`: nl80211, hwsim, devlink) skip in CI.
+`scripts/sim-lane.sh` builds a 6.12 kernel with both in podman, and runs
+them in a qemu VM as root, where those skips fail. Run it after a change to
+those families: #977 and #979 were fixed against the wire format alone, and
+waited for this to be tested live.
+
 **A public async fn has an integration test.**
 `scripts/audit_test_coverage.py` (in the `audits` job) fails on a
 `pub async fn` in `crates/nlink/src` that no file under

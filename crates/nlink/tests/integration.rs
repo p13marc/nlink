@@ -355,6 +355,10 @@ mod stack_plan;
 #[path = "integration/genl_netdev.rs"]
 mod genl_netdev;
 
+// nl80211, hwsim and devlink on mac80211_hwsim and netdevsim (#977, #979).
+#[path = "integration/genl_sim.rs"]
+mod genl_sim;
+
 // Record a connection's traffic in a namespace, replay it without one (#168).
 #[cfg(feature = "replay")]
 #[path = "integration/replay.rs"]
