@@ -224,7 +224,7 @@ jobs:
       # as a job of its own it was 40 s of setup for a second's work. A
       # prebuilt binary, run directly: `cargo install` compiled it on every
       # run, and `cargo machete` needs cargo on the PATH.
-      - uses: https://github.com/taiki-e/install-action@v2.90.16
+      - uses: https://github.com/taiki-e/install-action@v2.91.1
         with:
           tool: cargo-machete
       - run: cargo-machete
@@ -239,7 +239,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/dtolnay/rust-toolchain@stable
       # the docker cargo-deny action cannot see deny.toml -> install directly
-      - uses: https://github.com/taiki-e/install-action@v2.90.16
+      - uses: https://github.com/taiki-e/install-action@v2.91.1
         with:
           tool: cargo-deny
       - run: cargo deny check
