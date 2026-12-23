@@ -9,6 +9,12 @@ on:
         required: false
         default: "no"
 
+env:
+  # Panics keep file:line, the build drops full DWARF, as in ci.yml. Without
+  # this, one zenkey publish job wrote 80 GB of target/ and filled the
+  # runner's disk, which stopped all CI (2026-12-23).
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   publish:
     runs-on: ubuntu-24.04
